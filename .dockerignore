@@ -1,0 +1,12 @@
+node_modules
+dist
+data
+public
+tests
+.git
+.env
+.env.*
+*.sqlite
+*.sqlite-*
+*.db
+*.log

@@ -1,0 +1,10 @@
+cloud.example.com {
+	encode gzip zstd
+
+	# 拦截隐藏文件探测，与 Wisle-Cloud 静态文件防护保持一致。
+	@hidden path /.* */.*
+	respond @hidden 404
+
+	# Caddy v2 默认自动透传 WebSocket Upgrade（覆盖 /api/v1/devices/tunnel、/mobile/v2/ws、/spaces/*/api/remote.mux）。
+	reverse_proxy 127.0.0.1:8787
+}

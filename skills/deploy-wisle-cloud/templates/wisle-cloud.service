@@ -1,0 +1,21 @@
+[Unit]
+Description=Wisle-Cloud Self-Hosted Control Plane
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=wisle
+Group=wisle
+# 若启用 WISLE_DEFAULT_EXECUTION_MODE=cloud_sandbox，请取消下一行注释以允许访问 Docker 守护进程。
+# SupplementaryGroups=docker
+WorkingDirectory=/opt/wisle-cloud
+EnvironmentFile=/opt/wisle-cloud/.env
+ExecStart=/usr/bin/node /opt/wisle-cloud/dist/server.js
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

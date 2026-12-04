@@ -1,0 +1,5 @@
+- id: authentication-token
+  disabled: true
+- insert:
+    - id: wisle-sandbox-bridge
+      name: file:///opt/wisle/harness/node_modules/wisle-sandbox-plugin/index.mjs

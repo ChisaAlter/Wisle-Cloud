@@ -1,0 +1,858 @@
+import { randomBytes, randomUUID } from 'node:crypto';
+import { and, eq } from 'drizzle-orm';
+import { Hono, type MiddlewareHandler } from 'hono';
+import { z } from 'zod';
+import type { WisleCloudConfig } from '../../config.js';
+import type { SqliteDb } from '../../db/index.js';
+import { externalIdentities, spaceMembers, spaces, users } from '../../db/schema.js';
+import { AppError } from '../../shared/errors.js';
+import { okJson, parseJsonBody, type AppEnv } from '../../shared/http.js';
+import {
+  isValidMachineSize,
+  type SandboxMachineSize,
+} from '../billing/plans.js';
+import type { SubscriptionService } from '../billing/subscription-service.js';
+
+export type SpaceRole = 'owner' | 'admin' | 'member' | 'viewer';
+export type SpaceKind = 'personal' | 'team';
+
+export interface UserSummary {
+  id: string;
+  username: string;
+  email: string;
+  displayName: string;
+  avatarUrl: string | null;
+  authProvider: string;
+  createdAtMs: number;
+}
+
+export interface SpaceSummary {
+  id: string;
+  name: string;
+  kind: SpaceKind;
+  ownerUserId: string;
+  maxMembers: number;
+  blockServerFallback: boolean;
+  sandboxMachineSize: SandboxMachineSize;
+  sandboxMachineSizeExplicit: boolean;
+  sandboxConfigAllowed: boolean;
+  role: SpaceRole;
+  createdAtMs: number;
+}
+
+export interface ExecutionContext {
+  actorUserId: string;
+  executionOwnerId: string;
+  spaceId: string;
+  role: SpaceRole;
+  space: typeof spaces.$inferSelect;
+}
+
+export function newId(prefix: string): string {
+  return `${prefix}_${randomUUID().replace(/-/g, '')}`;
+}
+
+export function toUserSummary(row: typeof users.$inferSelect): UserSummary {
+  return {
+    id: row.id,
+    username: row.username,
+    email: row.email,
+    displayName: row.displayName,
+    avatarUrl: row.avatarUrl ?? null,
+    authProvider: row.authProvider,
+    createdAtMs: row.createdAtMs,
+  };
+}
+
+export class IdentityService {
+  private subscriptionService?: SubscriptionService;
+  private config?: WisleCloudConfig;
+
+  constructor(private readonly db: SqliteDb) {}
+
+  setSubscriptionContext(subscriptionService: SubscriptionService, config: WisleCloudConfig): void {
+    this.subscriptionService = subscriptionService;
+    this.config = config;
+  }
+
+  private buildSpaceSummary(
+    space: {
+      id: string;
+      name: string;
+      kind: string;
+      ownerUserId: string;
+      maxMembers: number;
+      blockServerFallback: boolean;
+      sandboxMachineSize: string | null;
+      createdAtMs: number;
+    },
+    role: SpaceRole,
+    options: { isUncommittedNewUser?: boolean; readOnly?: boolean } = {},
+  ): SpaceSummary {
+    const explicitSize = isValidMachineSize(space.sandboxMachineSize)
+      ? space.sandboxMachineSize
+      : null;
+    const explicit = explicitSize !== null;
+    const enforce = this.config?.subscriptionEnforce ?? false;
+    let effectiveSize: SandboxMachineSize = explicitSize ?? 's_1c2g';
+    let sandboxConfigAllowed = role === 'owner' || role === 'admin';
+
+    if (enforce && this.subscriptionService) {
+      if (options.isUncommittedNewUser) {
+        if (!explicit) {
+          effectiveSize = 's_1c2g';
+        }
+        sandboxConfigAllowed = false;
+      } else {
+        const ownerSub = options.readOnly
+          ? this.subscriptionService.projectSubscriptionSnapshot(space.ownerUserId)
+          : this.subscriptionService.getSubscriptionForOwner(space.ownerUserId);
+        if (!explicit) {
+          effectiveSize = ownerSub.defaultMachineSize ?? 's_1c2g';
+        }
+        sandboxConfigAllowed = sandboxConfigAllowed && ownerSub.allowCloudSandbox;
+      }
+    }
+
+    return {
+      id: space.id,
+      name: space.name,
+      kind: space.kind as SpaceKind,
+      ownerUserId: space.ownerUserId,
+      maxMembers: space.maxMembers,
+      blockServerFallback: space.blockServerFallback,
+      sandboxMachineSize: effectiveSize,
+      sandboxMachineSizeExplicit: explicit,
+      sandboxConfigAllowed,
+      role,
+      createdAtMs: space.createdAtMs,
+    };
+  }
+
+  getUserById(userId: string): typeof users.$inferSelect | undefined {
+    return this.db.select().from(users).where(eq(users.id, userId)).get();
+  }
+
+  listUserExternalIdentities(userId: string): Array<typeof externalIdentities.$inferSelect> {
+    return this.db
+      .select()
+      .from(externalIdentities)
+      .where(eq(externalIdentities.userId, userId))
+      .all();
+  }
+
+  getUserByEmail(email: string): typeof users.$inferSelect | undefined {
+    const normalized = email.trim().toLowerCase();
+    if (!normalized) return undefined;
+    return this.db.select().from(users).where(eq(users.email, normalized)).get();
+  }
+
+  getUserByLogin(usernameOrEmail: string): typeof users.$inferSelect | undefined {
+    const normalized = usernameOrEmail.trim().toLowerCase();
+    const byName = this.db.select().from(users).where(eq(users.username, normalized)).get();
+    if (byName) return byName;
+    return this.db.select().from(users).where(eq(users.email, normalized)).get();
+  }
+
+  getUserByExternal(provider: string, subject: string): typeof users.$inferSelect | undefined {
+    const linked = this.db
+      .select()
+      .from(externalIdentities)
+      .where(
+        and(
+          eq(externalIdentities.providerId, provider),
+          eq(externalIdentities.externalSubject, subject),
+        ),
+      )
+      .get();
+    if (linked) {
+      const user = this.getUserById(linked.userId);
+      if (user) return user;
+    }
+    return this.db
+      .select()
+      .from(users)
+      .where(and(eq(users.authProvider, provider), eq(users.externalSubject, subject)))
+      .get();
+  }
+
+  private pickUniqueUsername(hint: string, providerId: string): string {
+    const cleaned = hint
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9._-]/g, '_')
+      .replace(/^_+|_+$/g, '')
+      .slice(0, 48);
+    const base = cleaned.length >= 2 ? cleaned : `${providerId}_user`;
+    const candidates = [
+      base,
+      `${providerId}_${base}`.slice(0, 60),
+      `${base}_${randomBytes(3).toString('hex')}`.slice(0, 60),
+    ];
+    for (const candidate of candidates) {
+      const exists = this.db
+        .select({ id: users.id })
+        .from(users)
+        .where(eq(users.username, candidate))
+        .get();
+      if (!exists) return candidate;
+    }
+    return `${providerId}_${randomBytes(6).toString('hex')}`;
+  }
+
+  /**
+   * Resolve an external OAuth/OIDC identity to an existing user or create a new user + personal Space.
+   * Strictly refuses to link or register an unverified email to prevent account takeover.
+   */
+  resolveOrCreateExternalUser(input: {
+    providerId: string;
+    kind: 'github' | 'google' | 'oidc';
+    subject: string;
+    email?: string | null;
+    emailVerified: boolean;
+    usernameHint?: string;
+    displayName?: string;
+  }): {
+    user: typeof users.$inferSelect;
+    defaultSpace: SpaceSummary;
+    linked: boolean;
+    created: boolean;
+  } {
+    const subject = input.subject.trim();
+    if (!subject) {
+      throw new AppError({
+        code: 'AUTH_INVALID_CREDENTIALS',
+        status: 401,
+        message: 'External identity missing subject identifier',
+      });
+    }
+
+    const existingByExternal = this.getUserByExternal(input.providerId, subject);
+    if (existingByExternal) {
+      const defaultSpace = this.getPersonalSpace(existingByExternal.id);
+      if (!defaultSpace) {
+        throw new AppError({
+          code: 'INTERNAL_ERROR',
+          status: 500,
+          message: 'Personal space missing for external user',
+        });
+      }
+      return {
+        user: existingByExternal,
+        defaultSpace,
+        linked: true,
+        created: false,
+      };
+    }
+
+    const cleanEmail = input.email?.trim().toLowerCase() || null;
+    if (cleanEmail && input.emailVerified !== true) {
+      throw new AppError({
+        code: 'AUTH_FORBIDDEN',
+        status: 403,
+        message: 'External provider email is not verified; refusing unverified email login or account link',
+      });
+    }
+
+    const now = Date.now();
+    if (cleanEmail && input.emailVerified === true) {
+      const existingByEmail = this.getUserByEmail(cleanEmail);
+      if (existingByEmail) {
+        const defaultSpace = this.getPersonalSpace(existingByEmail.id);
+        if (!defaultSpace) {
+          throw new AppError({
+            code: 'INTERNAL_ERROR',
+            status: 500,
+            message: 'Personal space missing for existing user',
+          });
+        }
+        this.db
+          .insert(externalIdentities)
+          .values({
+            id: newId('eid'),
+            userId: existingByEmail.id,
+            providerId: input.providerId,
+            externalSubject: subject,
+            email: cleanEmail,
+            emailVerified: true,
+            createdAtMs: now,
+            updatedAtMs: now,
+          })
+          .run();
+        return {
+          user: existingByEmail,
+          defaultSpace,
+          linked: true,
+          created: false,
+        };
+      }
+    }
+
+    const fallbackSubjectTag = subject.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 32) || 'sub';
+    const effectiveEmail =
+      cleanEmail ?? `${input.providerId}_${fallbackSubjectTag}_${randomBytes(4).toString('hex')}@users.noreply.wisle.local`;
+    const username = this.pickUniqueUsername(
+      input.usernameHint || cleanEmail?.split('@')[0] || `${input.providerId}_${fallbackSubjectTag}`,
+      input.providerId,
+    );
+    const displayName = input.displayName?.trim() || username;
+
+    return this.db.transaction((tx) => {
+      const userId = newId('usr');
+      const spaceId = newId('spc');
+      const memberId = newId('spm');
+
+      tx.insert(users)
+        .values({
+          id: userId,
+          username,
+          email: effectiveEmail,
+          displayName,
+          passwordHash: null,
+          authProvider: input.kind === 'github' && input.providerId === 'github' ? 'github' : 'oauth',
+          externalSubject: input.providerId === 'github' ? subject : `${input.providerId}:${subject}`,
+          createdAtMs: now,
+          updatedAtMs: now,
+        })
+        .run();
+
+      tx.insert(spaces)
+        .values({
+          id: spaceId,
+          name: `${displayName} Personal`,
+          kind: 'personal',
+          ownerUserId: userId,
+          maxMembers: 1,
+          blockServerFallback: false,
+          sandboxMachineSize: null,
+          createdAtMs: now,
+          updatedAtMs: now,
+        })
+        .run();
+
+      tx.insert(spaceMembers)
+        .values({
+          id: memberId,
+          spaceId,
+          userId,
+          role: 'owner',
+          createdAtMs: now,
+        })
+        .run();
+
+      tx.insert(externalIdentities)
+        .values({
+          id: newId('eid'),
+          userId,
+          providerId: input.providerId,
+          externalSubject: subject,
+          email: cleanEmail,
+          emailVerified: cleanEmail !== null && input.emailVerified === true,
+          createdAtMs: now,
+          updatedAtMs: now,
+        })
+        .run();
+
+      const createdUser = tx.select().from(users).where(eq(users.id, userId)).get()!;
+      return {
+        user: createdUser,
+        defaultSpace: this.buildSpaceSummary(
+          {
+            id: spaceId,
+            name: `${displayName} Personal`,
+            kind: 'personal',
+            ownerUserId: userId,
+            maxMembers: 1,
+            blockServerFallback: false,
+            sandboxMachineSize: null,
+            createdAtMs: now,
+          },
+          'owner',
+          { isUncommittedNewUser: true },
+        ),
+        linked: false,
+        created: true,
+      };
+    });
+  }
+
+  /**
+   * Atomically create a user along with their mandatory personal default Space.
+   */
+  createUserWithPersonalSpace(input: {
+    username: string;
+    email: string;
+    displayName: string;
+    passwordHash: string | null;
+    authProvider: 'password' | 'github' | 'oauth';
+    externalSubject?: string | null;
+  }): { user: typeof users.$inferSelect; defaultSpace: SpaceSummary } {
+    const now = Date.now();
+    const userId = newId('usr');
+    const spaceId = newId('spc');
+    const memberId = newId('spm');
+
+    const username = input.username.trim().toLowerCase();
+    const email = input.email.trim().toLowerCase();
+
+    const existingName = this.db.select().from(users).where(eq(users.username, username)).get();
+    if (existingName) {
+      throw new AppError({
+        code: 'VALIDATION_ERROR',
+        status: 409,
+        message: 'Username already registered',
+      });
+    }
+    const existingEmail = this.db.select().from(users).where(eq(users.email, email)).get();
+    if (existingEmail) {
+      throw new AppError({
+        code: 'VALIDATION_ERROR',
+        status: 409,
+        message: 'Email already registered',
+      });
+    }
+
+    const userRow: typeof users.$inferInsert = {
+      id: userId,
+      username,
+      email,
+      displayName: input.displayName.trim() || username,
+      passwordHash: input.passwordHash,
+      authProvider: input.authProvider,
+      externalSubject: input.externalSubject ?? null,
+      createdAtMs: now,
+      updatedAtMs: now,
+    };
+
+    const spaceRow: typeof spaces.$inferInsert = {
+      id: spaceId,
+      name: `${userRow.displayName} Personal`,
+      kind: 'personal',
+      ownerUserId: userId,
+      maxMembers: 1,
+      blockServerFallback: false,
+      sandboxMachineSize: null,
+      createdAtMs: now,
+      updatedAtMs: now,
+    };
+
+    const memberRow: typeof spaceMembers.$inferInsert = {
+      id: memberId,
+      spaceId,
+      userId,
+      role: 'owner',
+      createdAtMs: now,
+    };
+
+    this.db.insert(users).values(userRow).run();
+    this.db.insert(spaces).values(spaceRow).run();
+    this.db.insert(spaceMembers).values(memberRow).run();
+
+    const createdUser = this.db.select().from(users).where(eq(users.id, userId)).get()!;
+    return {
+      user: createdUser,
+      defaultSpace: this.buildSpaceSummary(
+        {
+          id: spaceId,
+          name: spaceRow.name,
+          kind: 'personal',
+          ownerUserId: userId,
+          maxMembers: 1,
+          blockServerFallback: false,
+          sandboxMachineSize: null,
+          createdAtMs: now,
+        },
+        'owner',
+      ),
+    };
+  }
+
+  getPersonalSpace(userId: string): SpaceSummary | undefined {
+    const rows = this.db
+      .select({ space: spaces, member: spaceMembers })
+      .from(spaceMembers)
+      .innerJoin(spaces, eq(spaceMembers.spaceId, spaces.id))
+      .where(and(eq(spaceMembers.userId, userId), eq(spaces.kind, 'personal')))
+      .all();
+
+    const first = rows[0];
+    if (!first) return undefined;
+    return this.buildSpaceSummary(first.space, first.member.role as SpaceRole);
+  }
+
+  listUserSpaces(userId: string, options: { readOnly?: boolean } = {}): SpaceSummary[] {
+    const rows = this.db
+      .select({ space: spaces, member: spaceMembers })
+      .from(spaceMembers)
+      .innerJoin(spaces, eq(spaceMembers.spaceId, spaces.id))
+      .where(eq(spaceMembers.userId, userId))
+      .all();
+
+    return rows.map(({ space, member }) =>
+      this.buildSpaceSummary(space, member.role as SpaceRole, options),
+    );
+  }
+
+  createTeamSpace(
+    actorUserId: string,
+    input: { name: string; maxMembers?: number; blockServerFallback?: boolean },
+  ): SpaceSummary {
+    const maxMembers = input.maxMembers ?? 10;
+    if (maxMembers < 1 || maxMembers > 10) {
+      throw new AppError({
+        code: 'VALIDATION_ERROR',
+        status: 400,
+        message: 'Team space maxMembers must be between 1 and 10 in Phase 1',
+      });
+    }
+    const now = Date.now();
+    const spaceId = newId('spc');
+    const memberId = newId('spm');
+
+    this.db
+      .insert(spaces)
+      .values({
+        id: spaceId,
+        name: input.name.trim(),
+        kind: 'team',
+        ownerUserId: actorUserId,
+        maxMembers,
+        blockServerFallback: input.blockServerFallback ?? false,
+        sandboxMachineSize: null,
+        createdAtMs: now,
+        updatedAtMs: now,
+      })
+      .run();
+
+    this.db
+      .insert(spaceMembers)
+      .values({
+        id: memberId,
+        spaceId,
+        userId: actorUserId,
+        role: 'owner',
+        createdAtMs: now,
+      })
+      .run();
+
+    return this.buildSpaceSummary(
+      {
+        id: spaceId,
+        name: input.name.trim(),
+        kind: 'team',
+        ownerUserId: actorUserId,
+        maxMembers,
+        blockServerFallback: input.blockServerFallback ?? false,
+        sandboxMachineSize: null,
+        createdAtMs: now,
+      },
+      'owner',
+    );
+  }
+
+  setSpaceSandboxConfig(
+    actorUserId: string,
+    spaceId: string,
+    input: { machineSize: SandboxMachineSize },
+    subscriptionService?: SubscriptionService,
+  ): SpaceSummary {
+    const execCtx = this.resolveExecutionContext(actorUserId, spaceId, { requireAdmin: true });
+    const subSvc = subscriptionService ?? this.subscriptionService;
+    subSvc?.assertMachineSizeAllowed(execCtx.executionOwnerId, input.machineSize);
+
+    const now = Date.now();
+    this.db
+      .update(spaces)
+      .set({
+        sandboxMachineSize: input.machineSize,
+        updatedAtMs: now,
+      })
+      .where(eq(spaces.id, spaceId))
+      .run();
+
+    const updated = this.db.select().from(spaces).where(eq(spaces.id, spaceId)).get()!;
+    return this.buildSpaceSummary(updated, execCtx.role);
+  }
+
+  /**
+   * Resolve RBAC membership and separate actor_user_id from execution_owner_id.
+   * Viewers are blocked on write/execute actions.
+   */
+  resolveExecutionContext(
+    actorUserId: string,
+    spaceId: string,
+    opts: { requireWrite?: boolean; requireAdmin?: boolean } = {},
+  ): ExecutionContext {
+    const row = this.db
+      .select({ space: spaces, member: spaceMembers })
+      .from(spaceMembers)
+      .innerJoin(spaces, eq(spaceMembers.spaceId, spaces.id))
+      .where(and(eq(spaceMembers.spaceId, spaceId), eq(spaceMembers.userId, actorUserId)))
+      .get();
+
+    if (!row) {
+      throw new AppError({
+        code: 'RBAC_SPACE_ACCESS_DENIED',
+        status: 403,
+        message: `User ${actorUserId} is not a member of space ${spaceId}`,
+      });
+    }
+
+    const role = row.member.role as SpaceRole;
+    if (opts.requireWrite && role === 'viewer') {
+      throw new AppError({
+        code: 'RBAC_SPACE_ACCESS_DENIED',
+        status: 403,
+        message: 'Viewer role cannot perform mutating or execution operations',
+      });
+    }
+    if (opts.requireAdmin && role !== 'owner' && role !== 'admin') {
+      throw new AppError({
+        code: 'RBAC_SPACE_ACCESS_DENIED',
+        status: 403,
+        message: 'Admin or owner role is required for this operation',
+      });
+    }
+
+    return {
+      actorUserId,
+      executionOwnerId: row.space.ownerUserId,
+      spaceId,
+      role,
+      space: row.space,
+    };
+  }
+
+  listSpaceMembers(actorUserId: string, spaceId: string) {
+    this.resolveExecutionContext(actorUserId, spaceId);
+    const rows = this.db
+      .select({ member: spaceMembers, user: users })
+      .from(spaceMembers)
+      .innerJoin(users, eq(spaceMembers.userId, users.id))
+      .where(eq(spaceMembers.spaceId, spaceId))
+      .all();
+
+    return rows.map(({ member, user }) => ({
+      userId: user.id,
+      username: user.username,
+      displayName: user.displayName,
+      role: member.role as SpaceRole,
+      joinedAtMs: member.createdAtMs,
+    }));
+  }
+
+  upsertSpaceMember(
+    actorUserId: string,
+    spaceId: string,
+    targetUserId: string,
+    role: Exclude<SpaceRole, 'owner'>,
+  ) {
+    const ctx = this.resolveExecutionContext(actorUserId, spaceId, { requireAdmin: true });
+    if (ctx.space.kind === 'personal') {
+      throw new AppError({
+        code: 'RBAC_SPACE_ACCESS_DENIED',
+        status: 403,
+        message: 'Cannot add members to a personal space',
+      });
+    }
+    if (targetUserId === ctx.space.ownerUserId) {
+      throw new AppError({
+        code: 'RBAC_SPACE_ACCESS_DENIED',
+        status: 403,
+        message: 'Cannot demote or reassign space owner through member upsert',
+      });
+    }
+
+    const targetUser = this.getUserById(targetUserId);
+    if (!targetUser) {
+      throw new AppError({
+        code: 'VALIDATION_ERROR',
+        status: 404,
+        message: `Target user ${targetUserId} does not exist`,
+      });
+    }
+
+    const existing = this.db
+      .select()
+      .from(spaceMembers)
+      .where(and(eq(spaceMembers.spaceId, spaceId), eq(spaceMembers.userId, targetUserId)))
+      .get();
+
+    if (existing) {
+      this.db
+        .update(spaceMembers)
+        .set({ role })
+        .where(eq(spaceMembers.id, existing.id))
+        .run();
+    } else {
+      const currentCount = this.db
+        .select()
+        .from(spaceMembers)
+        .where(eq(spaceMembers.spaceId, spaceId))
+        .all().length;
+
+      if (currentCount >= ctx.space.maxMembers) {
+        throw new AppError({
+          code: 'RBAC_SPACE_ACCESS_DENIED',
+          status: 403,
+          message: `Space member limit (${ctx.space.maxMembers}) reached`,
+        });
+      }
+
+      this.db
+        .insert(spaceMembers)
+        .values({
+          id: newId('spm'),
+          spaceId,
+          userId: targetUserId,
+          role,
+          createdAtMs: Date.now(),
+        })
+        .run();
+    }
+
+    return this.listSpaceMembers(actorUserId, spaceId);
+  }
+
+  removeSpaceMember(actorUserId: string, spaceId: string, targetUserId: string): void {
+    const ctx = this.resolveExecutionContext(actorUserId, spaceId, { requireAdmin: true });
+    if (targetUserId === ctx.space.ownerUserId) {
+      throw new AppError({
+        code: 'RBAC_SPACE_ACCESS_DENIED',
+        status: 403,
+        message: 'Cannot remove space owner',
+      });
+    }
+    this.db
+      .delete(spaceMembers)
+      .where(and(eq(spaceMembers.spaceId, spaceId), eq(spaceMembers.userId, targetUserId)))
+      .run();
+  }
+
+  updateUserProfile(
+    userId: string,
+    input: { displayName?: string; avatarUrl?: string | null },
+  ): UserSummary {
+    const existing = this.getUserById(userId);
+    if (!existing) {
+      throw new AppError({
+        code: 'AUTH_INVALID_CREDENTIALS',
+        status: 404,
+        message: 'User not found',
+      });
+    }
+
+    const patch: Partial<typeof users.$inferInsert> = {};
+    if (input.displayName !== undefined) {
+      const cleaned = input.displayName.trim();
+      if (!cleaned || cleaned.length > 80) {
+        throw new AppError({
+          code: 'VALIDATION_ERROR',
+          status: 400,
+          message: 'Display name must be between 1 and 80 characters',
+        });
+      }
+      patch.displayName = cleaned;
+    }
+    if (input.avatarUrl !== undefined) {
+      patch.avatarUrl = input.avatarUrl;
+    }
+
+    if (Object.keys(patch).length > 0) {
+      this.db.update(users).set(patch).where(eq(users.id, userId)).run();
+    }
+
+    const updated = this.getUserById(userId)!;
+    return toUserSummary(updated);
+  }
+
+  updateUserPasswordHash(userId: string, passwordHash: string): void {
+    const existing = this.getUserById(userId);
+    if (!existing) {
+      throw new AppError({
+        code: 'AUTH_INVALID_CREDENTIALS',
+        status: 404,
+        message: 'User not found',
+      });
+    }
+    this.db.update(users).set({ passwordHash }).where(eq(users.id, userId)).run();
+  }
+}
+
+const CreateSpaceSchema = z.object({
+  name: z.string().min(1).max(120),
+  maxMembers: z.number().int().min(1).max(10).optional(),
+  blockServerFallback: z.boolean().optional(),
+});
+
+const UpsertMemberSchema = z.object({
+  userId: z.string().min(1),
+  role: z.enum(['admin', 'member', 'viewer']),
+});
+
+const SandboxConfigSchema = z.object({
+  machineSize: z.enum(['s_1c2g', 'm_2c4g']),
+});
+
+export function createIdentityRoutes(
+  identityService: IdentityService,
+  requireAuth: MiddlewareHandler<AppEnv>,
+  subscriptionService?: SubscriptionService,
+): Hono<AppEnv> {
+  const router = new Hono<AppEnv>();
+  router.use('*', requireAuth);
+
+  router.get('/', (c) => {
+    const auth = c.get('auth');
+    return okJson(c, { items: identityService.listUserSpaces(auth.actorUserId) });
+  });
+
+  router.post('/', async (c) => {
+    const auth = c.get('auth');
+    const body = await parseJsonBody(c, CreateSpaceSchema);
+    const created = identityService.createTeamSpace(auth.actorUserId, body);
+    return okJson(c, created, 201);
+  });
+
+  router.patch('/:spaceId/sandbox-config', async (c) => {
+    const auth = c.get('auth');
+    const body = await parseJsonBody(c, SandboxConfigSchema);
+    const updated = identityService.setSpaceSandboxConfig(
+      auth.actorUserId,
+      c.req.param('spaceId'),
+      body,
+      subscriptionService,
+    );
+    return okJson(c, updated);
+  });
+
+  router.get('/:spaceId/members', (c) => {
+    const auth = c.get('auth');
+    const members = identityService.listSpaceMembers(auth.actorUserId, c.req.param('spaceId'));
+    return okJson(c, { items: members });
+  });
+
+  router.post('/:spaceId/members', async (c) => {
+    const auth = c.get('auth');
+    const body = await parseJsonBody(c, UpsertMemberSchema);
+    const members = identityService.upsertSpaceMember(
+      auth.actorUserId,
+      c.req.param('spaceId'),
+      body.userId,
+      body.role,
+    );
+    return okJson(c, { items: members });
+  });
+
+  router.delete('/:spaceId/members/:userId', (c) => {
+    const auth = c.get('auth');
+    identityService.removeSpaceMember(
+      auth.actorUserId,
+      c.req.param('spaceId'),
+      c.req.param('userId'),
+    );
+    return okJson(c, { removed: true });
+  });
+
+  return router;
+}

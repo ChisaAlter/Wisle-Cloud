@@ -1,0 +1,1277 @@
+import { randomBytes, timingSafeEqual } from 'node:crypto';
+import { and, eq, gt, inArray, isNull, lte, or } from 'drizzle-orm';
+import type { WisleCloudConfig } from '../../config.js';
+import type { SqliteDb } from '../../db/index.js';
+import { authPkceCodes, authRefreshRotations, authSessions } from '../../db/schema.js';
+import { AppError } from '../../shared/errors.js';
+import type { AuthMethod, AuthProvenance } from '../../shared/http.js';
+import {
+  decryptCredentialPayload,
+  encryptCredentialPayload,
+  type EncryptedBlob,
+} from '../credentials/crypto.js';
+import { IdentityService, toUserSummary, type SpaceSummary, type UserSummary } from '../identity/service.js';
+import {
+  hashPassword,
+  sha256Hex,
+  signAccessJwt,
+  verifyAccessJwt,
+  verifyPassword,
+  verifyPkceS256,
+} from './crypto.js';
+
+export interface TokenPairResult {
+  tokenType: 'Bearer';
+  accessToken: string;
+  refreshToken: string;
+  expiresInSec: number;
+  user: UserSummary;
+  defaultSpace: SpaceSummary;
+}
+
+export interface GithubProfile {
+  id: string;
+  login: string;
+  email: string;
+  emailVerified?: boolean;
+  name?: string;
+}
+
+export type GithubCodeExchanger = (code: string) => Promise<GithubProfile>;
+
+export type SessionKind = 'user' | 'runner';
+
+const NOREPLY_EMAIL_SUFFIX = '@users.noreply.wisle.local';
+const REFRESH_IDEMPOTENCY_GRACE_MS = 60_000;
+const REFRESH_IDEMPOTENCY_KEY_RE = /^[A-Za-z0-9._:-]{16,128}$/;
+
+function constantTimeHexEqual(expectedHex: string, candidateHex: string): boolean {
+  const expected = Buffer.from(expectedHex, 'utf8');
+  const candidate = Buffer.from(candidateHex, 'utf8');
+  if (expected.length !== candidate.length) {
+    return false;
+  }
+  return timingSafeEqual(expected, candidate);
+}
+
+type ParsedRefreshIdempotencyKey =
+  | { kind: 'absent' }
+  | { kind: 'valid'; value: string }
+  | { kind: 'invalid' };
+
+function parseRefreshIdempotencyKey(raw?: string): ParsedRefreshIdempotencyKey {
+  if (raw === undefined) return { kind: 'absent' };
+  const trimmed = raw.trim();
+  if (!trimmed) return { kind: 'absent' };
+  if (!REFRESH_IDEMPOTENCY_KEY_RE.test(trimmed)) {
+    return { kind: 'invalid' };
+  }
+  return { kind: 'valid', value: trimmed };
+}
+
+export const PASSWORD_PROVENANCE: AuthProvenance = Object.freeze({
+  method: 'password',
+  providerId: null,
+  externalSubject: null,
+  verifiedEmail: null,
+});
+
+export const RUNNER_PROVENANCE: AuthProvenance = Object.freeze({
+  method: 'runner',
+  providerId: null,
+  externalSubject: null,
+  verifiedEmail: null,
+});
+
+export function normalizeAuthProvenance(
+  input?: Partial<AuthProvenance> | null,
+): AuthProvenance {
+  if (!input || (input.method !== 'external_oauth' && input.method !== 'runner')) {
+    return PASSWORD_PROVENANCE;
+  }
+  if (input.method === 'runner') {
+    return RUNNER_PROVENANCE;
+  }
+  const providerId =
+    typeof input.providerId === 'string' && input.providerId.trim()
+      ? input.providerId.trim().toLowerCase()
+      : null;
+  const externalSubject =
+    typeof input.externalSubject === 'string' && input.externalSubject.trim()
+      ? input.externalSubject.trim()
+      : null;
+  if (!providerId || !externalSubject) {
+    return PASSWORD_PROVENANCE;
+  }
+  const rawEmail =
+    typeof input.verifiedEmail === 'string' && input.verifiedEmail.trim()
+      ? input.verifiedEmail.trim().toLowerCase()
+      : null;
+  const verifiedEmail =
+    rawEmail && !rawEmail.endsWith(NOREPLY_EMAIL_SUFFIX) ? rawEmail : null;
+  return {
+    method: 'external_oauth',
+    providerId,
+    externalSubject,
+    verifiedEmail,
+  };
+}
+
+export function provenanceFromRow(row: {
+  authMethod?: string | null;
+  authProviderId?: string | null;
+  authExternalSubject?: string | null;
+  authVerifiedEmail?: string | null;
+}): AuthProvenance {
+  return normalizeAuthProvenance({
+    method: (row.authMethod as AuthMethod | undefined) ?? 'password',
+    providerId: row.authProviderId ?? null,
+    externalSubject: row.authExternalSubject ?? null,
+    verifiedEmail: row.authVerifiedEmail ?? null,
+  });
+}
+
+export function isRunnerSessionId(sessionId: string | undefined | null): boolean {
+  return typeof sessionId === 'string' && sessionId.startsWith('rses_');
+}
+
+/**
+ * Normalize and validate OAuth2 redirect_uri against strict Wisle allowlist (no open redirect).
+ * Rejects leading/trailing whitespace, '?' or '#' delimiters (including empty trailing '?'/'#'),
+ * userinfo, and requires canonical origin + pathname strict equality.
+ */
+export function normalizeAllowedRedirectUri(raw: unknown, allowedOrigin?: string): string | null {
+  if (typeof raw !== 'string' || raw.length === 0 || raw.trim() !== raw) {
+    return null;
+  }
+  if (raw.includes('?') || raw.includes('#')) {
+    return null;
+  }
+  if (raw === 'wisle://auth/callback') {
+    return raw;
+  }
+  try {
+    const parsed = new URL(raw);
+    if (
+      parsed.username !== '' ||
+      parsed.password !== '' ||
+      parsed.search !== '' ||
+      parsed.hash !== ''
+    ) {
+      return null;
+    }
+    if (
+      parsed.protocol === 'http:' &&
+      parsed.hostname === '127.0.0.1' &&
+      parsed.pathname === '/auth/callback'
+    ) {
+      const portNum = Number(parsed.port);
+      if (parsed.port === '' || !Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
+        return null;
+      }
+      const canonical = `${parsed.origin}${parsed.pathname}`;
+      return raw === canonical ? canonical : null;
+    }
+    if (allowedOrigin) {
+      try {
+        const allowed = new URL(allowedOrigin);
+        const expectedCanonical = `${allowed.origin}/login`;
+        const canonical = `${parsed.origin}${parsed.pathname}`;
+        if (
+          (allowed.protocol === 'http:' || allowed.protocol === 'https:') &&
+          parsed.origin === allowed.origin &&
+          parsed.pathname === '/login' &&
+          canonical === expectedCanonical &&
+          raw === canonical
+        ) {
+          return canonical;
+        }
+      } catch {
+        return null;
+      }
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Validate OAuth2 redirect_uri against strict Wisle allowlist (no open redirect).
+ */
+export function isAllowedRedirectUri(raw: string, allowedOrigin?: string): boolean {
+  return normalizeAllowedRedirectUri(raw, allowedOrigin) !== null;
+}
+
+const PKCE_CHALLENGE_RE = /^[A-Za-z0-9\-_]{43,128}$/;
+
+export class AuthService {
+  private readonly revokedListeners = new Set<(sessionId: string) => void>();
+  private readonly inFlightIdempotentRefreshes = new Map<string, Promise<TokenPairResult>>();
+  private readonly familyOpChains = new Map<string, Promise<void>>();
+
+  constructor(
+    private readonly config: WisleCloudConfig,
+    private readonly db: SqliteDb,
+    private readonly identity: IdentityService,
+    private readonly githubExchanger?: GithubCodeExchanger,
+  ) {}
+
+  onSessionRevoked(listener: (sessionId: string) => void): () => void {
+    this.revokedListeners.add(listener);
+    return () => {
+      this.revokedListeners.delete(listener);
+    };
+  }
+
+  private notifySessionRevoked(sessionId: string): void {
+    for (const listener of this.revokedListeners) {
+      try {
+        listener(sessionId);
+      } catch {
+        // Ignore listener error during revocation broadcast
+      }
+    }
+  }
+
+  isSessionActive(sessionId: string): boolean {
+    const session = this.db
+      .select()
+      .from(authSessions)
+      .where(eq(authSessions.id, sessionId))
+      .get();
+    return Boolean(session && session.revokedAtMs === null && session.expiresAtMs > Date.now());
+  }
+
+  getServerInfo() {
+    return {
+      serverId: this.config.serverId,
+      serverMode: this.config.serverMode,
+      displayName: this.config.displayName,
+      protocolVersion: this.config.protocolVersion,
+      minClientVersion: this.config.minClientVersion,
+      authMethods: this.config.authMethods,
+      oauth: {
+        authorizationEndpoint: this.config.oauthAuthorizePath,
+        apiAuthorizationEndpoint: '/api/v1/auth/oauth/authorize',
+        tokenEndpoint: '/api/v1/auth/oauth/token',
+        codeChallengeMethodsSupported: ['S256'] as const,
+        redirectUriAllowlist: ['wisle://auth/callback', 'http://127.0.0.1:<port>/auth/callback'],
+      },
+      capabilities: {
+        credentialsVault: true,
+        deviceTunnel: true,
+        mobileGateway: true,
+        cloudSandbox: true,
+        githubApp: true,
+        portableBundle: true,
+        emailVerification: this.config.smtpConfigured,
+      },
+      defaultModels: this.config.defaultModels,
+    };
+  }
+
+  async changePassword(
+    userId: string,
+    input: { currentPassword?: string; newPassword: string },
+  ): Promise<void> {
+    const newPassword = input.newPassword ?? '';
+    if (newPassword.length < 8 || newPassword.length > 256) {
+      throw new AppError({
+        code: 'VALIDATION_ERROR',
+        status: 400,
+        message: 'New password must be between 8 and 256 characters',
+      });
+    }
+
+    const user = this.identity.getUserById(userId);
+    if (!user) {
+      throw new AppError({
+        code: 'AUTH_INVALID_CREDENTIALS',
+        status: 404,
+        message: 'User not found',
+      });
+    }
+
+    if (user.passwordHash) {
+      if (!input.currentPassword) {
+        throw new AppError({
+          code: 'AUTH_INVALID_CREDENTIALS',
+          status: 401,
+          message: 'Current password is required',
+        });
+      }
+      const valid = await verifyPassword(input.currentPassword, user.passwordHash);
+      if (!valid) {
+        throw new AppError({
+          code: 'AUTH_INVALID_CREDENTIALS',
+          status: 401,
+          message: 'Current password is incorrect',
+        });
+      }
+    }
+
+    const nextHash = await hashPassword(newPassword);
+    this.identity.updateUserPasswordHash(userId, nextHash);
+  }
+
+  private assertPasswordEnabled(): void {
+    if (!this.config.authMethods.includes('password')) {
+      throw new AppError({
+        code: 'AUTH_FORBIDDEN',
+        status: 403,
+        message: 'Password authentication is disabled on this server',
+      });
+    }
+  }
+
+  async issueSessionTokensForUser(
+    userId: string,
+    spaceId?: string,
+    authProvenance?: AuthProvenance,
+  ): Promise<TokenPairResult> {
+    const targetSpaceId = spaceId ?? this.identity.getPersonalSpace(userId)?.id;
+    if (!targetSpaceId) {
+      throw new AppError({
+        code: 'AUTH_INVALID_CREDENTIALS',
+        status: 401,
+        message: 'Personal space missing for user',
+      });
+    }
+    return this.issueSessionTokens(userId, targetSpaceId, undefined, authProvenance);
+  }
+
+  private async issueSessionTokens(
+    userId: string,
+    spaceId: string,
+    familyId?: string,
+    authProvenance?: AuthProvenance,
+  ): Promise<TokenPairResult> {
+    const userRow = this.identity.getUserById(userId);
+    const defaultSpace = this.identity.getPersonalSpace(userId);
+    if (!userRow || !defaultSpace) {
+      throw new AppError({
+        code: 'AUTH_INVALID_CREDENTIALS',
+        status: 401,
+        message: 'Account or personal space not found',
+      });
+    }
+
+    const now = Date.now();
+    const sessionId = `ses_${randomBytes(12).toString('hex')}`;
+    const refreshToken = `rt_${randomBytes(32).toString('base64url')}`;
+    const refreshTokenHash = sha256Hex(refreshToken);
+    const provenance = normalizeAuthProvenance(authProvenance);
+
+    this.db
+      .insert(authSessions)
+      .values({
+        id: sessionId,
+        userId,
+        spaceId,
+        familyId: familyId ?? `fam_${randomBytes(12).toString('hex')}`,
+        refreshTokenHash,
+        authMethod: provenance.method,
+        authProviderId: provenance.providerId,
+        authExternalSubject: provenance.externalSubject,
+        authVerifiedEmail: provenance.verifiedEmail,
+        expiresAtMs: now + this.config.refreshTokenTtlSec * 1000,
+        revokedAtMs: null,
+        createdAtMs: now,
+      })
+      .run();
+
+    const accessToken = await signAccessJwt(
+      { userId, sessionId, spaceId },
+      {
+        secret: this.config.jwtSecret,
+        issuer: this.config.jwtIssuer,
+        ttlSec: this.config.accessTokenTtlSec,
+      },
+    );
+
+    return {
+      tokenType: 'Bearer',
+      accessToken,
+      refreshToken,
+      expiresInSec: this.config.accessTokenTtlSec,
+      user: toUserSummary(userRow),
+      defaultSpace,
+    };
+  }
+
+  /**
+   * Mint a revocable, non-refreshable Space-scoped access token for an isolated sandbox runner.
+   */
+  async mintRunnerAccessToken(input: {
+    userId: string;
+    spaceId: string;
+    ttlSec?: number;
+  }): Promise<{ token: string; sessionId: string; expiresAtMs: number }> {
+    const ttlSec = input.ttlSec ?? 86_400;
+    const now = Date.now();
+    const expiresAtMs = now + ttlSec * 1000;
+    const sessionId = `rses_${randomBytes(12).toString('hex')}`;
+    const refreshTokenHash = sha256Hex(`runner_no_refresh_${randomBytes(32).toString('hex')}`);
+
+    this.db
+      .insert(authSessions)
+      .values({
+        id: sessionId,
+        userId: input.userId,
+        spaceId: input.spaceId,
+        familyId: `rfam_${randomBytes(12).toString('hex')}`,
+        refreshTokenHash,
+        authMethod: RUNNER_PROVENANCE.method,
+        authProviderId: RUNNER_PROVENANCE.providerId,
+        authExternalSubject: RUNNER_PROVENANCE.externalSubject,
+        authVerifiedEmail: RUNNER_PROVENANCE.verifiedEmail,
+        expiresAtMs,
+        revokedAtMs: null,
+        createdAtMs: now,
+      })
+      .run();
+
+    const token = await signAccessJwt(
+      { userId: input.userId, sessionId, spaceId: input.spaceId },
+      {
+        secret: this.config.jwtSecret,
+        issuer: this.config.jwtIssuer,
+        ttlSec,
+      },
+    );
+
+    return { token, sessionId, expiresAtMs };
+  }
+
+  private async runWithFamilyLock<T>(familyId: string, fn: () => Promise<T>): Promise<T> {
+    const prev = this.familyOpChains.get(familyId) ?? Promise.resolve();
+    let release!: () => void;
+    const current = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const nextChain = prev.catch(() => {}).then(() => current);
+    this.familyOpChains.set(familyId, nextChain);
+    try {
+      await prev.catch(() => {});
+      return await fn();
+    } finally {
+      release();
+      if (this.familyOpChains.get(familyId) === nextChain) {
+        this.familyOpChains.delete(familyId);
+      }
+    }
+  }
+
+  /**
+   * Revoke an issued sandbox runner session immediately.
+   */
+  revokeRunnerSession(sessionId: string): void {
+    const row = this.db
+      .select({ familyId: authSessions.familyId })
+      .from(authSessions)
+      .where(eq(authSessions.id, sessionId))
+      .get();
+    this.revokeSessionFamiliesSync(row ? [row.familyId] : [], sessionId);
+  }
+
+  async registerWithPassword(input: {
+    username: string;
+    email: string;
+    password: string;
+    displayName?: string;
+  }): Promise<TokenPairResult> {
+    this.assertPasswordEnabled();
+    const normalizedEmail = input.email.trim().toLowerCase();
+    if (this.config.adminEmails.includes(normalizedEmail)) {
+      throw new AppError({
+        code: 'AUTH_FORBIDDEN',
+        status: 403,
+        message: 'This email is reserved and cannot be registered via password signup',
+      });
+    }
+    const passwordHash = await hashPassword(input.password);
+    const { user, defaultSpace } = this.identity.createUserWithPersonalSpace({
+      username: input.username,
+      email: input.email,
+      displayName: input.displayName ?? input.username,
+      passwordHash,
+      authProvider: 'password',
+    });
+    return this.issueSessionTokens(user.id, defaultSpace.id);
+  }
+
+  async authenticatePassword(usernameOrEmail: string, password: string): Promise<{
+    userId: string;
+    spaceId: string;
+  }> {
+    this.assertPasswordEnabled();
+    const user = this.identity.getUserByLogin(usernameOrEmail);
+    if (!user || !user.passwordHash) {
+      throw new AppError({
+        code: 'AUTH_INVALID_CREDENTIALS',
+        status: 401,
+        message: 'Invalid username/email or password',
+      });
+    }
+    const valid = await verifyPassword(password, user.passwordHash);
+    if (!valid) {
+      throw new AppError({
+        code: 'AUTH_INVALID_CREDENTIALS',
+        status: 401,
+        message: 'Invalid username/email or password',
+      });
+    }
+    const space = this.identity.getPersonalSpace(user.id);
+    if (!space) {
+      throw new AppError({
+        code: 'INTERNAL_ERROR',
+        status: 500,
+        message: 'Personal space missing for user',
+      });
+    }
+    return { userId: user.id, spaceId: space.id };
+  }
+
+  async loginWithPassword(input: {
+    usernameOrEmail: string;
+    password: string;
+  }): Promise<TokenPairResult> {
+    const { userId, spaceId } = await this.authenticatePassword(
+      input.usernameOrEmail,
+      input.password,
+    );
+    return this.issueSessionTokens(userId, spaceId);
+  }
+
+  issuePkceCode(input: {
+    userId: string;
+    spaceId: string;
+    clientId: string;
+    redirectUri: string;
+    codeChallenge: string;
+    codeChallengeMethod: string;
+    scope?: string;
+    state: string;
+    allowedOrigin?: string;
+    authProvenance?: AuthProvenance;
+  }) {
+    if (input.codeChallengeMethod !== 'S256' || !PKCE_CHALLENGE_RE.test(input.codeChallenge)) {
+      throw new AppError({
+        code: 'AUTH_PKCE_INVALID',
+        status: 400,
+        message: 'Only S256 PKCE code_challenge_method with valid challenge is supported',
+      });
+    }
+    const normalizedRedirectUri = normalizeAllowedRedirectUri(
+      input.redirectUri,
+      input.allowedOrigin,
+    );
+    if (!normalizedRedirectUri) {
+      throw new AppError({
+        code: 'AUTH_PKCE_INVALID',
+        status: 400,
+        message: `Disallowed redirectUri: ${input.redirectUri}`,
+      });
+    }
+
+    const now = Date.now();
+    const code = `ac_${randomBytes(24).toString('base64url')}`;
+    const expiresAtMs = now + 300_000;
+    const provenance = normalizeAuthProvenance(input.authProvenance);
+
+    this.db
+      .insert(authPkceCodes)
+      .values({
+        code,
+        clientId: input.clientId,
+        userId: input.userId,
+        spaceId: input.spaceId,
+        redirectUri: normalizedRedirectUri,
+        codeChallenge: input.codeChallenge,
+        codeChallengeMethod: 'S256',
+        scope: input.scope ?? 'openid profile space:read space:write credentials:broker devices:tunnel',
+        state: input.state,
+        authMethod: provenance.method,
+        authProviderId: provenance.providerId,
+        authExternalSubject: provenance.externalSubject,
+        authVerifiedEmail: provenance.verifiedEmail,
+        expiresAtMs,
+        consumedAtMs: null,
+        createdAtMs: now,
+      })
+      .run();
+
+    const redirectUrl = `${normalizedRedirectUri}?code=${encodeURIComponent(code)}&state=${encodeURIComponent(input.state)}`;
+    return { code, state: input.state, redirectUrl, expiresAtMs };
+  }
+
+  async exchangeAuthorizationCode(input: {
+    code: string;
+    clientId: string;
+    redirectUri: string;
+    codeVerifier: string;
+    allowedOrigin?: string;
+  }): Promise<TokenPairResult> {
+    const row = this.db.select().from(authPkceCodes).where(eq(authPkceCodes.code, input.code)).get();
+    const now = Date.now();
+    if (!row || row.consumedAtMs !== null || row.expiresAtMs <= now) {
+      throw new AppError({
+        code: 'AUTH_PKCE_INVALID',
+        status: 400,
+        message: 'Authorization code is missing, expired, or already consumed',
+      });
+    }
+    const normalizedRedirectUri = normalizeAllowedRedirectUri(
+      input.redirectUri,
+      input.allowedOrigin,
+    );
+    if (
+      !normalizedRedirectUri ||
+      row.clientId !== input.clientId ||
+      row.redirectUri !== normalizedRedirectUri
+    ) {
+      throw new AppError({
+        code: 'AUTH_PKCE_INVALID',
+        status: 400,
+        message: 'clientId or redirectUri mismatch',
+      });
+    }
+    if (!verifyPkceS256(input.codeVerifier, row.codeChallenge)) {
+      throw new AppError({
+        code: 'AUTH_PKCE_INVALID',
+        status: 401,
+        message: 'PKCE code_verifier check failed',
+      });
+    }
+
+    // Atomic single-use consumption guard prevents concurrent replay.
+    const claimed = this.db
+      .update(authPkceCodes)
+      .set({ consumedAtMs: now })
+      .where(and(eq(authPkceCodes.code, input.code), isNull(authPkceCodes.consumedAtMs)))
+      .run();
+
+    if (claimed.changes !== 1) {
+      throw new AppError({
+        code: 'AUTH_PKCE_INVALID',
+        status: 400,
+        message: 'Authorization code already consumed',
+      });
+    }
+
+    return this.issueSessionTokens(row.userId, row.spaceId, undefined, provenanceFromRow(row));
+  }
+
+  private resolveIdempotentRotation(
+    session: typeof authSessions.$inferSelect,
+    idempotencyKey: string | null,
+    now: number,
+  ): TokenPairResult | null {
+    if (!idempotencyKey) {
+      return null;
+    }
+    const rot = this.db
+      .select()
+      .from(authRefreshRotations)
+      .where(eq(authRefreshRotations.oldSessionId, session.id))
+      .get();
+    if (!rot || rot.expiresAtMs <= now) {
+      return null;
+    }
+    if (!constantTimeHexEqual(rot.idempotencyKeyHash, sha256Hex(idempotencyKey))) {
+      return null;
+    }
+    const child = this.db
+      .select()
+      .from(authSessions)
+      .where(eq(authSessions.id, rot.newSessionId))
+      .get();
+    if (!child || child.revokedAtMs !== null || child.expiresAtMs <= now) {
+      return null;
+    }
+    let pair: { accessToken: string; refreshToken: string };
+    try {
+      const blob = JSON.parse(rot.encryptedResultJson) as EncryptedBlob;
+      pair = decryptCredentialPayload<{ accessToken: string; refreshToken: string }>(
+        this.config.credentialsMasterKey,
+        blob,
+        {
+          credentialId: session.id,
+          scope: 'auth_refresh_rotation',
+          ownerUserId: session.userId,
+          spaceId: session.spaceId,
+        },
+      );
+    } catch {
+      return null;
+    }
+    const userRow = this.identity.getUserById(session.userId);
+    const defaultSpace = this.identity.getPersonalSpace(session.userId);
+    if (!userRow || !defaultSpace) {
+      return null;
+    }
+    return {
+      tokenType: 'Bearer',
+      accessToken: pair.accessToken,
+      refreshToken: pair.refreshToken,
+      expiresInSec: this.config.accessTokenTtlSec,
+      user: toUserSummary(userRow),
+      defaultSpace,
+    };
+  }
+
+  private revokeFamilyOnReplay(familyId: string, now: number): never {
+    const familyRows = this.db
+      .select({ id: authSessions.id })
+      .from(authSessions)
+      .where(eq(authSessions.familyId, familyId))
+      .all();
+    this.db
+      .delete(authRefreshRotations)
+      .where(eq(authRefreshRotations.familyId, familyId))
+      .run();
+    this.db
+      .update(authSessions)
+      .set({ revokedAtMs: now })
+      .where(eq(authSessions.familyId, familyId))
+      .run();
+    for (const famRow of familyRows) {
+      this.notifySessionRevoked(famRow.id);
+    }
+    throw new AppError({
+      code: 'AUTH_FORBIDDEN',
+      status: 401,
+      message: 'Refresh token replay detected; session family revoked',
+    });
+  }
+
+  async refreshTokens(
+    refreshToken: string,
+    opts?: { idempotencyKey?: string },
+  ): Promise<TokenPairResult> {
+    const parsedKey = parseRefreshIdempotencyKey(opts?.idempotencyKey);
+    const hash = sha256Hex(refreshToken);
+    if (parsedKey.kind === 'valid') {
+      const coalesceKey = `${hash}:${parsedKey.value}`;
+      const existing = this.inFlightIdempotentRefreshes.get(coalesceKey);
+      if (existing) {
+        return existing;
+      }
+      const p = this.executeRefreshTokens(hash, parsedKey).finally(() => {
+        if (this.inFlightIdempotentRefreshes.get(coalesceKey) === p) {
+          this.inFlightIdempotentRefreshes.delete(coalesceKey);
+        }
+      });
+      this.inFlightIdempotentRefreshes.set(coalesceKey, p);
+      return p;
+    }
+    return this.executeRefreshTokens(hash, parsedKey);
+  }
+
+  private async executeRefreshTokens(
+    refreshTokenHash: string,
+    parsedKey: ParsedRefreshIdempotencyKey,
+  ): Promise<TokenPairResult> {
+    const initialSession = this.db
+      .select()
+      .from(authSessions)
+      .where(eq(authSessions.refreshTokenHash, refreshTokenHash))
+      .get();
+
+    if (!initialSession) {
+      throw new AppError({
+        code: 'AUTH_INVALID_CREDENTIALS',
+        status: 401,
+        message: 'Invalid refresh token',
+      });
+    }
+
+    return this.runWithFamilyLock(initialSession.familyId, async () => {
+      const session = this.db
+        .select()
+        .from(authSessions)
+        .where(eq(authSessions.id, initialSession.id))
+        .get();
+
+      const now = Date.now();
+      if (!session) {
+        throw new AppError({
+          code: 'AUTH_INVALID_CREDENTIALS',
+          status: 401,
+          message: 'Invalid refresh token',
+        });
+      }
+
+      if (session.revokedAtMs !== null) {
+        if (parsedKey.kind === 'valid') {
+          const idempotentResult = this.resolveIdempotentRotation(session, parsedKey.value, now);
+          if (idempotentResult) {
+            return idempotentResult;
+          }
+        }
+        // Any replay against an already-rotated/revoked token (missing key, invalid key format, expired, or wrong key) revokes the entire session family.
+        this.revokeFamilyOnReplay(session.familyId, now);
+      }
+
+      if (session.expiresAtMs <= now) {
+        throw new AppError({
+          code: 'AUTH_TOKEN_EXPIRED',
+          status: 401,
+          message: 'Refresh token expired',
+          retryable: false,
+        });
+      }
+
+      if (parsedKey.kind === 'invalid') {
+        throw new AppError({
+          code: 'VALIDATION_ERROR',
+          status: 400,
+          message: 'Invalid refresh Idempotency-Key format',
+        });
+      }
+      const idempotencyKey = parsedKey.kind === 'valid' ? parsedKey.value : null;
+
+      const userRow = this.identity.getUserById(session.userId);
+      const defaultSpace = this.identity.getPersonalSpace(session.userId);
+      if (!userRow || !defaultSpace) {
+        throw new AppError({
+          code: 'AUTH_INVALID_CREDENTIALS',
+          status: 401,
+          message: 'Account or personal space not found',
+        });
+      }
+
+      const provenance = provenanceFromRow(session);
+      const newSessionId = `ses_${randomBytes(12).toString('hex')}`;
+      const newRefreshToken = `rt_${randomBytes(32).toString('base64url')}`;
+      const newRefreshTokenHash = sha256Hex(newRefreshToken);
+      const newAccessToken = await signAccessJwt(
+        { userId: session.userId, sessionId: newSessionId, spaceId: session.spaceId },
+        {
+          secret: this.config.jwtSecret,
+          issuer: this.config.jwtIssuer,
+          ttlSec: this.config.accessTokenTtlSec,
+        },
+      );
+
+      const encryptedResultJson = idempotencyKey
+        ? JSON.stringify(
+            encryptCredentialPayload(
+              this.config.credentialsMasterKey,
+              { accessToken: newAccessToken, refreshToken: newRefreshToken },
+              {
+                credentialId: session.id,
+                scope: 'auth_refresh_rotation',
+                ownerUserId: session.userId,
+                spaceId: session.spaceId,
+              },
+            ),
+          )
+        : null;
+
+      const txNow = Date.now();
+      const txRes = this.db.transaction(
+        (tx) => {
+          const fresh = tx
+            .select()
+            .from(authSessions)
+            .where(eq(authSessions.id, session.id))
+            .get();
+          if (!fresh || fresh.revokedAtMs !== null) {
+            return { outcome: 'already_revoked' as const };
+          }
+          if (fresh.expiresAtMs <= txNow) {
+            return { outcome: 'expired' as const };
+          }
+
+          const revoked = tx
+            .update(authSessions)
+            .set({ revokedAtMs: txNow })
+            .where(and(eq(authSessions.id, session.id), isNull(authSessions.revokedAtMs)))
+            .run();
+          if (revoked.changes !== 1) {
+            return { outcome: 'already_revoked' as const };
+          }
+
+          tx.insert(authSessions)
+            .values({
+              id: newSessionId,
+              userId: session.userId,
+              spaceId: session.spaceId,
+              familyId: session.familyId,
+              refreshTokenHash: newRefreshTokenHash,
+              authMethod: provenance.method,
+              authProviderId: provenance.providerId,
+              authExternalSubject: provenance.externalSubject,
+              authVerifiedEmail: provenance.verifiedEmail,
+              expiresAtMs: txNow + this.config.refreshTokenTtlSec * 1000,
+              revokedAtMs: null,
+              createdAtMs: txNow,
+            })
+            .run();
+
+          if (idempotencyKey && encryptedResultJson) {
+            tx.insert(authRefreshRotations)
+              .values({
+                oldSessionId: session.id,
+                familyId: session.familyId,
+                idempotencyKeyHash: sha256Hex(idempotencyKey),
+                newSessionId,
+                encryptedResultJson,
+                expiresAtMs: txNow + REFRESH_IDEMPOTENCY_GRACE_MS,
+                createdAtMs: txNow,
+              })
+              .run();
+          }
+
+          tx.delete(authRefreshRotations)
+            .where(lte(authRefreshRotations.expiresAtMs, txNow))
+            .run();
+
+          return { outcome: 'rotated' as const };
+        },
+        { behavior: 'immediate' },
+      );
+
+      if (txRes.outcome === 'expired') {
+        throw new AppError({
+          code: 'AUTH_TOKEN_EXPIRED',
+          status: 401,
+          message: 'Refresh token expired',
+          retryable: false,
+        });
+      }
+      if (txRes.outcome === 'already_revoked') {
+        if (idempotencyKey) {
+          const idempotentResult = this.resolveIdempotentRotation(session, idempotencyKey, txNow);
+          if (idempotentResult) {
+            return idempotentResult;
+          }
+        }
+        this.revokeFamilyOnReplay(session.familyId, txNow);
+      }
+
+      return {
+        tokenType: 'Bearer',
+        accessToken: newAccessToken,
+        refreshToken: newRefreshToken,
+        expiresInSec: this.config.accessTokenTtlSec,
+        user: toUserSummary(userRow),
+        defaultSpace,
+      };
+    });
+  }
+
+  async loginWithGithubCallback(input: {
+    githubCode: string;
+    clientId: string;
+    redirectUri: string;
+    codeChallenge: string;
+    codeChallengeMethod: string;
+    state: string;
+  }) {
+    if (!this.config.authMethods.includes('github')) {
+      throw new AppError({
+        code: 'AUTH_FORBIDDEN',
+        status: 403,
+        message: 'GitHub OAuth is disabled on this server',
+      });
+    }
+    if (!this.githubExchanger) {
+      throw new AppError({
+        code: 'AUTH_FORBIDDEN',
+        status: 501,
+        message: 'GitHub OAuth upstream exchanger is not configured',
+      });
+    }
+    const profile = await this.githubExchanger(input.githubCode);
+    let user = this.identity.getUserByExternal('github', profile.id);
+    let spaceId: string;
+    if (!user) {
+      const created = this.identity.createUserWithPersonalSpace({
+        username: `gh_${profile.login}`,
+        email: profile.email,
+        displayName: profile.name ?? profile.login,
+        passwordHash: null,
+        authProvider: 'github',
+        externalSubject: profile.id,
+      });
+      user = created.user;
+      spaceId = created.defaultSpace.id;
+    } else {
+      spaceId = this.identity.getPersonalSpace(user.id)!.id;
+    }
+
+    const cleanEmail = profile.email?.trim().toLowerCase() || null;
+    const verifiedEmail =
+      profile.emailVerified === true &&
+      cleanEmail &&
+      !cleanEmail.endsWith(NOREPLY_EMAIL_SUFFIX)
+        ? cleanEmail
+        : null;
+
+    return this.issuePkceCode({
+      userId: user.id,
+      spaceId,
+      clientId: input.clientId,
+      redirectUri: input.redirectUri,
+      codeChallenge: input.codeChallenge,
+      codeChallengeMethod: input.codeChallengeMethod,
+      state: input.state,
+      authProvenance: {
+        method: 'external_oauth',
+        providerId: 'github',
+        externalSubject: profile.id,
+        verifiedEmail,
+      },
+    });
+  }
+
+  private revokeSessionFamiliesSync(
+    familyIds: readonly string[],
+    fallbackSessionId?: string,
+  ): void {
+    const uniqueFamilies = Array.from(new Set(familyIds.filter(Boolean)));
+    const now = Date.now();
+    const affectedIds = this.db.transaction(
+      (tx) => {
+        const idSet = new Set<string>();
+        if (fallbackSessionId) {
+          idSet.add(fallbackSessionId);
+        }
+        if (uniqueFamilies.length > 0) {
+          const rows = tx
+            .select({ id: authSessions.id })
+            .from(authSessions)
+            .where(inArray(authSessions.familyId, uniqueFamilies))
+            .all();
+          for (const row of rows) {
+            idSet.add(row.id);
+          }
+        }
+        const allIds = [...idSet];
+        const revokeConds = [];
+        if (uniqueFamilies.length > 0) {
+          revokeConds.push(inArray(authSessions.familyId, uniqueFamilies));
+        }
+        if (fallbackSessionId) {
+          revokeConds.push(eq(authSessions.id, fallbackSessionId));
+        }
+        if (revokeConds.length > 0) {
+          tx.update(authSessions)
+            .set({ revokedAtMs: now })
+            .where(and(or(...revokeConds), isNull(authSessions.revokedAtMs)))
+            .run();
+        }
+        const rotConds = [];
+        if (uniqueFamilies.length > 0) {
+          rotConds.push(inArray(authRefreshRotations.familyId, uniqueFamilies));
+        }
+        if (allIds.length > 0) {
+          rotConds.push(inArray(authRefreshRotations.oldSessionId, allIds));
+          rotConds.push(inArray(authRefreshRotations.newSessionId, allIds));
+        }
+        if (rotConds.length > 0) {
+          tx.delete(authRefreshRotations).where(or(...rotConds)).run();
+        }
+        return allIds;
+      },
+      { behavior: 'immediate' },
+    );
+    for (const id of affectedIds) {
+      this.notifySessionRevoked(id);
+    }
+  }
+
+  async verifyLogoutBearerToken(token: string): Promise<{
+    actorUserId: string;
+    sessionId: string;
+    familyId: string;
+  }> {
+    try {
+      const claims = await verifyAccessJwt(token, {
+        secret: this.config.jwtSecret,
+        issuer: this.config.jwtIssuer,
+      });
+      const sessionKind: SessionKind = isRunnerSessionId(claims.sid) ? 'runner' : 'user';
+      if (sessionKind === 'runner') {
+        throw new AppError({
+          code: 'AUTH_FORBIDDEN',
+          status: 403,
+          message: 'Runner control tokens are restricted to runner endpoints',
+          details: { reason: 'runner_session_forbidden' },
+        });
+      }
+      const now = Date.now();
+      const session = this.db
+        .select()
+        .from(authSessions)
+        .where(eq(authSessions.id, claims.sid))
+        .get();
+      if (!session || session.expiresAtMs <= now) {
+        throw new AppError({
+          code: 'AUTH_INVALID_CREDENTIALS',
+          status: 401,
+          message: 'Session has been revoked or logged out',
+          details: { reason: 'session_revoked' },
+        });
+      }
+      if (session.revokedAtMs !== null) {
+        // Allow pre-rotation access token from the same session family to revoke the active child session on logout.
+        const activeFamilyMember = this.db
+          .select({ id: authSessions.id })
+          .from(authSessions)
+          .where(
+            and(
+              eq(authSessions.familyId, session.familyId),
+              isNull(authSessions.revokedAtMs),
+              gt(authSessions.expiresAtMs, now),
+            ),
+          )
+          .get();
+        if (!activeFamilyMember) {
+          throw new AppError({
+            code: 'AUTH_INVALID_CREDENTIALS',
+            status: 401,
+            message: 'Session has been revoked or logged out',
+            details: { reason: 'session_revoked' },
+          });
+        }
+      }
+      return {
+        actorUserId: claims.sub,
+        sessionId: session.id,
+        familyId: session.familyId,
+      };
+    } catch (err) {
+      if (err instanceof AppError) {
+        throw err;
+      }
+      const joseCode = (err as { code?: unknown })?.code;
+      if (joseCode === 'ERR_JWT_EXPIRED') {
+        throw new AppError({
+          code: 'AUTH_TOKEN_EXPIRED',
+          status: 401,
+          message: 'Access token expired',
+          retryable: true,
+          details: { reason: 'token_expired' },
+        });
+      }
+      throw new AppError({
+        code: 'AUTH_INVALID_CREDENTIALS',
+        status: 401,
+        message: 'Invalid access token',
+        details: { reason: 'invalid_token' },
+      });
+    }
+  }
+
+  async logout(
+    sessionId: string,
+    refreshToken?: string,
+    expectedUserId?: string,
+  ): Promise<void> {
+    const familyIdSet = new Set<string>();
+    const accessRow = this.db
+      .select({ familyId: authSessions.familyId, userId: authSessions.userId })
+      .from(authSessions)
+      .where(eq(authSessions.id, sessionId))
+      .get();
+    if (accessRow) {
+      familyIdSet.add(accessRow.familyId);
+    }
+    const ownerUserId = expectedUserId ?? accessRow?.userId ?? null;
+    if (refreshToken) {
+      const hash = sha256Hex(refreshToken);
+      const refreshRow = this.db
+        .select({ familyId: authSessions.familyId, userId: authSessions.userId })
+        .from(authSessions)
+        .where(eq(authSessions.refreshTokenHash, hash))
+        .get();
+      if (refreshRow && (!ownerUserId || refreshRow.userId === ownerUserId)) {
+        familyIdSet.add(refreshRow.familyId);
+      }
+    }
+    const familyIds = [...familyIdSet].sort();
+    const run = async (): Promise<void> => {
+      this.revokeSessionFamiliesSync(familyIds, sessionId);
+    };
+    let wrapped = run;
+    for (let i = familyIds.length - 1; i >= 0; i -= 1) {
+      const fid = familyIds[i]!;
+      const next = wrapped;
+      wrapped = () => this.runWithFamilyLock(fid, next);
+    }
+    await wrapped();
+  }
+
+  async verifyBearerToken(
+    token: string,
+    opts?: { allowRunner?: boolean },
+  ): Promise<{
+    actorUserId: string;
+    sessionId: string;
+    activeSpaceId: string;
+    sessionKind: SessionKind;
+    authProvenance: AuthProvenance;
+  }> {
+    try {
+      const claims = await verifyAccessJwt(token, {
+        secret: this.config.jwtSecret,
+        issuer: this.config.jwtIssuer,
+      });
+      const session = this.db
+        .select()
+        .from(authSessions)
+        .where(eq(authSessions.id, claims.sid))
+        .get();
+      if (!session || session.revokedAtMs !== null || session.expiresAtMs <= Date.now()) {
+        throw new AppError({
+          code: 'AUTH_INVALID_CREDENTIALS',
+          status: 401,
+          message: 'Session has been revoked or logged out',
+          details: { reason: 'session_revoked' },
+        });
+      }
+      const sessionKind: SessionKind = isRunnerSessionId(claims.sid) ? 'runner' : 'user';
+      if (sessionKind === 'runner' && opts?.allowRunner !== true) {
+        throw new AppError({
+          code: 'AUTH_FORBIDDEN',
+          status: 403,
+          message: 'Runner control tokens are restricted to runner endpoints',
+          details: { reason: 'runner_session_forbidden' },
+        });
+      }
+      const authProvenance =
+        sessionKind === 'runner' ? RUNNER_PROVENANCE : provenanceFromRow(session);
+      return {
+        actorUserId: claims.sub,
+        sessionId: claims.sid,
+        activeSpaceId: claims.spaceId,
+        sessionKind,
+        authProvenance,
+      };
+    } catch (err) {
+      if (err instanceof AppError) {
+        throw err;
+      }
+      const joseCode = (err as { code?: unknown })?.code;
+      if (joseCode === 'ERR_JWT_EXPIRED') {
+        throw new AppError({
+          code: 'AUTH_TOKEN_EXPIRED',
+          status: 401,
+          message: 'Access token expired',
+          retryable: true,
+          details: { reason: 'token_expired' },
+        });
+      }
+      throw new AppError({
+        code: 'AUTH_INVALID_CREDENTIALS',
+        status: 401,
+        message: 'Invalid access token',
+        details: { reason: 'invalid_token' },
+      });
+    }
+  }
+}

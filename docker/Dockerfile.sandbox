@@ -1,0 +1,40 @@
+# syntax=docker/dockerfile:1.7
+FROM node:24-bookworm-slim
+
+RUN apt-get update \
+  && apt-get install -y --no-install-recommends git ca-certificates tini curl ripgrep \
+  && rm -rf /var/lib/apt/lists/*
+
+RUN groupadd --gid 10001 wisle \
+  && useradd --uid 10001 --gid 10001 --create-home --home-dir /home/wisle --shell /bin/bash wisle \
+  && mkdir -p /home/wisle/.dsh/workspace /opt/wisle/harness /opt/wisle/vendor \
+  && chown -R wisle:wisle /home/wisle
+
+WORKDIR /opt/wisle/harness
+
+RUN printf '{"name":"wisle-sandbox-harness","version":"1.0.0","private":true}\n' > /opt/wisle/harness/package.json \
+  && npm install --omit=dev --no-audit --no-fund @deepseek-ai/dsh@0.2.3-alpha.3 \
+  && npm cache clean --force
+
+COPY --chown=wisle:wisle docker/vendor/ /opt/wisle/vendor/
+COPY --chown=wisle:wisle docker/wisle-sandbox-plugin/ /opt/wisle/harness/node_modules/wisle-sandbox-plugin/
+COPY --chown=wisle:wisle docker/sandbox-patch.yml /opt/wisle/sandbox-patch.yml
+COPY --chown=wisle:wisle docker/sandbox-entrypoint.mjs /opt/wisle/sandbox-entrypoint.mjs
+
+ENV HOME=/home/wisle \
+    DSH_HOME=/home/wisle/.dsh \
+    DSH_HARNESS_ROOT=/opt/wisle/harness \
+    NODE_PATH=/opt/wisle/harness/node_modules \
+    WISLE_VENDOR_DIR=/opt/wisle/vendor \
+    DSH_CLOUD_ISOLATED_HOME=1 \
+    WISLE_RUNNER_ISOLATED=1 \
+    PORT=8788 \
+    NODE_ENV=production
+
+VOLUME ["/home/wisle/.dsh"]
+EXPOSE 8788
+
+USER wisle
+WORKDIR /home/wisle/.dsh/workspace
+
+ENTRYPOINT ["/usr/bin/tini", "--", "node", "/opt/wisle/sandbox-entrypoint.mjs"]

@@ -1,0 +1,562 @@
+import { existsSync } from 'node:fs';
+import type { Server as HttpServer, IncomingMessage } from 'node:http';
+import { dirname, join } from 'node:path';
+import type { Duplex } from 'node:stream';
+import { Hono } from 'hono';
+import { WebSocketServer } from 'ws';
+import { createConfig, type ConfigOverrides, type WisleCloudConfig } from './config.js';
+import {
+  createDatabaseFromConfig,
+  initializeDatabaseFromConfig,
+  type AnyDatabaseHandle,
+  type PgPoolLike,
+  type SqliteDb,
+} from './db/index.js';
+import { createRequireAuthMiddleware } from './modules/auth/middleware.js';
+import { AdminAuditService } from './modules/admin/audit.js';
+import { createRequireAdminMiddleware } from './modules/admin/auth.js';
+import { AdminQueryService } from './modules/admin/queries.js';
+import { createAdminRoutes, createPublicSiteRoutes } from './modules/admin/routes.js';
+import { SiteConfigService } from './modules/admin/site-config.js';
+import { ExternalOAuthService } from './modules/auth/external-oauth.js';
+import { createAuthRoutes, createBrowserAuthRoutes } from './modules/auth/routes.js';
+import { AuthService, type GithubCodeExchanger } from './modules/auth/service.js';
+import { createBillingRoutes } from './modules/billing/routes.js';
+import { BillingService } from './modules/billing/service.js';
+import { SubscriptionService } from './modules/billing/subscription-service.js';
+import {
+  createMcpOAuthRoutes,
+  McpOAuthService,
+  type McpOAuthCodeExchanger,
+} from './modules/credentials/mcp-oauth.js';
+import { createCredentialRoutes } from './modules/credentials/routes.js';
+import { createRunnerCredentialRoutes } from './modules/credentials/runner-routes.js';
+import {
+  CredentialsService,
+  type UpstreamCredentialRevoker,
+  type UpstreamOAuthRefresher,
+} from './modules/credentials/service.js';
+import { createDeviceRoutes } from './modules/devices/routes.js';
+import { DevicesService } from './modules/devices/service.js';
+import {
+  createFederationWellKnownRoutes,
+  createLinkedServersRoutes,
+} from './modules/federation/routes.js';
+import { FederationService } from './modules/federation/service.js';
+import { createIdentityRoutes, IdentityService } from './modules/identity/service.js';
+import {
+  MobileGatewayService,
+  type CloudGitExecutor,
+  type SpaceUpstreamBridge,
+} from './modules/mobile-gateway/gateway.js';
+import { createMobileStaticRoutes } from './modules/mobile-gateway/static-spa.js';
+import {
+  CloudMetricsRegistry,
+  createObservabilityHandlers,
+} from './modules/observability/metrics.js';
+import { ConfirmationService } from './modules/runtime/confirmation-service.js';
+import { BundleService } from './modules/runtime/bundle-service.js';
+import { HandoffService } from './modules/runtime/handoff-service.js';
+import {
+  createHandoffPackRoutes,
+  createRuntimeRoutes,
+  createSpaceProxyRoutes,
+} from './modules/runtime/routes.js';
+import {
+  SpaceRuntimeService,
+  type DockerSandboxDriverOptions,
+  type ExecutionMode,
+  type SandboxDriver,
+} from './modules/runtime/sandbox-driver.js';
+import type { RunnerSpawnFactory } from './modules/runtime/self-hosted-runner.js';
+import { SpaceSessionService } from './modules/runtime/session-service.js';
+import { SpaceWsProxyService, assertNoPathTraversal } from './modules/runtime/space-proxy.js';
+import { createSiteStaticRoutes } from './modules/site/static.js';
+import { createDefaultLandingRoutes } from './modules/site/default-landing.js';
+import { AppError } from './shared/errors.js';
+import { errorJson, getRequestId, type AppEnv } from './shared/http.js';
+
+export interface CreateAppOptions {
+  config?: ConfigOverrides;
+  dbHandle?: AnyDatabaseHandle;
+  pgPool?: PgPoolLike;
+  oauthRefresher?: UpstreamOAuthRefresher;
+  upstreamRevoker?: UpstreamCredentialRevoker;
+  githubExchanger?: GithubCodeExchanger;
+  externalOAuthFetch?: typeof fetch;
+  mcpOAuthCodeExchanger?: McpOAuthCodeExchanger;
+  cloudGitExecutor?: CloudGitExecutor;
+  runnerSpawnFactory?: RunnerSpawnFactory;
+  dockerDriverOptions?: DockerSandboxDriverOptions;
+  customDrivers?: Partial<Record<ExecutionMode, SandboxDriver>>;
+  spaceUpstreamBridge?: SpaceUpstreamBridge;
+  now?: () => number;
+}
+
+export interface WisleCloudAppContext {
+  app: Hono<AppEnv>;
+  config: WisleCloudConfig;
+  dbHandle: AnyDatabaseHandle;
+  services: {
+    identity: IdentityService;
+    auth: AuthService;
+    externalOAuth: ExternalOAuthService;
+    billing: BillingService;
+    subscription: SubscriptionService;
+    credentials: CredentialsService;
+    mcpOAuth: McpOAuthService;
+    devices: DevicesService;
+    runtime: SpaceRuntimeService;
+    handoff: HandoffService;
+    bundle: BundleService;
+    confirmation: ConfirmationService;
+    session: SpaceSessionService;
+    mobileGateway: MobileGatewayService;
+    spaceWsProxy: SpaceWsProxyService;
+    metrics: CloudMetricsRegistry;
+    adminAudit: AdminAuditService;
+    siteConfig: SiteConfigService;
+    adminQueries: AdminQueryService;
+    federation: FederationService;
+  };
+  attachWebSockets(server: HttpServer): { close(): Promise<void> };
+  close(): Promise<void>;
+}
+
+function createPgLegacyServiceProxy(): SqliteDb {
+  const fail = () => {
+    throw new AppError({
+      code: 'RUNTIME_UNAVAILABLE',
+      status: 501,
+      message:
+        'PostgreSQL runtime requires async queries; synchronous SQLite service method cannot execute against PgDb',
+    });
+  };
+  return new Proxy(
+    {},
+    {
+      get(_target, prop) {
+        if (prop === 'then') return undefined;
+        return fail;
+      },
+    },
+  ) as unknown as SqliteDb;
+}
+
+export function createWisleCloudApp(options: CreateAppOptions = {}): WisleCloudAppContext {
+  const config = createConfig(options.config);
+  const dbHandle =
+    options.dbHandle ?? createDatabaseFromConfig(config, { pgPool: options.pgPool });
+  const serviceDb: SqliteDb =
+    dbHandle.dialect === 'sqlite' ? dbHandle.db : createPgLegacyServiceProxy();
+
+  const identity = new IdentityService(serviceDb);
+  const auth = new AuthService(config, serviceDb, identity, options.githubExchanger);
+  const federation = new FederationService(config, serviceDb, identity, {
+    now: options.now,
+  });
+  const externalOAuth = new ExternalOAuthService(config, serviceDb, identity, auth, {
+    fetchImpl: options.externalOAuthFetch,
+    federationBridge: federation,
+  });
+  const billing = new BillingService(config, serviceDb, identity);
+  const subscription = new SubscriptionService(config, serviceDb, identity, billing, {
+    now: options.now,
+  });
+  billing.setSubscriptionService(subscription);
+  identity.setSubscriptionContext(subscription, config);
+  const credentials = new CredentialsService(config, serviceDb, identity, {
+    oauthRefresher: options.oauthRefresher,
+    upstreamRevoker: options.upstreamRevoker,
+    subscriptionService: subscription,
+  });
+  const mcpOAuth = new McpOAuthService(
+    config,
+    serviceDb,
+    identity,
+    credentials,
+    options.mcpOAuthCodeExchanger,
+  );
+  const devices = new DevicesService(config, serviceDb, identity);
+  const runnerTokenProvider =
+    options.dockerDriverOptions?.runnerTokenProvider ??
+    (options.dockerDriverOptions?.healthProbe && !options.dockerDriverOptions?.fetchImpl
+      ? undefined
+      : {
+          mintToken: async (input: { actorUserId: string; spaceId: string; runnerId: string }) => {
+            const issued = await auth.mintRunnerAccessToken({
+              userId: input.actorUserId,
+              spaceId: input.spaceId,
+            });
+            return { token: issued.token, sessionId: issued.sessionId };
+          },
+          revokeToken: (sessionId: string) => {
+            auth.revokeRunnerSession(sessionId);
+          },
+        });
+  const runtime = new SpaceRuntimeService(
+    config,
+    serviceDb,
+    identity,
+    options.customDrivers,
+    {
+      runnerSpawnFactory: options.runnerSpawnFactory,
+      dockerDriverOptions: options.now
+        ? { ...options.dockerDriverOptions, now: options.dockerDriverOptions?.now ?? options.now }
+        : options.dockerDriverOptions,
+      runnerTokenProvider,
+      subscriptionService: subscription,
+    },
+  );
+  subscription.setActiveSandboxesCounter((ownerUserId) =>
+    runtime.countActiveCloudSandboxesForOwner(ownerUserId),
+  );
+  const handoff = new HandoffService(config, serviceDb, identity, {
+    subscriptionService: subscription,
+  });
+  if (dbHandle.dialect === 'sqlite') {
+    handoff.startSweepTimer();
+  }
+  const confirmation = new ConfirmationService(serviceDb, identity);
+  const session = new SpaceSessionService(serviceDb, identity, billing, {
+    config,
+    subscriptionService: subscription,
+  });
+  const bundle = new BundleService(config, serviceDb, identity, session, billing, {
+    subscriptionService: subscription,
+  });
+  const spaceWsProxy = new SpaceWsProxyService({
+    authService: auth,
+    identityService: identity,
+    runtimeService: runtime,
+    sessionService: session,
+  });
+  const metrics = new CloudMetricsRegistry();
+  const outcomeJournalDir =
+    dbHandle.dialect === 'sqlite' && config.sqlitePath !== ':memory:'
+      ? join(dirname(config.sqlitePath), '.wisle-admin-op-journal')
+      : undefined;
+  const adminAudit = new AdminAuditService(serviceDb, options.now, { outcomeJournalDir });
+  if (dbHandle.dialect === 'sqlite') {
+    try {
+      adminAudit.reconcilePendingOperations();
+    } catch {
+      // Best-effort startup recovery of interrupted admin external operations
+    }
+  }
+  const siteConfig = new SiteConfigService(serviceDb, options.now);
+  const adminQueries = new AdminQueryService({
+    config,
+    db: serviceDb,
+    identity,
+    billing,
+    subscription,
+    devices,
+    runtime,
+    metrics,
+  });
+  const requireAdmin = createRequireAdminMiddleware({
+    config,
+    authService: auth,
+    identityService: identity,
+  });
+  const { handleReadyz, handleMetrics } = createObservabilityHandlers({
+    config,
+    dbHandle,
+    metrics,
+    sources: {
+      serverId: config.serverId,
+      getActiveTunnelDevices: () => devices.registry.getActiveDeviceCount(),
+      getRunningSandboxes: () => runtime.getRunningSandboxCounts(),
+    },
+  });
+
+  // Wire cloud ConfirmationProvider events directly into Space Mux stream.
+  confirmation.setHooks({
+    onAsked: (item) => {
+      session.emitMuxPayload(item.spaceId, {
+        type: 'approval/requested',
+        sessionId: item.sessionId,
+        approvalId: item.approvalId,
+        toolName: item.toolName,
+        reason: item.reason,
+      });
+    },
+    onResolved: (item) => {
+      session.emitMuxPayload(item.spaceId, {
+        type: 'approval/resolved',
+        sessionId: item.sessionId,
+        approvalId: item.approvalId,
+        outcome: item.status,
+      });
+    },
+  });
+
+  const mobileGateway = new MobileGatewayService({
+    config,
+    authService: auth,
+    identityService: identity,
+    credentialsService: credentials,
+    devicesService: devices,
+    runtimeService: runtime,
+    confirmationService: confirmation,
+    sessionService: session,
+    cloudGitExecutor: options.cloudGitExecutor,
+    upstreamBridge: options.spaceUpstreamBridge,
+  });
+
+  const requireAuth = createRequireAuthMiddleware(auth);
+  const requireRunnerAuth = createRequireAuthMiddleware(auth, { allowRunner: true });
+  const app = new Hono<AppEnv>();
+
+  app.use('*', metrics.createHttpMiddleware());
+  app.use('*', async (c, next) => {
+    getRequestId(c);
+    const rawIncomingUrl = c.env?.incoming?.url;
+    if (
+      rawIncomingUrl &&
+      (rawIncomingUrl.startsWith('/spaces/') || rawIncomingUrl.startsWith('/api/v1/spaces/'))
+    ) {
+      assertNoPathTraversal(rawIncomingUrl);
+    }
+    await next();
+  });
+
+  app.onError((err, c) => errorJson(c, err));
+  app.notFound((c) => {
+    const pathname = new URL(c.req.url).pathname;
+    if (pathname === '/api' || pathname.startsWith('/api/')) {
+      return errorJson(
+        c,
+        new AppError({
+          code: 'VALIDATION_ERROR',
+          status: 404,
+          message: `Route ${c.req.method} ${pathname} not found`,
+        }),
+      );
+    }
+    return c.text('404 Not Found', 404);
+  });
+
+  app.get('/healthz', (c) => c.json({ ok: true, serverId: config.serverId }));
+  app.get('/readyz', handleReadyz);
+  app.get('/metrics', handleMetrics);
+
+  // Built-in self-hosted OAuth2 PKCE authorize page + Space HTTP reverse proxy + optional Mobile SPA
+  app.route('/', createBrowserAuthRoutes(auth, externalOAuth, config));
+  if (config.mobileWebDistDir && existsSync(config.mobileWebDistDir)) {
+    app.route('/', createMobileStaticRoutes(config.mobileWebDistDir));
+  }
+  app.route(
+    '/spaces',
+    createSpaceProxyRoutes({
+      runtimeService: runtime,
+      identityService: identity,
+      sessionService: session,
+      requireAuth,
+      maxProxyBodyBytes: config.maxProxyBodyBytes,
+    }),
+  );
+
+  const v1 = new Hono<AppEnv>();
+  v1.route('/', createAuthRoutes(auth, identity, requireAuth, externalOAuth, config));
+  v1.route('/site', createPublicSiteRoutes(siteConfig));
+  v1.route(
+    '/billing',
+    createBillingRoutes(billing, requireAuth, {
+      subscriptionService: subscription,
+      config,
+      authService: auth,
+      identityService: identity,
+      requireAdmin,
+      onAdminAuditInTx: (tx, entry) => {
+        adminAudit.recordInTx(tx, entry);
+      },
+    }),
+  );
+  v1.route(
+    '/admin',
+    createAdminRoutes({
+      config,
+      requireAdmin,
+      queries: adminQueries,
+      audit: adminAudit,
+      siteConfig,
+      billing,
+      subscription,
+      devices,
+      runtime,
+    }),
+  );
+  v1.route('/spaces', createIdentityRoutes(identity, requireAuth, subscription));
+  const { credentialsRouter, modelRoutesRouter } = createCredentialRoutes(credentials, requireAuth);
+  v1.route('/credentials', credentialsRouter);
+  v1.route('/model-routes', modelRoutesRouter);
+  v1.route('/runner', createRunnerCredentialRoutes(credentials, requireRunnerAuth));
+  v1.route('/mcp-oauth', createMcpOAuthRoutes(mcpOAuth, requireAuth, config));
+  v1.route('/devices', createDeviceRoutes(devices, requireAuth));
+  v1.route('/linked-servers', createLinkedServersRoutes(federation, requireAuth, config));
+  v1.route(
+    '/handoffs',
+    createHandoffPackRoutes({
+      handoffService: handoff,
+      maxHandoffPackBytes: config.maxHandoffPackBytes,
+      requireAuth,
+    }),
+  );
+  v1.route(
+    '/spaces',
+    createRuntimeRoutes({
+      runtimeService: runtime,
+      handoffService: handoff,
+      confirmationService: confirmation,
+      sessionService: session,
+      bundleService: bundle,
+      billingService: billing,
+      subscriptionService: subscription,
+      config,
+      maxBundleBytes: config.maxBundleBytes,
+      requireAuth,
+    }),
+  );
+
+  app.route('/api/v1', v1);
+  app.route('/', createFederationWellKnownRoutes(federation, auth, config, externalOAuth));
+  if (config.siteDir && existsSync(config.siteDir)) {
+    app.route('/', createSiteStaticRoutes(config.siteDir));
+  } else {
+    app.route('/', createDefaultLandingRoutes(config));
+  }
+
+  const attachWebSockets = (httpServer: HttpServer) => {
+    const deviceWss = new WebSocketServer({ noServer: true });
+    const mobileWss = new WebSocketServer({
+      noServer: true,
+      handleProtocols(protocols) {
+        if (protocols.has('wisle.v1')) return 'wisle.v1';
+        return false;
+      },
+    });
+    const spaceMuxWss = new WebSocketServer({
+      noServer: true,
+      handleProtocols(protocols) {
+        if (protocols.has('wisle.v1')) return 'wisle.v1';
+        return false;
+      },
+    });
+
+    deviceWss.on('connection', (socket, req) => {
+      devices.handleTunnelConnection(socket, req);
+    });
+
+    mobileWss.on('connection', (socket, req) => {
+      mobileGateway.handleConnection(socket, req);
+    });
+
+    const onUpgrade = (req: IncomingMessage, socket: Duplex, head: Buffer) => {
+      const url = new URL(req.url || '/', 'http://localhost');
+      if (url.pathname === '/api/v1/devices/tunnel') {
+        deviceWss.handleUpgrade(req, socket, head, (ws) => {
+          deviceWss.emit('connection', ws, req);
+        });
+        return;
+      }
+      if (url.pathname === '/mobile/v2/ws') {
+        mobileWss.handleUpgrade(req, socket, head, (ws) => {
+          mobileWss.emit('connection', ws, req);
+        });
+        return;
+      }
+      const spaceMuxMatch = /^\/spaces\/([^/]+)\/api\/remote\.mux$/.exec(url.pathname);
+      if (spaceMuxMatch) {
+        const spaceId = decodeURIComponent(spaceMuxMatch[1]!);
+        spaceMuxWss.handleUpgrade(req, socket, head, (ws) => {
+          void spaceWsProxy.handleMuxConnection(ws, req, spaceId);
+        });
+        return;
+      }
+      socket.write('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n');
+      socket.destroy();
+    };
+
+    httpServer.on('upgrade', onUpgrade);
+
+    return {
+      async close() {
+        httpServer.off('upgrade', onUpgrade);
+        devices.registry.closeAll();
+        mobileGateway.closeAll();
+        spaceWsProxy.closeAll();
+        await Promise.all([
+          new Promise<void>((resolve) => deviceWss.close(() => resolve())),
+          new Promise<void>((resolve) => mobileWss.close(() => resolve())),
+          new Promise<void>((resolve) => spaceMuxWss.close(() => resolve())),
+        ]);
+      },
+    };
+  };
+
+  return {
+    app,
+    config,
+    dbHandle,
+    services: {
+      identity,
+      auth,
+      externalOAuth,
+      billing,
+      subscription,
+      credentials,
+      mcpOAuth,
+      devices,
+      runtime,
+      handoff,
+      bundle,
+      confirmation,
+      session,
+      mobileGateway,
+      spaceWsProxy,
+      metrics,
+      adminAudit,
+      siteConfig,
+      adminQueries,
+      federation,
+    },
+    attachWebSockets,
+    async close() {
+      devices.registry.closeAll();
+      mobileGateway.closeAll();
+      spaceWsProxy.closeAll();
+      handoff.close();
+      try {
+        await runtime.closeAll();
+      } finally {
+        await dbHandle.close();
+      }
+    },
+  };
+}
+
+/**
+ * Asynchronous app initializer: ensures database migrations and connectivity
+ * checks complete (including PostgreSQL DDL migrations) before assembling routes.
+ */
+export async function createWisleCloudAppAsync(
+  options: CreateAppOptions = {},
+): Promise<WisleCloudAppContext> {
+  if (options.dbHandle) {
+    return createWisleCloudApp(options);
+  }
+  const config = createConfig(options.config);
+  const dbHandle = await initializeDatabaseFromConfig(config, { pgPool: options.pgPool });
+  try {
+    return createWisleCloudApp({
+      ...options,
+      config: options.config,
+      dbHandle,
+    });
+  } catch (err) {
+    await dbHandle.close().catch(() => {});
+    throw err;
+  }
+}
