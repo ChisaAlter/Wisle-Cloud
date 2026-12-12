@@ -453,30 +453,70 @@ export function createWisleCloudApp(options: CreateAppOptions = {}): WisleCloudA
       mobileGateway.handleConnection(socket, req);
     });
 
+    const rejectUpgrade = (socket: Duplex, statusLine: string) => {
+      try {
+        if (!socket.destroyed && socket.writable) {
+          socket.write(`HTTP/1.1 ${statusLine}\r\nConnection: close\r\n\r\n`);
+        }
+      } catch {
+        // Ignore secondary write errors on closing/broken sockets
+      } finally {
+        if (!socket.destroyed) {
+          socket.destroy();
+        }
+      }
+    };
+
     const onUpgrade = (req: IncomingMessage, socket: Duplex, head: Buffer) => {
-      const url = new URL(req.url || '/', 'http://localhost');
-      if (url.pathname === '/api/v1/devices/tunnel') {
-        deviceWss.handleUpgrade(req, socket, head, (ws) => {
-          deviceWss.emit('connection', ws, req);
-        });
-        return;
+      try {
+        let url: URL;
+        try {
+          url = new URL(req.url || '/', 'http://localhost');
+        } catch {
+          rejectUpgrade(socket, '400 Bad Request');
+          return;
+        }
+        if (url.pathname === '/api/v1/devices/tunnel') {
+          deviceWss.handleUpgrade(req, socket, head, (ws) => {
+            deviceWss.emit('connection', ws, req);
+          });
+          return;
+        }
+        if (url.pathname === '/mobile/v2/ws') {
+          mobileWss.handleUpgrade(req, socket, head, (ws) => {
+            mobileWss.emit('connection', ws, req);
+          });
+          return;
+        }
+        const spaceMuxMatch = /^\/spaces\/([^/]+)\/api\/remote\.mux$/.exec(url.pathname);
+        if (spaceMuxMatch) {
+          let spaceId: string;
+          try {
+            spaceId = decodeURIComponent(spaceMuxMatch[1]!);
+          } catch {
+            rejectUpgrade(socket, '400 Bad Request');
+            return;
+          }
+          spaceMuxWss.handleUpgrade(req, socket, head, (ws) => {
+            void spaceWsProxy.handleMuxConnection(ws, req, spaceId);
+          });
+          return;
+        }
+        rejectUpgrade(socket, '404 Not Found');
+      } catch (err) {
+        console.error(
+          JSON.stringify({
+            level: 'error',
+            event: 'ws_upgrade_error',
+            url: req.url ?? '',
+            error:
+              err instanceof Error
+                ? { name: err.name, message: err.message, stack: err.stack }
+                : String(err),
+          }),
+        );
+        rejectUpgrade(socket, '500 Internal Server Error');
       }
-      if (url.pathname === '/mobile/v2/ws') {
-        mobileWss.handleUpgrade(req, socket, head, (ws) => {
-          mobileWss.emit('connection', ws, req);
-        });
-        return;
-      }
-      const spaceMuxMatch = /^\/spaces\/([^/]+)\/api\/remote\.mux$/.exec(url.pathname);
-      if (spaceMuxMatch) {
-        const spaceId = decodeURIComponent(spaceMuxMatch[1]!);
-        spaceMuxWss.handleUpgrade(req, socket, head, (ws) => {
-          void spaceWsProxy.handleMuxConnection(ws, req, spaceId);
-        });
-        return;
-      }
-      socket.write('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n');
-      socket.destroy();
     };
 
     httpServer.on('upgrade', onUpgrade);
