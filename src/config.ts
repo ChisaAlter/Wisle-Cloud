@@ -96,6 +96,8 @@ export interface WisleCloudConfig {
   publicOrigin?: string;
   trustProxyHeaders: boolean;
   mcpOAuthAllowedOrigins: string[];
+  oauthAllowPrivateEndpoints: boolean;
+  oauthAllowedPrivateHosts: string[];
   defaultModels: DefaultModelConfig[];
 }
 
@@ -165,6 +167,8 @@ export interface ConfigOverrides {
   publicOrigin?: string;
   trustProxyHeaders?: boolean;
   mcpOAuthAllowedOrigins?: string[];
+  oauthAllowPrivateEndpoints?: boolean;
+  oauthAllowedPrivateHosts?: string[];
   defaultModels?: DefaultModelConfig[];
 }
 
@@ -268,6 +272,8 @@ const EnvSchema = z.object({
   WISLE_PUBLIC_ORIGIN: z.string().url().optional(),
   WISLE_TRUST_PROXY_HEADERS: z.enum(['true', 'false', '1', '0']).optional(),
   WISLE_MCP_OAUTH_ALLOWED_ORIGINS: z.string().optional(),
+  WISLE_OAUTH_ALLOW_PRIVATE_ENDPOINTS: z.enum(['true', 'false', '1', '0']).optional(),
+  WISLE_OAUTH_ALLOWED_PRIVATE_HOSTS: z.string().optional(),
 });
 
 const DEFAULT_MODELS: DefaultModelConfig[] = [
@@ -558,6 +564,28 @@ export function createConfig(
     overrides.smtpConfigured ??
     Boolean(parsedEnv.WISLE_SMTP_HOST?.trim() && parsedEnv.WISLE_SMTP_FROM?.trim());
 
+  const requestedOAuthAllowPrivate =
+    overrides.oauthAllowPrivateEndpoints ??
+    (parsedEnv.WISLE_OAUTH_ALLOW_PRIVATE_ENDPOINTS === 'true' ||
+      parsedEnv.WISLE_OAUTH_ALLOW_PRIVATE_ENDPOINTS === '1');
+  const oauthAllowPrivateEndpoints =
+    serverMode === 'official' ? false : Boolean(requestedOAuthAllowPrivate);
+  const rawAllowedPrivateHosts =
+    overrides.oauthAllowedPrivateHosts ??
+    (parsedEnv.WISLE_OAUTH_ALLOWED_PRIVATE_HOSTS
+      ? parsedEnv.WISLE_OAUTH_ALLOWED_PRIVATE_HOSTS.split(',')
+      : []);
+  const oauthAllowedPrivateHosts =
+    serverMode === 'official'
+      ? []
+      : Array.from(
+          new Set(
+            rawAllowedPrivateHosts
+              .map((entry) => entry.trim().toLowerCase())
+              .filter(Boolean),
+          ),
+        );
+
   return {
     serverId,
     serverMode,
@@ -663,6 +691,8 @@ export function createConfig(
             .map((s) => s.trim())
             .filter(Boolean)
         : []),
+    oauthAllowPrivateEndpoints,
+    oauthAllowedPrivateHosts,
     defaultModels: overrides.defaultModels ?? DEFAULT_MODELS,
   };
 }

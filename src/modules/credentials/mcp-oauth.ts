@@ -7,6 +7,13 @@ import type { SqliteDb } from '../../db/index.js';
 import { mcpOAuthStates } from '../../db/schema.js';
 import { AppError } from '../../shared/errors.js';
 import { okJson, parseJsonBody, type AppEnv } from '../../shared/http.js';
+import {
+  assertSafeOutboundUrl,
+  createOutboundPolicyFromConfig,
+  OutboundHttpError,
+  securePostForm,
+  type OutboundHttpPolicy,
+} from '../../shared/outbound-http.js';
 import { computePkceS256Challenge } from '../auth/crypto.js';
 import { isAllowedRedirectUri } from '../auth/service.js';
 import type { IdentityService } from '../identity/service.js';
@@ -84,14 +91,17 @@ function escapeHtml(value: string): string {
     .replace(/'/g, '&#39;');
 }
 
-async function defaultMcpCodeExchanger(input: {
-  tokenEndpoint: string;
-  code: string;
-  redirectUri: string;
-  clientId: string;
-  clientSecret?: string;
-  codeVerifier: string;
-}): Promise<McpOAuthTokenExchangeResult> {
+async function defaultMcpCodeExchanger(
+  input: {
+    tokenEndpoint: string;
+    code: string;
+    redirectUri: string;
+    clientId: string;
+    clientSecret?: string;
+    codeVerifier: string;
+  },
+  policy: OutboundHttpPolicy,
+): Promise<McpOAuthTokenExchangeResult> {
   const form = new URLSearchParams({
     grant_type: 'authorization_code',
     code: input.code,
@@ -103,18 +113,34 @@ async function defaultMcpCodeExchanger(input: {
     form.set('client_secret', input.clientSecret);
   }
 
-  const res = await fetch(input.tokenEndpoint, {
-    method: 'POST',
-    headers: {
-      'content-type': 'application/x-www-form-urlencoded',
-      accept: 'application/json',
-    },
-    body: form.toString(),
-  });
+  let res;
+  try {
+    res = await securePostForm(input.tokenEndpoint, form.toString(), {
+      policy,
+      headers: {
+        'content-type': 'application/x-www-form-urlencoded',
+        accept: 'application/json',
+      },
+    });
+  } catch (err) {
+    if (err instanceof OutboundHttpError) {
+      console.warn(
+        JSON.stringify({
+          event: 'mcp_oauth_exchange_outbound_error',
+          reason: err.reason,
+        }),
+      );
+    }
+    throw new AppError({
+      code: 'AUTH_PKCE_INVALID',
+      status: 400,
+      message: 'MCP OAuth token exchange failed',
+    });
+  }
 
   let payload: Record<string, unknown> = {};
   try {
-    const parsed = (await res.json()) as unknown;
+    const parsed = res.json();
     if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
       payload = parsed as Record<string, unknown>;
     }
@@ -122,17 +148,19 @@ async function defaultMcpCodeExchanger(input: {
     // Non-JSON token endpoint error
   }
 
-  if (!res.ok) {
-    const errMsg =
-      typeof payload.error_description === 'string'
-        ? payload.error_description
-        : typeof payload.error === 'string'
-          ? payload.error
-          : `HTTP ${res.status}`;
+  if (res.status < 200 || res.status >= 300) {
+    const errCode = typeof payload.error === 'string' ? payload.error : '';
+    console.warn(
+      JSON.stringify({
+        event: 'mcp_oauth_exchange_upstream_error',
+        status: res.status,
+        ...(errCode ? { errorCode: errCode } : {}),
+      }),
+    );
     throw new AppError({
       code: 'AUTH_PKCE_INVALID',
       status: 400,
-      message: `MCP OAuth token exchange failed: ${errMsg}`,
+      message: 'MCP OAuth token exchange failed',
     });
   }
 
@@ -163,6 +191,7 @@ async function defaultMcpCodeExchanger(input: {
 }
 
 export class McpOAuthService {
+  private readonly outboundPolicy: OutboundHttpPolicy;
   private readonly codeExchanger: McpOAuthCodeExchanger;
 
   constructor(
@@ -171,8 +200,11 @@ export class McpOAuthService {
     private readonly identity: IdentityService,
     private readonly credentials: CredentialsService,
     codeExchanger?: McpOAuthCodeExchanger,
+    options?: { outboundPolicy?: Partial<OutboundHttpPolicy> },
   ) {
-    this.codeExchanger = codeExchanger ?? defaultMcpCodeExchanger;
+    this.outboundPolicy = createOutboundPolicyFromConfig(config, options?.outboundPolicy);
+    this.codeExchanger =
+      codeExchanger ?? ((input) => defaultMcpCodeExchanger(input, this.outboundPolicy));
   }
 
   startMcpOAuth(
@@ -195,9 +227,9 @@ export class McpOAuthService {
       callbackBaseUrl?: string;
     },
   ) {
-    assertHttpOrHttpsUrl(input.serverUrl, 'serverUrl');
-    assertHttpOrHttpsUrl(input.authorizationEndpoint, 'authorizationEndpoint');
-    assertHttpOrHttpsUrl(input.tokenEndpoint, 'tokenEndpoint');
+    assertSafeOutboundUrl(input.serverUrl, 'serverUrl', this.outboundPolicy);
+    assertSafeOutboundUrl(input.authorizationEndpoint, 'authorizationEndpoint', this.outboundPolicy);
+    assertSafeOutboundUrl(input.tokenEndpoint, 'tokenEndpoint', this.outboundPolicy);
 
     const spaceId = input.scope === 'space' ? (input.spaceId ?? null) : null;
     if (input.scope === 'space') {
