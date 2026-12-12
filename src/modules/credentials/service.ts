@@ -5,6 +5,13 @@ import type { WisleCloudConfig } from '../../config.js';
 import type { SqliteDb } from '../../db/index.js';
 import { credentials } from '../../db/schema.js';
 import { AppError } from '../../shared/errors.js';
+import {
+  assertSafeOutboundUrl,
+  createOutboundPolicyFromConfig,
+  OutboundHttpError,
+  securePostForm,
+  type OutboundHttpPolicy,
+} from '../../shared/outbound-http.js';
 import type { SubscriptionService } from '../billing/subscription-service.js';
 import { IdentityService, newId } from '../identity/service.js';
 import {
@@ -174,6 +181,7 @@ function matchesModelPattern(pattern: string, model: string): boolean {
 
 export class CredentialsService {
   private readonly leaseEvents = new EventEmitter();
+  private readonly outboundPolicy: OutboundHttpPolicy;
   private oauthRefresher: UpstreamOAuthRefresher;
   private upstreamRevoker?: UpstreamCredentialRevoker;
   private subscriptionService?: SubscriptionService;
@@ -186,10 +194,12 @@ export class CredentialsService {
       oauthRefresher?: UpstreamOAuthRefresher;
       upstreamRevoker?: UpstreamCredentialRevoker;
       subscriptionService?: SubscriptionService;
+      outboundPolicy?: Partial<OutboundHttpPolicy>;
     } = {},
   ) {
     this.leaseEvents.setMaxListeners(100);
     this.subscriptionService = deps.subscriptionService;
+    this.outboundPolicy = createOutboundPolicyFromConfig(config, deps.outboundPolicy);
     this.oauthRefresher =
       deps.oauthRefresher ??
       (async (input) => {
@@ -210,18 +220,48 @@ export class CredentialsService {
           form.set('scope', input.scopes.join(' '));
         }
 
-        const res = await fetch(input.tokenUrl, {
-          method: 'POST',
-          headers: {
-            'content-type': 'application/x-www-form-urlencoded',
-            accept: 'application/json',
-          },
-          body: form.toString(),
-        });
+        let res;
+        try {
+          res = await securePostForm(input.tokenUrl, form.toString(), {
+            policy: this.outboundPolicy,
+            headers: {
+              'content-type': 'application/x-www-form-urlencoded',
+              accept: 'application/json',
+            },
+          });
+        } catch (err) {
+          if (err instanceof OutboundHttpError) {
+            console.warn(
+              JSON.stringify({
+                event: 'oauth_refresh_outbound_error',
+                credentialId: input.credentialId,
+                provider: input.provider,
+                reason: err.reason,
+              }),
+            );
+            if (
+              err.reason === 'BLOCKED_TARGET' ||
+              err.reason === 'INVALID_URL' ||
+              err.reason === 'REDIRECT_BLOCKED'
+            ) {
+              throw new AppError({
+                code: 'VALIDATION_ERROR',
+                status: 400,
+                message: 'Upstream OAuth endpoint is not allowed',
+              });
+            }
+          }
+          throw new AppError({
+            code: 'CREDENTIAL_LEASE_TIMEOUT',
+            status: 503,
+            message: 'Upstream OAuth token refresh failed',
+            retryable: true,
+          });
+        }
 
         let bodyJson: Record<string, unknown> = {};
         try {
-          const parsed = (await res.json()) as unknown;
+          const parsed = res.json();
           if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
             bodyJson = parsed as Record<string, unknown>;
           }
@@ -229,8 +269,17 @@ export class CredentialsService {
           // Non-JSON upstream error body
         }
 
-        if (!res.ok) {
+        if (res.status < 200 || res.status >= 300) {
           const errCode = typeof bodyJson.error === 'string' ? bodyJson.error : '';
+          console.warn(
+            JSON.stringify({
+              event: 'oauth_refresh_upstream_error',
+              credentialId: input.credentialId,
+              provider: input.provider,
+              status: res.status,
+              ...(errCode ? { errorCode: errCode } : {}),
+            }),
+          );
           if (
             res.status === 400 ||
             res.status === 401 ||
@@ -238,13 +287,13 @@ export class CredentialsService {
             errCode === 'invalid_client'
           ) {
             throw new OAuthPermanentRefreshError(
-              `Upstream OAuth refresh failed (${res.status}): ${errCode || 'invalid_grant'}`,
+              'Upstream OAuth token refresh was rejected; re-authorization is required',
             );
           }
           throw new AppError({
             code: 'CREDENTIAL_LEASE_TIMEOUT',
             status: 503,
-            message: `Upstream OAuth refresh transient error (${res.status})`,
+            message: 'Upstream OAuth token refresh failed',
             retryable: true,
           });
         }
@@ -300,6 +349,16 @@ export class CredentialsService {
     const provider = input.provider.trim().toLowerCase();
     const modelPattern = (input.modelPattern || '*').trim();
     const spaceId = input.scope === 'space' ? (input.spaceId ?? null) : null;
+
+    if (input.authKind === 'oauth') {
+      const oauthSecret = input.secret as OAuthSecretPayload;
+      if (oauthSecret.tokenUrl) {
+        assertSafeOutboundUrl(oauthSecret.tokenUrl, 'secret.tokenUrl', this.outboundPolicy);
+      }
+      if (oauthSecret.serverUrl) {
+        assertSafeOutboundUrl(oauthSecret.serverUrl, 'secret.serverUrl', this.outboundPolicy);
+      }
+    }
 
     let spaceExecutionOwnerId: string | null = null;
     if (input.scope === 'space') {

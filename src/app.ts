@@ -75,6 +75,7 @@ import { createSiteStaticRoutes } from './modules/site/static.js';
 import { createDefaultLandingRoutes } from './modules/site/default-landing.js';
 import { AppError } from './shared/errors.js';
 import { errorJson, getRequestId, type AppEnv } from './shared/http.js';
+import type { OutboundHttpPolicy } from './shared/outbound-http.js';
 
 export interface CreateAppOptions {
   config?: ConfigOverrides;
@@ -85,6 +86,7 @@ export interface CreateAppOptions {
   githubExchanger?: GithubCodeExchanger;
   externalOAuthFetch?: typeof fetch;
   mcpOAuthCodeExchanger?: McpOAuthCodeExchanger;
+  outboundPolicy?: Partial<OutboundHttpPolicy>;
   cloudGitExecutor?: CloudGitExecutor;
   runnerSpawnFactory?: RunnerSpawnFactory;
   dockerDriverOptions?: DockerSandboxDriverOptions;
@@ -169,6 +171,7 @@ export function createWisleCloudApp(options: CreateAppOptions = {}): WisleCloudA
     oauthRefresher: options.oauthRefresher,
     upstreamRevoker: options.upstreamRevoker,
     subscriptionService: subscription,
+    outboundPolicy: options.outboundPolicy,
   });
   const mcpOAuth = new McpOAuthService(
     config,
@@ -176,6 +179,7 @@ export function createWisleCloudApp(options: CreateAppOptions = {}): WisleCloudA
     identity,
     credentials,
     options.mcpOAuthCodeExchanger,
+    { outboundPolicy: options.outboundPolicy },
   );
   const devices = new DevicesService(config, serviceDb, identity);
   const runnerTokenProvider =

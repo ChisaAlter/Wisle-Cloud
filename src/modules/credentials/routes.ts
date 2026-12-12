@@ -3,6 +3,25 @@ import { z } from 'zod';
 import { okJson, parseJsonBody, type AppEnv } from '../../shared/http.js';
 import type { CredentialsService } from './service.js';
 
+const OAuthEndpointUrlSchema = z
+  .string()
+  .url()
+  .refine(
+    (raw) => {
+      try {
+        const parsed = new URL(raw);
+        return (
+          (parsed.protocol === 'https:' || parsed.protocol === 'http:') &&
+          parsed.username === '' &&
+          parsed.password === ''
+        );
+      } catch {
+        return false;
+      }
+    },
+    { message: 'OAuth endpoint URL must use http(s) without embedded credentials' },
+  );
+
 const UpsertCredentialSchema = z.discriminatedUnion('authKind', [
   z.object({
     id: z.string().min(1).optional(),
@@ -29,10 +48,10 @@ const UpsertCredentialSchema = z.discriminatedUnion('authKind', [
       accessToken: z.string().min(1),
       refreshToken: z.string().min(1),
       expiresAtMs: z.number().int().positive(),
-      tokenUrl: z.string().url().optional(),
+      tokenUrl: OAuthEndpointUrlSchema.optional(),
       clientId: z.string().min(1).optional(),
       clientSecret: z.string().min(1).optional(),
-      serverUrl: z.string().url().optional(),
+      serverUrl: OAuthEndpointUrlSchema.optional(),
       scopes: z.array(z.string()).optional(),
     }),
   }),
