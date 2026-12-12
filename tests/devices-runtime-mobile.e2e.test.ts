@@ -641,4 +641,258 @@ describe('Wisle-Cloud Devices Tunnel, Runtime, Handoff, Confirmation & Mobile Ga
       expect(closed.code).toBe(4001);
     });
   });
+
+  it('unpacks nested mobile approval respond payloads, supports pending replay rpcId, and rejects invalid or unmatched approvals', async () => {
+    await withTempCloudServer({}, async ({ server }) => {
+      const reg = await apiJson(server.baseUrl, '/api/v1/auth/register', {
+        method: 'POST',
+        body: { username: 'appruser', email: 'appr@example.com', password: 'password123' },
+      });
+      const jwt = reg.json.data.accessToken as string;
+      const userId = reg.json.data.user.id as string;
+      const spaceId = reg.json.data.defaultSpace.id as string;
+
+      const session = server.ctx.services.session.createSession(userId, spaceId, {
+        title: 'Approval Contract Session',
+      });
+      const sessionId = session.sessionId;
+
+      const mobileWs = new WebSocket(`${server.wsBaseUrl}/mobile/v2/ws`, {
+        headers: { authorization: `Bearer ${jwt}` },
+      });
+      const helloPromise = nextWsJson(mobileWs, (m) => m.type === 'mobile.hello_ack');
+      await waitForWsOpen(mobileWs);
+      await helloPromise;
+
+      const sendRespond = async (requestId: string, payload: unknown) => {
+        const respPromise = nextWsJson(
+          mobileWs,
+          (m) => m.type === 'dshd.host.rpc.response' && m.payload?.requestId === requestId,
+        );
+        mobileWs.send(
+          JSON.stringify({
+            type: 'dshd.host.rpc.request',
+            requestId,
+            method: 'respond',
+            payload,
+          }),
+        );
+        return respPromise;
+      };
+
+      // Subscribe mux for live approval push frames (cloud::<spaceId>::<seq>)
+      const subAckPromise = nextWsJson(
+        mobileWs,
+        (m) => m.type === 'dshd.host.rpc.response' && m.payload?.requestId === 'mux_live',
+      );
+      mobileWs.send(JSON.stringify({ type: 'dshd.host.mux.subscribe', requestId: 'mux_live' }));
+      expect((await subAckPromise).payload.ok).toBe(true);
+
+      // 1. Live push rpcId (cloud::<spaceId>::<seq>) with nested mobile contract for allowed-once, rejected, snooze
+      const liveCases: Array<{
+        outcome: 'allowed-once' | 'rejected' | 'snooze';
+        expectedStatus: 'allowed-once' | 'rejected' | 'snoozed';
+      }> = [
+        { outcome: 'allowed-once', expectedStatus: 'allowed-once' },
+        { outcome: 'rejected', expectedStatus: 'rejected' },
+        { outcome: 'snooze', expectedStatus: 'snoozed' },
+      ];
+
+      for (const tc of liveCases) {
+        const askedPromise = nextWsJson(
+          mobileWs,
+          (m) =>
+            m.type === 'dshd.host.mux.frame' &&
+            m.payload?.envelope?.payload?.type === 'approval/requested',
+        );
+        const req = server.ctx.services.confirmation.createConfirmationRequest(userId, spaceId, {
+          sessionId,
+          kind: 'tool_approval',
+          permissionTier: 'run',
+          toolName: 'subprocess.exec',
+          title: `Live ${tc.outcome}`,
+          reason: `Test live nested ${tc.outcome}`,
+        });
+        const askedFrame = await askedPromise;
+        const liveRpcId = askedFrame.payload.rpcId as string;
+        expect(liveRpcId).toMatch(new RegExp(`^cloud::${spaceId}::\\d+$`));
+
+        const resolvedPromise = nextWsJson(
+          mobileWs,
+          (m) =>
+            m.type === 'dshd.host.mux.frame' &&
+            m.payload?.envelope?.payload?.type === 'approval/resolved' &&
+            m.payload?.envelope?.payload?.approvalId === req.approvalId,
+        );
+        const ack = await sendRespond(`rpc_live_${tc.outcome}`, {
+          rpcId: liveRpcId,
+          value: {
+            sessionId,
+            approvalId: req.approvalId,
+            outcome: tc.outcome,
+          },
+        });
+        expect(ack.payload.ok).toBe(true);
+        expect(ack.payload.value.status).toBe('accepted');
+        expect(ack.payload.value.outcome).toBe(tc.expectedStatus);
+        const resolvedFrame = await resolvedPromise;
+        expect(resolvedFrame.payload.envelope.payload.outcome).toBe(tc.expectedStatus);
+
+        // Idempotent retry on already-resolved approval still returns ok: true
+        const retryAck = await sendRespond(`rpc_retry_${tc.outcome}`, {
+          rpcId: liveRpcId,
+          value: {
+            sessionId,
+            approvalId: req.approvalId,
+            outcome: tc.outcome,
+          },
+        });
+        expect(retryAck.payload.ok).toBe(true);
+        expect(retryAck.payload.value.status).toBe('already-resolved');
+      }
+
+      // 2. Failure paths must return ok: false with VALIDATION_ERROR and leave pending approvals intact
+      const guardAskedPromise = nextWsJson(
+        mobileWs,
+        (m) =>
+          m.type === 'dshd.host.mux.frame' &&
+          m.payload?.envelope?.payload?.type === 'approval/requested',
+      );
+      const guardPending = server.ctx.services.confirmation.createConfirmationRequest(
+        userId,
+        spaceId,
+        {
+          sessionId,
+          kind: 'tool_approval',
+          permissionTier: 'run',
+          toolName: 'subprocess.exec',
+          title: 'Pending guard approval',
+          reason: 'Must stay pending on invalid respond payloads',
+        },
+      );
+      const guardAskedFrame = await guardAskedPromise;
+      const guardLiveRpcId = guardAskedFrame.payload.rpcId as string;
+
+      // 2a. Non-existent approvalId -> not-pending mapped to ok: false
+      const missingIdAck = await sendRespond('rpc_not_found', {
+        rpcId: guardLiveRpcId,
+        value: {
+          sessionId,
+          approvalId: 'apr_does_not_exist',
+          outcome: 'allowed-once',
+        },
+      });
+      expect(missingIdAck.payload.ok).toBe(false);
+      expect(missingIdAck.payload.code).toBe('VALIDATION_ERROR');
+
+      // 2b. Missing approvalId with live cloud::<spaceId>::<seq> rpcId -> ok: false
+      const noApprovalIdAck = await sendRespond('rpc_missing_approval_id', {
+        rpcId: guardLiveRpcId,
+        value: {
+          sessionId,
+          outcome: 'allowed-once',
+        },
+      });
+      expect(noApprovalIdAck.payload.ok).toBe(false);
+      expect(noApprovalIdAck.payload.code).toBe('VALIDATION_ERROR');
+
+      // 2c. Unsupported outcome -> ok: false (never silently coerced to rejected)
+      const badOutcomeAck = await sendRespond('rpc_bad_outcome', {
+        rpcId: guardLiveRpcId,
+        value: {
+          sessionId,
+          approvalId: guardPending.approvalId,
+          outcome: 'not-a-valid-decision',
+        },
+      });
+      expect(badOutcomeAck.payload.ok).toBe(false);
+      expect(badOutcomeAck.payload.code).toBe('VALIDATION_ERROR');
+
+      // 2d. value: null without top-level decision -> ok: false (no runtime TypeError)
+      const nullValueAck = await sendRespond('rpc_null_value', {
+        approvalId: guardPending.approvalId,
+        value: null,
+      });
+      expect(nullValueAck.payload.ok).toBe(false);
+      expect(nullValueAck.payload.code).toBe('VALIDATION_ERROR');
+
+      // Verify guardPending was NOT mutated by any of the failed calls
+      const stillPending = server.ctx.services.confirmation.listPending(userId, spaceId);
+      expect(stillPending.map((item) => item.approvalId)).toEqual([guardPending.approvalId]);
+
+      // 3. Replayed pending approval (cloud::<spaceId>::pending::<approvalId>) on fresh mux subscribe
+      const replayWs = new WebSocket(`${server.wsBaseUrl}/mobile/v2/ws`, {
+        headers: { authorization: `Bearer ${jwt}` },
+      });
+      const replayHelloPromise = nextWsJson(replayWs, (m) => m.type === 'mobile.hello_ack');
+      await waitForWsOpen(replayWs);
+      await replayHelloPromise;
+
+      const replayFramePromise = nextWsJson(
+        replayWs,
+        (m) =>
+          m.type === 'dshd.host.mux.frame' &&
+          m.payload?.envelope?.payload?.type === 'approval/requested' &&
+          m.payload?.envelope?.payload?.approvalId === guardPending.approvalId,
+      );
+      const replaySubPromise = nextWsJson(
+        replayWs,
+        (m) => m.type === 'dshd.host.rpc.response' && m.payload?.requestId === 'mux_replay',
+      );
+      replayWs.send(JSON.stringify({ type: 'dshd.host.mux.subscribe', requestId: 'mux_replay' }));
+      expect((await replaySubPromise).payload.ok).toBe(true);
+      const replayFrame = await replayFramePromise;
+      const pendingRpcId = replayFrame.payload.rpcId as string;
+      expect(pendingRpcId).toBe(`cloud::${spaceId}::pending::${guardPending.approvalId}`);
+
+      // 3a. Nested mobile payload with replayed pending rpcId
+      const replayAckPromise = nextWsJson(
+        replayWs,
+        (m) => m.type === 'dshd.host.rpc.response' && m.payload?.requestId === 'rpc_replay_nested',
+      );
+      replayWs.send(
+        JSON.stringify({
+          type: 'dshd.host.rpc.request',
+          requestId: 'rpc_replay_nested',
+          method: 'respond',
+          payload: {
+            rpcId: pendingRpcId,
+            value: {
+              sessionId,
+              approvalId: guardPending.approvalId,
+              outcome: 'allowed-once',
+            },
+          },
+        }),
+      );
+      const replayAck = await replayAckPromise;
+      expect(replayAck.payload.ok).toBe(true);
+      expect(replayAck.payload.value.status).toBe('accepted');
+      expect(replayAck.payload.value.outcome).toBe('allowed-once');
+
+      // 3b. Fallback extraction of <approvalId> from cloud::<spaceId>::pending::<approvalId> when approvalId is omitted
+      const fallbackReq = server.ctx.services.confirmation.createConfirmationRequest(
+        userId,
+        spaceId,
+        {
+          sessionId,
+          kind: 'tool_approval',
+          permissionTier: 'run',
+          toolName: 'subprocess.exec',
+          title: 'Pending rpcId fallback',
+          reason: 'Verify pending rpcId fallback extraction',
+        },
+      );
+      const fallbackAck = await sendRespond('rpc_pending_rpcid_fallback', {
+        rpcId: `cloud::${spaceId}::pending::${fallbackReq.approvalId}`,
+        value: 'deny',
+      });
+      expect(fallbackAck.payload.ok).toBe(true);
+      expect(fallbackAck.payload.value.status).toBe('accepted');
+      expect(fallbackAck.payload.value.outcome).toBe('rejected');
+
+      replayWs.close();
+      mobileWs.close();
+    });
+  });
 });
