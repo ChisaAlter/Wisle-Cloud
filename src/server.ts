@@ -70,10 +70,72 @@ if (isEntrypoint) {
   const running = await startWisleCloudServer();
   console.log(`Wisle-Cloud listening on ${running.baseUrl} (mode=${running.ctx.config.serverMode})`);
 
-  const shutdown = async () => {
-    await running.close();
-    process.exit(0);
+  const SHUTDOWN_TIMEOUT_MS = 10_000;
+  let shuttingDown = false;
+
+  const formatFatalError = (err: unknown) =>
+    err instanceof Error ? { name: err.name, message: err.message, stack: err.stack } : String(err);
+
+  const shutdown = async (exitCode: number, reason: string) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+
+    const timer = setTimeout(() => {
+      console.error(
+        JSON.stringify({
+          level: 'error',
+          event: 'shutdown_timeout',
+          reason,
+          timeoutMs: SHUTDOWN_TIMEOUT_MS,
+        }),
+      );
+      process.exit(exitCode || 1);
+    }, SHUTDOWN_TIMEOUT_MS);
+    timer.unref();
+
+    let finalExitCode = exitCode;
+    try {
+      await running.close();
+    } catch (closeErr) {
+      finalExitCode = exitCode || 1;
+      console.error(
+        JSON.stringify({
+          level: 'error',
+          event: 'shutdown_error',
+          reason,
+          error: formatFatalError(closeErr),
+        }),
+      );
+    } finally {
+      clearTimeout(timer);
+    }
+    process.exit(finalExitCode);
   };
-  process.once('SIGINT', shutdown);
-  process.once('SIGTERM', shutdown);
+
+  process.once('SIGINT', () => {
+    void shutdown(0, 'SIGINT');
+  });
+  process.once('SIGTERM', () => {
+    void shutdown(0, 'SIGTERM');
+  });
+  process.on('uncaughtException', (err) => {
+    console.error(
+      JSON.stringify({
+        level: 'error',
+        event: 'uncaught_exception',
+        error: formatFatalError(err),
+      }),
+    );
+    void shutdown(1, 'uncaughtException');
+  });
+  process.on('unhandledRejection', (reason) => {
+    console.error(
+      JSON.stringify({
+        level: 'error',
+        event: 'unhandled_rejection',
+        error: formatFatalError(reason),
+      }),
+    );
+    void shutdown(1, 'unhandledRejection');
+  });
 }
