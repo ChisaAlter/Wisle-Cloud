@@ -362,7 +362,10 @@ describe('Real Sandbox Plugin Switch Endpoints, Auth Hardening, Driver & Volume 
         attachmentCount: 1,
       });
       expect(stage1.json.rootDigest).toMatch(/^[0-9a-f]{64}$/);
-      expect(existsSync(join(srv.dshHome, '.wisle-staging', opId, 'session.v4.jsonl'))).toBe(true);
+      expect(
+        existsSync(join(srv.dshHome, '.wisle-staging', opId, 'session.v4.jsonl.zstd')) ||
+          existsSync(join(srv.dshHome, '.wisle-staging', opId, 'session.v4.jsonl')),
+      ).toBe(true);
       expect(existsSync(join(srv.dshHome, 'sessions'))).toBe(false);
       expect(existsSync(join(srv.dshHome, 'attachments'))).toBe(false);
       expect(srv.observedSessionIds).toEqual([]); // Must not expose staged session to sessionQuery
@@ -430,12 +433,14 @@ describe('Real Sandbox Plugin Switch Endpoints, Auth Hardening, Driver & Volume 
 
       // 5. Simulate live cloud Harness appending a new Turn + new file attachment to active JSONL
       const pluginMod = await import(PLUGIN_URL);
+      const activeFileName =
+        pluginMod.resolveSessionCompression() === 'zstd' ? 'session.v4.jsonl.zstd' : 'session.v4.jsonl';
       const activeJsonlPath = join(
         srv.dshHome,
         'sessions',
         pluginMod.projectKey(activate.json.cwd),
         pluginMod.encodeSegment(sessionId),
-        'session.v4.jsonl',
+        activeFileName,
       );
       expect(existsSync(activeJsonlPath)).toBe(true);
 
@@ -470,11 +475,12 @@ describe('Real Sandbox Plugin Switch Endpoints, Auth Hardening, Driver & Volume 
           data: { text: 'Cloud assistant processed report.csv' },
         },
       ];
-      appendFileSync(
-        activeJsonlPath,
-        `${newTurnEvents.map((e) => JSON.stringify(e)).join('\n')}\n`,
-        'utf8',
-      );
+      const appendedText = `${newTurnEvents.map((e) => JSON.stringify(e)).join('\n')}\n`;
+      if (activeFileName.endsWith('.zstd')) {
+        appendFileSync(activeJsonlPath, pluginMod.encodeSessionDiskBuffer(Buffer.from(appendedText, 'utf8'), 'zstd'));
+      } else {
+        appendFileSync(activeJsonlPath, appendedText, 'utf8');
+      }
 
       // 6. Export active session with durable freeze
       const freezeOpId = 'sw_op_export_back_002';
@@ -562,7 +568,7 @@ describe('Real Sandbox Plugin Switch Endpoints, Auth Hardening, Driver & Volume 
       expect(existsSync(join(srv.dshHome, '.wisle-staging', abortedOpId))).toBe(false);
       expect(existsSync(join(srv.dshHome, '.wisle-frozen', `${sessionId}.json`))).toBe(false);
       // Active session JSONL remains intact with all 5 events
-      const stillOnDisk = readFileSync(activeJsonlPath, 'utf8').trim().split('\n');
+      const stillOnDisk = pluginMod.decodeSessionDiskText(readFileSync(activeJsonlPath)).trim().split('\n');
       expect(stillOnDisk.length).toBe(6); // 1 header + 5 events
     } finally {
       await srv.close();

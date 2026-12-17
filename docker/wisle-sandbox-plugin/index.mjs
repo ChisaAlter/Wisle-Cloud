@@ -17,6 +17,50 @@ import { createRequire } from 'node:module';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
+import { constants as zlibConstants, zstdCompressSync, zstdDecompressSync } from 'node:zlib';
+
+const ZSTD_MAGIC = 0xfd2fb528;
+const ZSTD_CHECKSUM_OPTS =
+  typeof zlibConstants?.ZSTD_c_checksumFlag === 'number'
+    ? { params: { [zlibConstants.ZSTD_c_checksumFlag]: 1 } }
+    : undefined;
+
+export function resolveSessionCompression() {
+  const configured = String(process.env.WISLE_SANDBOX_SESSION_COMPRESSION || '').trim().toLowerCase();
+  if (configured === 'none') return 'none';
+  if (typeof zstdCompressSync === 'function' && typeof zstdDecompressSync === 'function') {
+    return 'zstd';
+  }
+  return 'none';
+}
+
+export function encodeSessionDiskBuffer(jsonlBuffer, compression = resolveSessionCompression()) {
+  const buf = Buffer.isBuffer(jsonlBuffer) ? jsonlBuffer : Buffer.from(String(jsonlBuffer || ''), 'utf8');
+  if (compression !== 'zstd' || typeof zstdCompressSync !== 'function') {
+    return buf;
+  }
+  const text = buf.toString('utf8');
+  const firstNl = text.indexOf('\n');
+  if (firstNl < 0 || firstNl === text.length - 1) {
+    return zstdCompressSync(buf, ZSTD_CHECKSUM_OPTS);
+  }
+  const headerFrame = zstdCompressSync(Buffer.from(text.slice(0, firstNl + 1), 'utf8'), ZSTD_CHECKSUM_OPTS);
+  const bodySlice = text.slice(firstNl + 1);
+  if (!bodySlice) return headerFrame;
+  const bodyFrame = zstdCompressSync(Buffer.from(bodySlice, 'utf8'), ZSTD_CHECKSUM_OPTS);
+  return Buffer.concat([headerFrame, bodyFrame]);
+}
+
+export function decodeSessionDiskText(rawBytes) {
+  if (!Buffer.isBuffer(rawBytes)) return String(rawBytes || '');
+  if (rawBytes.length >= 4 && rawBytes.readUInt32LE(0) === ZSTD_MAGIC) {
+    if (typeof zstdDecompressSync !== 'function') {
+      throw new SandboxPluginError(500, 'ZSTD_UNAVAILABLE', 'Node runtime does not support zstdDecompressSync');
+    }
+    return zstdDecompressSync(rawBytes).toString('utf8');
+  }
+  return rawBytes.toString('utf8');
+}
 
 const execFileAsync = promisify(execFile);
 const MAX_BODY_BYTES = 256 * 1024;
@@ -452,7 +496,7 @@ function computeContentDigest(sessionId, jsonlBytes, attachmentEntries) {
  * - `seq` must be strictly contiguous (`prev + 1`, no duplicates, no gaps, no out-of-order)
  */
 export function parseAndVerifySessionJsonl(rawBytes, options = {}) {
-  const text = Buffer.isBuffer(rawBytes) ? rawBytes.toString('utf8') : String(rawBytes || '');
+  const text = decodeSessionDiskText(rawBytes);
   const lines = text
     .split(/\r?\n/)
     .map((line) => line.trim())
@@ -774,7 +818,7 @@ function buildJsonlPayloadBuffer(sessionId, resolvedCwd, body) {
       seq: nextSeq,
       type: 'session/title',
       time: updatedAt,
-      data: { title },
+      data: { title, messageSeqs: [], source: { kind: 'user' } },
     });
   }
 
@@ -890,13 +934,16 @@ function findActiveSessionFileOnDisk(dshHome, sessionId, preferredCwd = '') {
   if (!existsSync(sessionsRoot)) return null;
 
   const encodedSession = encodeSegment(sessionId);
+  const candidateNames = ['session.v4.jsonl.zstd', 'session.v4.jsonl'];
   if (preferredCwd) {
-    const preferredPath = assertNoSymlinkUnder(
-      dshHome,
-      join(sessionsRoot, projectKey(preferredCwd), encodedSession, 'session.v4.jsonl'),
-    );
-    if (existsSync(preferredPath)) {
-      return preferredPath;
+    for (const fileName of candidateNames) {
+      const preferredPath = assertNoSymlinkUnder(
+        dshHome,
+        join(sessionsRoot, projectKey(preferredCwd), encodedSession, fileName),
+      );
+      if (existsSync(preferredPath)) {
+        return preferredPath;
+      }
     }
   }
 
@@ -905,15 +952,17 @@ function findActiveSessionFileOnDisk(dshHome, sessionId, preferredCwd = '') {
   const projectEntries = readdirSync(sessionsRoot, { withFileTypes: true });
   for (const entry of projectEntries) {
     if (entry.name.startsWith('.') || entry.isSymbolicLink() || !entry.isDirectory()) continue;
-    const candidate = assertNoSymlinkUnder(
-      dshHome,
-      join(sessionsRoot, entry.name, encodedSession, 'session.v4.jsonl'),
-    );
-    if (!existsSync(candidate)) continue;
-    const st = statSync(candidate);
-    if (st.isFile() && st.mtimeMs >= bestMtime) {
-      bestMtime = st.mtimeMs;
-      bestMatch = candidate;
+    for (const fileName of candidateNames) {
+      const candidate = assertNoSymlinkUnder(
+        dshHome,
+        join(sessionsRoot, entry.name, encodedSession, fileName),
+      );
+      if (!existsSync(candidate)) continue;
+      const st = statSync(candidate);
+      if (st.isFile() && st.mtimeMs >= bestMtime) {
+        bestMtime = st.mtimeMs;
+        bestMatch = candidate;
+      }
     }
   }
   return bestMatch;
@@ -1043,7 +1092,10 @@ export async function handleMaterializeSession({
     }
   }
 
-  const finalSessionRelPath = join('sessions', projectKey(resolvedCwd), encodeSegment(rawSessionId), 'session.v4.jsonl');
+  const sessionCompression = resolveSessionCompression();
+  const sessionFileName = sessionCompression === 'zstd' ? 'session.v4.jsonl.zstd' : 'session.v4.jsonl';
+  const diskSessionBuffer = encodeSessionDiskBuffer(jsonlBuffer, sessionCompression);
+  const finalSessionRelPath = join('sessions', projectKey(resolvedCwd), encodeSegment(rawSessionId), sessionFileName);
 
   if (staging) {
     const stagingDir = getStagingDir(dshHome, operationId);
@@ -1065,9 +1117,9 @@ export async function handleMaterializeSession({
         });
       }
 
-      const jsonlRelPath = 'session.v4.jsonl';
+      const jsonlRelPath = sessionFileName;
       const stagedSessionPath = assertNoSymlinkUnder(dshHome, join(stagingDir, jsonlRelPath));
-      atomicWriteFile(stagedSessionPath, jsonlBuffer);
+      atomicWriteFile(stagedSessionPath, diskSessionBuffer);
 
       const verified = verifySessionDiskArtifacts({
         sessionPath: stagedSessionPath,
@@ -1176,7 +1228,7 @@ export async function handleMaterializeSession({
     }
 
     const sessionPath = assertNoSymlinkUnder(dshHome, join(dshHome, finalSessionRelPath));
-    atomicWriteFile(sessionPath, jsonlBuffer);
+    atomicWriteFile(sessionPath, diskSessionBuffer);
     writtenSessionPath = sessionPath;
 
     const verified = verifySessionDiskArtifacts({
