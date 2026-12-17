@@ -693,6 +693,7 @@ describe('Phase 2 Sandbox Wake Execution, Bot State Staging/Activation, Cordis d
       dockerfileInstallsWhaleAndShared: true,
       dshSharedExportsComplete: true,
       dshWhalePresetAndExportsComplete: true,
+      whalePeersSupportDockerfileDsh: true,
     });
 
     const closure = buildMod.verifyWhaleSandboxClosure(REPO_ROOT);

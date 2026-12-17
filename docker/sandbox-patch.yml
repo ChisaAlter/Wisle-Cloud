@@ -8,4 +8,4 @@
     - id: wisle-sandbox-bridge
       name: file:///opt/wisle/harness/node_modules/wisle-sandbox-plugin/index.mjs
     - id: dsh-whale
-      name: dsh-whale
+      name: file:///opt/wisle/harness/node_modules/dsh-whale/lib/index.js
