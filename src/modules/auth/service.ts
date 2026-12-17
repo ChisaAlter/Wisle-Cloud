@@ -1,5 +1,5 @@
 import { randomBytes, timingSafeEqual } from 'node:crypto';
-import { and, eq, gt, inArray, isNull, lte, or } from 'drizzle-orm';
+import { and, desc, eq, gt, inArray, isNull, lte, or } from 'drizzle-orm';
 import type { WisleCloudConfig } from '../../config.js';
 import type { SqliteDb } from '../../db/index.js';
 import { authPkceCodes, authRefreshRotations, authSessions } from '../../db/schema.js';
@@ -40,6 +40,14 @@ export interface GithubProfile {
 export type GithubCodeExchanger = (code: string) => Promise<GithubProfile>;
 
 export type SessionKind = 'user' | 'runner';
+
+export interface ActiveUserSessionView {
+  id: string;
+  isCurrent: boolean;
+  createdAtMs: number;
+  expiresAtMs: number;
+  authProvider: string;
+}
 
 const NOREPLY_EMAIL_SUFFIX = '@users.noreply.wisle.local';
 const REFRESH_IDEMPOTENCY_GRACE_MS = 60_000;
@@ -265,7 +273,7 @@ export class AuthService {
         cloudSandbox: true,
         githubApp: true,
         portableBundle: true,
-        emailVerification: this.config.smtpConfigured,
+        emailVerification: false,
       },
       defaultModels: this.config.defaultModels,
     };
@@ -274,7 +282,9 @@ export class AuthService {
   async changePassword(
     userId: string,
     input: { currentPassword?: string; newPassword: string },
-  ): Promise<void> {
+    currentSessionId?: string,
+  ): Promise<{ revokedOtherSessions: number }> {
+    this.assertPasswordEnabled();
     const newPassword = input.newPassword ?? '';
     if (newPassword.length < 8 || newPassword.length > 256) {
       throw new AppError({
@@ -313,6 +323,134 @@ export class AuthService {
 
     const nextHash = await hashPassword(newPassword);
     this.identity.updateUserPasswordHash(userId, nextHash);
+    const revokedOtherSessions = await this.revokeOtherUserSessions(userId, currentSessionId);
+    return { revokedOtherSessions };
+  }
+
+  listUserSessions(userId: string, currentSessionId?: string): ActiveUserSessionView[] {
+    const now = Date.now();
+    const keepFamilyId = currentSessionId
+      ? (this.db
+          .select({ familyId: authSessions.familyId })
+          .from(authSessions)
+          .where(and(eq(authSessions.id, currentSessionId), eq(authSessions.userId, userId)))
+          .get()?.familyId ?? null)
+      : null;
+
+    const rows = this.db
+      .select()
+      .from(authSessions)
+      .where(
+        and(
+          eq(authSessions.userId, userId),
+          isNull(authSessions.revokedAtMs),
+          gt(authSessions.expiresAtMs, now),
+        ),
+      )
+      .orderBy(desc(authSessions.createdAtMs), desc(authSessions.id))
+      .all();
+
+    return rows
+      .filter((row) => !isRunnerSessionId(row.id))
+      .map((row) => ({
+        id: row.id,
+        isCurrent:
+          row.id === currentSessionId ||
+          (keepFamilyId !== null && row.familyId === keepFamilyId),
+        createdAtMs: row.createdAtMs,
+        expiresAtMs: row.expiresAtMs,
+        authProvider: row.authProviderId || row.authMethod,
+      }));
+  }
+
+  async revokeUserSession(
+    userId: string,
+    targetSessionId: string,
+  ): Promise<{ revoked: boolean; sessionId: string }> {
+    const cleanId = targetSessionId.trim();
+    if (!cleanId || isRunnerSessionId(cleanId)) {
+      throw new AppError({
+        code: 'VALIDATION_ERROR',
+        status: 404,
+        message: 'Session not found',
+      });
+    }
+    const row = this.db
+      .select()
+      .from(authSessions)
+      .where(and(eq(authSessions.id, cleanId), eq(authSessions.userId, userId)))
+      .get();
+    if (!row || isRunnerSessionId(row.id)) {
+      throw new AppError({
+        code: 'VALIDATION_ERROR',
+        status: 404,
+        message: 'Session not found',
+      });
+    }
+    await this.runWithFamilyLock(row.familyId, async () => {
+      this.revokeSessionFamiliesSync([row.familyId], row.id);
+    });
+    return { revoked: true, sessionId: row.id };
+  }
+
+  async revokeOtherUserSessions(userId: string, keepSessionId?: string): Promise<number> {
+    const keepRow = keepSessionId
+      ? this.db
+          .select({ familyId: authSessions.familyId })
+          .from(authSessions)
+          .where(and(eq(authSessions.id, keepSessionId), eq(authSessions.userId, userId)))
+          .get()
+      : undefined;
+    const keepFamilyId = keepRow?.familyId ?? null;
+
+    const candidateRows = this.db
+      .select({
+        id: authSessions.id,
+        familyId: authSessions.familyId,
+      })
+      .from(authSessions)
+      .where(and(eq(authSessions.userId, userId), isNull(authSessions.revokedAtMs)))
+      .all()
+      .filter(
+        (row) =>
+          !isRunnerSessionId(row.id) &&
+          row.id !== keepSessionId &&
+          (keepFamilyId === null || row.familyId !== keepFamilyId),
+      );
+
+    const familyIds = Array.from(new Set(candidateRows.map((row) => row.familyId))).sort();
+    if (familyIds.length === 0) {
+      return 0;
+    }
+
+    let revokedCount = 0;
+    const run = async (): Promise<void> => {
+      const now = Date.now();
+      const activeRows = this.db
+        .select({ id: authSessions.id })
+        .from(authSessions)
+        .where(
+          and(
+            eq(authSessions.userId, userId),
+            inArray(authSessions.familyId, familyIds),
+            isNull(authSessions.revokedAtMs),
+            gt(authSessions.expiresAtMs, now),
+          ),
+        )
+        .all()
+        .filter((row) => !isRunnerSessionId(row.id));
+      revokedCount = activeRows.length;
+      this.revokeSessionFamiliesSync(familyIds);
+    };
+
+    let wrapped = run;
+    for (let i = familyIds.length - 1; i >= 0; i -= 1) {
+      const fid = familyIds[i]!;
+      const next = wrapped;
+      wrapped = () => this.runWithFamilyLock(fid, next);
+    }
+    await wrapped();
+    return revokedCount;
   }
 
   private assertPasswordEnabled(): void {
@@ -1165,6 +1303,54 @@ export class AuthService {
         details: { reason: 'invalid_token' },
       });
     }
+  }
+
+  verifyLogoutRefreshToken(refreshToken: string): {
+    actorUserId: string;
+    sessionId: string;
+    familyId: string;
+  } {
+    const hash = sha256Hex(refreshToken);
+    const now = Date.now();
+    const session = this.db
+      .select()
+      .from(authSessions)
+      .where(eq(authSessions.refreshTokenHash, hash))
+      .get();
+    if (!session || isRunnerSessionId(session.id) || session.expiresAtMs <= now) {
+      throw new AppError({
+        code: 'AUTH_INVALID_CREDENTIALS',
+        status: 401,
+        message: 'Session has been revoked or logged out',
+        details: { reason: 'session_revoked' },
+      });
+    }
+    if (session.revokedAtMs !== null) {
+      const activeFamilyMember = this.db
+        .select({ id: authSessions.id })
+        .from(authSessions)
+        .where(
+          and(
+            eq(authSessions.familyId, session.familyId),
+            isNull(authSessions.revokedAtMs),
+            gt(authSessions.expiresAtMs, now),
+          ),
+        )
+        .get();
+      if (!activeFamilyMember) {
+        throw new AppError({
+          code: 'AUTH_INVALID_CREDENTIALS',
+          status: 401,
+          message: 'Session has been revoked or logged out',
+          details: { reason: 'session_revoked' },
+        });
+      }
+    }
+    return {
+      actorUserId: session.userId,
+      sessionId: session.id,
+      familyId: session.familyId,
+    };
   }
 
   async logout(

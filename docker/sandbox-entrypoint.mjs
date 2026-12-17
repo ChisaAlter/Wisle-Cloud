@@ -9,18 +9,35 @@ import {
 } from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const spaceId = process.env.WISLE_SPACE_ID || '';
 const dshHome = process.env.DSH_HOME || '/home/wisle/.dsh';
 const workspaceDir = join(dshHome, 'workspace');
 const isolatedHome = process.env.DSH_CLOUD_ISOLATED_HOME || '1';
+const configuredInternalToken = (process.env.WISLE_SANDBOX_INTERNAL_TOKEN || '').trim();
+const allowInsecureInternalAuth = process.env.WISLE_ALLOW_INSECURE_INTERNAL_AUTH === '1';
 const host = process.env.HOST || '0.0.0.0';
 const port = Number(process.env.PORT || '8788');
 const stateFilePath = join(dshHome, 'runner-state.json');
 
 const REAL_DSH_BIN = '/opt/wisle/harness/node_modules/@deepseek-ai/dsh/lib/bin.js';
 const SANDBOX_PATCH_PATH = '/opt/wisle/sandbox-patch.yml';
+const ENTRYPOINT_DIR = dirname(fileURLToPath(import.meta.url));
+const PLUGIN_CANDIDATE_PATHS = [
+  '/opt/wisle/harness/node_modules/wisle-sandbox-plugin/index.mjs',
+  join(ENTRYPOINT_DIR, 'wisle-sandbox-plugin', 'index.mjs'),
+];
+
+async function loadSandboxPluginHelpers() {
+  for (const candidate of PLUGIN_CANDIDATE_PATHS) {
+    if (existsSync(candidate)) {
+      return import(pathToFileURL(candidate).href);
+    }
+  }
+  throw new Error('Unable to locate wisle-sandbox-plugin/index.mjs');
+}
 
 function detectContainerIpv4() {
   const ifaces = os.networkInterfaces();
@@ -314,6 +331,86 @@ if (externalEntry && existsSync(externalEntry)) {
     return { record, created: true };
   }
 
+  function materializeSession(payload) {
+    const input = payload && typeof payload === 'object' ? payload : {};
+    const sessionId = typeof input.sessionId === 'string' ? input.sessionId.trim() : '';
+    if (!sessionId) {
+      throw new Error('sessionId is required');
+    }
+    const now = Date.now();
+    const createdAt =
+      typeof input.createdAtMs === 'number' && Number.isFinite(input.createdAtMs)
+        ? input.createdAtMs
+        : now;
+    const updatedAt =
+      typeof input.updatedAtMs === 'number' && Number.isFinite(input.updatedAtMs)
+        ? input.updatedAtMs
+        : createdAt;
+    const rawEvents = Array.isArray(input.events) ? input.events : [];
+    const normalizedEvents = rawEvents
+      .filter((e) => e && typeof e === 'object' && typeof e.type === 'string')
+      .map((e, idx) => ({
+        seq: typeof e.seq === 'number' && Number.isFinite(e.seq) ? e.seq : idx,
+        type: e.type,
+        time: typeof e.time === 'number' && Number.isFinite(e.time) ? e.time : createdAt,
+        data: e.data ?? {},
+        ...(e.surfaceOp !== undefined ? { surfaceOp: e.surfaceOp } : {}),
+        ...(e.ignorable !== undefined ? { ignorable: Boolean(e.ignorable) } : {}),
+      }))
+      .sort((a, b) => a.seq - b.seq);
+    const resolvedCwd =
+      (typeof input.cwd === 'string' && input.cwd.trim()) ||
+      (dshHome ? `${dshHome}/workspace` : `/wisle/spaces/${spaceId}`);
+    const title = (typeof input.title === 'string' && input.title.trim()) || 'Sandbox Session';
+    const lineage = input.lineage && typeof input.lineage === 'object' ? input.lineage : {};
+
+    let existing = sessions.find((s) => s.sessionId === sessionId);
+    if (existing) {
+      existing.title = title;
+      existing.updatedAt = updatedAt;
+      existing.createdAt = existing.createdAt || createdAt;
+      existing.asOfSeq = Math.max(existing.asOfSeq || 0, normalizedEvents.length);
+      existing.cwd = resolvedCwd;
+      existing.events = normalizedEvents;
+      existing.isSeeded = Boolean(lineage.isSeeded);
+      existing.delegationDepth =
+        typeof lineage.delegationDepth === 'number' ? lineage.delegationDepth : 0;
+    } else {
+      existing = {
+        sessionId,
+        spaceId,
+        title,
+        createdAt,
+        updatedAt,
+        asOfSeq: Math.max(1, normalizedEvents.length),
+        blank: false,
+        workspaceId: defaultWorkspaceId,
+        cwd: resolvedCwd,
+        agentPreset: typeof lineage.agentPreset === 'string' ? lineage.agentPreset : undefined,
+        isSeeded: Boolean(lineage.isSeeded),
+        delegationDepth: typeof lineage.delegationDepth === 'number' ? lineage.delegationDepth : 0,
+        events: normalizedEvents,
+      };
+      sessions.push(existing);
+    }
+
+    const targetWs = workspaces[0];
+    if (targetWs && !targetWs.sessionIds.includes(sessionId)) {
+      targetWs.sessionIds.push(sessionId);
+      targetWs.updatedAt = new Date(now).toISOString();
+    }
+    persistState();
+
+    return {
+      ok: true,
+      sessionId,
+      cwd: resolvedCwd,
+      eventCount: normalizedEvents.length,
+      attachmentCount: Array.isArray(input.attachments) ? input.attachments.length : 0,
+      verified: true,
+    };
+  }
+
   function findOrCreateWorkspace(payload) {
     const input = payload && typeof payload === 'object' ? payload : {};
     const rawPath = typeof input.path === 'string' && input.path.trim() ? input.path.trim() : dshHome;
@@ -407,6 +504,37 @@ if (externalEntry && existsSync(externalEntry)) {
         },
       };
     }
+    if (method === 'session/events') {
+      const targetId =
+        (typeof input.sessionId === 'string' && input.sessionId) ||
+        (input.address &&
+        typeof input.address === 'object' &&
+        typeof input.address.sessionId === 'string'
+          ? input.address.sessionId
+          : '') ||
+        (input.args && typeof input.args === 'object' && typeof input.args.sessionId === 'string'
+          ? input.args.sessionId
+          : '');
+      const found = sessions.find((s) => s.sessionId === targetId);
+      if (!found) {
+        return {
+          handled: true,
+          error: {
+            code: 'session/not-found',
+            message: `session "${targetId}" not found`,
+            details: {},
+          },
+        };
+      }
+      return {
+        handled: true,
+        value: {
+          sessionId: found.sessionId,
+          cwd: found.cwd || dshHome || '/',
+          items: Array.isArray(found.events) ? found.events : [],
+        },
+      };
+    }
     if (method === 'workspace/list') {
       return { handled: true, value: { items: workspaces } };
     }
@@ -446,6 +574,150 @@ if (externalEntry && existsSync(externalEntry)) {
         } catch {
           body = raw;
         }
+      }
+
+      if (url.pathname.startsWith('/_wisle/')) {
+        void (async () => {
+          try {
+            const plugin = await loadSandboxPluginHelpers();
+            if (req.method !== 'POST') {
+              res.writeHead(405, { 'content-type': 'application/json' });
+              res.end(JSON.stringify({ ok: false, error: 'Method Not Allowed' }));
+              return;
+            }
+            const auth = plugin.verifySandboxInternalAuth(req, {
+              internalToken: configuredInternalToken,
+              spaceId,
+              allowInsecure: allowInsecureInternalAuth,
+            });
+            if (!auth.ok) {
+              res.writeHead(auth.status, { 'content-type': 'application/json' });
+              res.end(JSON.stringify({ ok: false, code: auth.code, error: auth.error }));
+              return;
+            }
+
+            if (url.pathname === '/_wisle/sessions/materialize') {
+              const result = await plugin.handleMaterializeSession({
+                dshHome,
+                workspaceRoot: workspaceDir,
+                configuredSpaceId: spaceId,
+                body,
+              });
+              if (!result.staged) {
+                materializeSession({
+                  ...(body && typeof body === 'object' ? body : {}),
+                  sessionId: result.rawSessionId,
+                  cwd: result.cwd,
+                });
+              }
+              res.writeHead(200, { 'content-type': 'application/json' });
+              res.end(JSON.stringify(result));
+              return;
+            }
+
+            if (url.pathname === '/_wisle/sessions/export-active') {
+              const result = await plugin.handleExportActiveSession({
+                dshHome,
+                body,
+              });
+              res.writeHead(200, { 'content-type': 'application/json' });
+              res.end(JSON.stringify(result));
+              return;
+            }
+
+            if (url.pathname === '/_wisle/sessions/activate') {
+              const result = await plugin.handleActivateSession({
+                dshHome,
+                body,
+              });
+              const exported = await plugin.handleExportActiveSession({
+                dshHome,
+                body: { sessionId: result.rawSessionId },
+              }).catch(() => null);
+              if (exported) {
+                materializeSession({
+                  sessionId: exported.rawSessionId,
+                  cwd: exported.cwd,
+                  title: exported.title,
+                  createdAtMs: exported.createdAtMs,
+                  updatedAtMs: exported.updatedAtMs,
+                  lineage: exported.lineage,
+                  events: exported.events,
+                  attachments: exported.attachments,
+                });
+              }
+              res.writeHead(200, { 'content-type': 'application/json' });
+              res.end(JSON.stringify(result));
+              return;
+            }
+
+            if (url.pathname === '/_wisle/sessions/discard') {
+              const result = plugin.handleDiscardStaging({
+                dshHome,
+                body,
+              });
+              res.writeHead(200, { 'content-type': 'application/json' });
+              res.end(JSON.stringify(result));
+              return;
+            }
+
+            if (url.pathname === '/_wisle/bots/wake-run') {
+              const result = await plugin.handleBotWakeRun({
+                dshHome,
+                configuredSpaceId: spaceId,
+                body,
+              });
+              res.writeHead(200, { 'content-type': 'application/json' });
+              res.end(JSON.stringify(result));
+              return;
+            }
+
+            if (url.pathname === '/_wisle/bots/state-stage') {
+              const result = plugin.handleBotStateStage({
+                dshHome,
+                body,
+              });
+              res.writeHead(200, { 'content-type': 'application/json' });
+              res.end(JSON.stringify(result));
+              return;
+            }
+
+            if (url.pathname === '/_wisle/bots/state-activate') {
+              const result = plugin.handleBotStateActivate({
+                dshHome,
+                body,
+              });
+              res.writeHead(200, { 'content-type': 'application/json' });
+              res.end(JSON.stringify(result));
+              return;
+            }
+
+            if (url.pathname === '/_wisle/bots/state-export') {
+              const result = plugin.handleBotStateExport({
+                dshHome,
+                body,
+              });
+              res.writeHead(200, { 'content-type': 'application/json' });
+              res.end(JSON.stringify(result));
+              return;
+            }
+
+            res.writeHead(404, { 'content-type': 'application/json' });
+            res.end(JSON.stringify({ ok: false, error: `Unknown internal route: ${url.pathname}` }));
+          } catch (err) {
+            const status = typeof err?.status === 'number' ? err.status : 400;
+            const code = typeof err?.code === 'string' ? err.code : 'SANDBOX_OPERATION_FAILED';
+            res.writeHead(status, { 'content-type': 'application/json' });
+            res.end(
+              JSON.stringify({
+                ok: false,
+                code,
+                error: err instanceof Error ? err.message : 'Internal sandbox operation failed',
+              }),
+            );
+          }
+        })();
+        return;
       }
 
       if (req.method === 'POST' && url.pathname === '/api/host/rpc') {
@@ -513,7 +785,18 @@ if (externalEntry && existsSync(externalEntry)) {
             : url.pathname.slice('/api/'.length);
         const dispatched = dispatchHarnessRpc(rpcMethod, body.payload);
         res.writeHead(200, { 'content-type': 'application/json' });
-        if (dispatched.handled) {
+        if (dispatched.handled && dispatched.error) {
+          res.end(
+            JSON.stringify({
+              type: 'server-response',
+              rpcId: body.rpcId,
+              result: {
+                ok: false,
+                error: dispatched.error,
+              },
+            }),
+          );
+        } else if (dispatched.handled) {
           res.end(
             JSON.stringify({
               type: 'server-response',
@@ -637,6 +920,56 @@ if (externalEntry && existsSync(externalEntry)) {
                     value: { projections: buildControlProjections() },
                   },
                 });
+              } else if (endpoint === 'session/follow') {
+                const p = msg.payload && typeof msg.payload === 'object' ? msg.payload : {};
+                const addr = p.address && typeof p.address === 'object' ? p.address : {};
+                const reqSessionId =
+                  (typeof addr.sessionId === 'string' && addr.sessionId) ||
+                  (typeof p.sessionId === 'string' && p.sessionId) ||
+                  '';
+                const found = sessions.find((s) => s.sessionId === reqSessionId);
+                if (!found) {
+                  streams.delete(msg.streamId);
+                  sendWsJson(socket, {
+                    type: 'error',
+                    streamId: msg.streamId,
+                    error: {
+                      code: 'session/not-found',
+                      message: `session "${reqSessionId}" not found`,
+                      details: {},
+                    },
+                  });
+                } else {
+                  const records = Array.isArray(found.events) ? found.events : [];
+                  sendWsJson(socket, {
+                    type: 'item',
+                    streamId: msg.streamId,
+                    value: {
+                      type: 'snapshot',
+                      header: {
+                        type: 'session',
+                        version: 4,
+                        id: found.sessionId,
+                        createdAt: found.createdAt || found.updatedAt,
+                        cwd: found.cwd || (dshHome ? `${dshHome}/workspace` : `/wisle/spaces/${spaceId}`),
+                        isSeeded: Boolean(found.isSeeded),
+                        delegationDepth: found.delegationDepth || 0,
+                      },
+                      projections: {
+                        kind: 'sequenced',
+                        asOfSeq: found.asOfSeq,
+                        values: {
+                          title: found.title,
+                          sessionListMetadata: { blank: Boolean(found.blank) },
+                        },
+                      },
+                      cursor: records.length,
+                      records,
+                      hasMore: false,
+                      assistantStream: { revision: 0, text: '', thinking: '' },
+                    },
+                  });
+                }
               } else if (endpoint === 'sessionStatus/follow') {
                 sendWsJson(socket, {
                   type: 'item',

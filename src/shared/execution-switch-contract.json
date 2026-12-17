@@ -1,0 +1,259 @@
+{
+  "specVersion": 1,
+  "gate": "G3",
+  "dbDialect": {
+    "productionActive": "sqlite",
+    "sqliteDriver": "better-sqlite3",
+    "pgSchemaParity": true,
+    "pgRuntimeNote": "Wisle-Cloud app.ts currently binds synchronous services to SQLite; pg-schema.ts maintains structural parity pending async service migration."
+  },
+  "states": [
+    "REQUESTED",
+    "FREEZING",
+    "SEALED",
+    "PREPARED",
+    "COMMITTED",
+    "ABORTED"
+  ],
+  "terminalStates": [
+    "COMMITTED",
+    "ABORTED"
+  ],
+  "resourceKinds": [
+    "session",
+    "bot"
+  ],
+  "hostKinds": [
+    "local",
+    "cloud-sandbox",
+    "cloud-local-target"
+  ],
+  "visibilityStates": [
+    "staging",
+    "active",
+    "retired"
+  ],
+  "targetMetadataFields": [
+    "targetMode",
+    "executionTarget",
+    "targetDeviceId",
+    "cloudSessionId",
+    "materialized",
+    "placementEpoch",
+    "rootDigest"
+  ],
+  "verifiedReceiptRequiredFields": [
+    "ok",
+    "verified",
+    "operationId",
+    "rawSessionId",
+    "rootDigest",
+    "targetMode",
+    "targetInstanceId",
+    "cwd"
+  ],
+  "switchApi": {
+    "createOrReplay": "POST /api/v1/spaces/:spaceId/switches",
+    "getOperation": "GET /api/v1/spaces/:spaceId/switches/:operationId",
+    "listOperations": "GET /api/v1/spaces/:spaceId/switches",
+    "seal": "POST /api/v1/spaces/:spaceId/switches/:operationId/seal",
+    "prepare": "POST /api/v1/spaces/:spaceId/switches/:operationId/prepare",
+    "commit": "POST /api/v1/spaces/:spaceId/switches/:operationId/commit",
+    "abort": "POST /api/v1/spaces/:spaceId/switches/:operationId/abort",
+    "exportActiveSession": "POST /api/v1/spaces/:spaceId/sessions/:sessionId/export-active"
+  },
+  "sandboxInternalEndpoints": {
+    "authHeader": "x-wisle-internal-token",
+    "spaceHeader": "x-wisle-space-id",
+    "materialize": "POST /_wisle/sessions/materialize",
+    "exportActive": "POST /_wisle/sessions/export-active",
+    "activate": "POST /_wisle/sessions/activate",
+    "discard": "POST /_wisle/sessions/discard"
+  },
+  "desktopIpcChannels": {
+    "startSwitch": "shell:cloud-switch-start",
+    "getSwitch": "shell:cloud-switch-get",
+    "listPendingSwitches": "shell:cloud-switch-list-pending"
+  },
+  "errorCodes": {
+    "idempotencyDigestMismatch": "IDEMPOTENCY_DIGEST_MISMATCH",
+    "switchAlreadyCommitted": "SWITCH_ALREADY_COMMITTED",
+    "staleLeaseEpoch": "STALE_LEASE_EPOCH",
+    "verificationFailed": "VERIFICATION_FAILED",
+    "internalAuthRequired": "INTERNAL_AUTH_REQUIRED",
+    "botBlockedActiveGroup": "BOT_SWITCH_BLOCKED_ACTIVE_GROUP",
+    "botBlockedActiveWorker": "BOT_SWITCH_BLOCKED_ACTIVE_WORKER",
+    "botBlockedActiveSideChat": "BOT_SWITCH_BLOCKED_ACTIVE_SIDE_CHAT",
+    "botBlockedUnsupportedConsumer": "BOT_SWITCH_BLOCKED_UNSUPPORTED_CONSUMER",
+    "botBlockedPlaintextSecret": "BOT_SWITCH_BLOCKED_PLAINTEXT_SECRET",
+    "approvalAlreadyConsumed": "APPROVAL_ALREADY_CONSUMED",
+    "approvalActionDigestMismatch": "APPROVAL_ACTION_DIGEST_MISMATCH",
+    "approvalExpired": "APPROVAL_EXPIRED",
+    "standingGrantRevoked": "STANDING_GRANT_REVOKED",
+    "groupDeliveryDuplicate": "GROUP_DELIVERY_DUPLICATE",
+    "failoverDisabled": "FAILOVER_DISABLED",
+    "failoverGraceNotElapsed": "FAILOVER_GRACE_NOT_ELAPSED",
+    "failoverPolicyConflict": "FAILOVER_POLICY_CONFLICT",
+    "channelNotTakeoverEligible": "CHANNEL_NOT_TAKEOVER_ELIGIBLE",
+    "outboundPendingReconcile": "OUTBOUND_PENDING_RECONCILE"
+  },
+  "botAccessSurfaces": [
+    "session/list",
+    "workspace/follow",
+    "session/control",
+    "session/search",
+    "session/projections",
+    "sessionStatus/follow",
+    "session/direct"
+  ],
+  "g1Whale": {
+    "schemaVersion": 1,
+    "ownerTagPrefixes": [
+      "dsh-bots:",
+      "dsh-whale:"
+    ],
+    "homeOwnerTag": "dsh-bots:home",
+    "agentPreset": "dsh-bot",
+    "botPlacementsApi": {
+      "list": "GET /api/v1/spaces/:spaceId/bots",
+      "get": "GET /api/v1/spaces/:spaceId/bots/:botId",
+      "upsertPlacement": "PUT /api/v1/spaces/:spaceId/bots/:botId/placement",
+      "renewLease": "POST /api/v1/spaces/:spaceId/bots/:botId/lease/renew",
+      "fencingCheck": "POST /api/v1/spaces/:spaceId/bots/:botId/fencing/check"
+    },
+    "botProxyRoutes": {
+      "rpc": "POST /spaces/:spaceId/dsh-bots/rpc",
+      "events": "GET /spaces/:spaceId/dsh-bots/events",
+      "trustedActorHeader": "x-wisle-trusted-actor-id",
+      "trustedOwnerHeader": "x-wisle-trusted-owner-id",
+      "placementEpochHeader": "x-wisle-placement-epoch",
+      "snapshotRevisionHeader": "x-wisle-snapshot-revision"
+    },
+    "allowedHomeFiles": [
+      "SOUL.md",
+      "NOTES.md",
+      "CREW.md",
+      "plan.md",
+      "avatar.png",
+      "skills/*/SKILL.md",
+      "memory/*.md",
+      "memory/journal/*.md",
+      "reports/**",
+      "decisions/*.tsv"
+    ],
+    "forbiddenTransferPatterns": [
+      "*.db",
+      "*.db-wal",
+      "*.db-shm",
+      "bot-credentials/**",
+      "bot.json",
+      "AGENTS.md",
+      "CLAUDE.md"
+    ]
+  },
+  "g2Resident": {
+    "schemaVersion": 1,
+    "wakeSchedulesApi": {
+      "syncSchedules": "PUT /api/v1/spaces/:spaceId/bots/:botId/wake-schedules",
+      "listSchedules": "GET /api/v1/spaces/:spaceId/bots/:botId/wake-schedules",
+      "tickDue": "POST /api/v1/spaces/:spaceId/bots/wake-scheduler/tick"
+    },
+    "workerReceiptsApi": {
+      "submitReceipt": "POST /api/v1/spaces/:spaceId/bots/:botId/worker-receipts"
+    },
+    "groupDeliveryApi": {
+      "submitCommand": "POST /api/v1/spaces/:spaceId/bot-groups/:groupId/deliver",
+      "listDeliveries": "GET /api/v1/spaces/:spaceId/bot-groups/:groupId/deliveries"
+    },
+    "approvalConsumeApi": {
+      "consume": "POST /api/v1/spaces/:spaceId/confirmations/:requestId/consume",
+      "verifyStandingGrant": "POST /api/v1/spaces/:spaceId/standing-grants/:grantId/verify"
+    },
+    "cronSlotKeyFields": [
+      "spaceId",
+      "botId",
+      "automationId",
+      "slotAt"
+    ],
+    "approvalBindingFields": [
+      "requestId",
+      "actionDigest",
+      "leaseEpoch"
+    ],
+    "workerReceiptRequiredFields": [
+      "dispatchId",
+      "botId",
+      "leaseEpoch",
+      "outcome"
+    ],
+    "groupDeliveryRequiredFields": [
+      "deliveryId",
+      "groupId",
+      "senderBotId",
+      "targetBotId",
+      "targetEpoch",
+      "payloadDigest"
+    ]
+  },
+  "g3FailoverReconcile": {
+    "schemaVersion": 1,
+    "defaultGracePeriodMs": 90000,
+    "offlineModeInvariant": "single_authoritative_history",
+    "failoverApi": {
+      "recordCheckpoint": "POST /api/v1/spaces/:spaceId/bots/:botId/checkpoints",
+      "getLatestCheckpoint": "GET /api/v1/spaces/:spaceId/bots/:botId/checkpoints/latest",
+      "takeover": "POST /api/v1/spaces/:spaceId/bots/:botId/failover/takeover",
+      "reconcile": "POST /api/v1/spaces/:spaceId/bots/:botId/reconcile",
+      "listConflicts": "GET /api/v1/spaces/:spaceId/bots/:botId/reconcile/conflicts"
+    },
+    "imGatewayApi": {
+      "inbound": "POST /api/v1/spaces/:spaceId/im/inbound",
+      "outbound": "POST /api/v1/spaces/:spaceId/im/outbound",
+      "listPendingReconcile": "GET /api/v1/spaces/:spaceId/im/outbound/pending-reconcile",
+      "resolvePending": "POST /api/v1/spaces/:spaceId/im/outbound/:receiptId/resolve"
+    },
+    "reconcileDataTypes": [
+      "messages_draft",
+      "soul_notes_three_way",
+      "journal_tsv_work_items",
+      "im_inbox_outbox"
+    ],
+    "imInboxScopeFields": [
+      "channel",
+      "accountId",
+      "conversationId",
+      "eventId"
+    ]
+  },
+  "rootManifest": {
+    "specVersion": 1,
+    "requiredFields": [
+      "specVersion",
+      "operationId",
+      "sourceEpoch",
+      "parentRootDigest",
+      "watermarks",
+      "sessions"
+    ]
+  },
+  "sampleFixture": {
+    "operationId": "sw_00000000-0000-4000-8000-000000000001",
+    "spaceId": "spc_fixture_01",
+    "resourceKind": "session",
+    "resourceId": "lses_fixture_01",
+    "sourceHost": {
+      "kind": "local",
+      "hostId": "dev_local_01",
+      "instanceId": "inst_local_01"
+    },
+    "sourceEpoch": 1,
+    "targetHost": {
+      "kind": "cloud-sandbox",
+      "spaceId": "spc_fixture_01",
+      "instanceId": "sbx_fixture_01"
+    },
+    "preallocatedTargetIds": {
+      "rawSessionId": "ses_target_fixture_01"
+    }
+  }
+}

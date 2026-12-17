@@ -809,30 +809,7 @@ describe('Wisle-Cloud Admin Console E2E', () => {
         },
       },
       async ({ server }) => {
-        // 1. Existing password account created before external link
-        const pwdReg = await apiJson(server.baseUrl, '/api/v1/auth/register', {
-          method: 'POST',
-          body: {
-            username: 'legacy_pwd_user',
-            email: 'linked_admin@example.com',
-            password: 'StrongPassword123!',
-          },
-        });
-        expect(pwdReg.status).toBe(201);
-        const userId = pwdReg.json.data.user.id as string;
-        const oldPwdJwt = pwdReg.json.data.accessToken as string;
-        const oldPwdRefresh = pwdReg.json.data.refreshToken as string;
-
-        // Add email to adminEmails dynamically (simulates later config / subject link)
-        server.ctx.config.adminEmails.push('linked_admin@example.com', 'id_only@example.com');
-
-        // Even after adding email to allowlist, unverified password session MUST NOT have admin access
-        expect((await apiJson(server.baseUrl, '/api/v1/auth/me', { token: oldPwdJwt })).json.data.isAdmin).toBe(
-          false,
-        );
-        expect((await apiJson(server.baseUrl, '/api/v1/admin/session', { token: oldPwdJwt })).status).toBe(403);
-
-        // 2. Link verified OIDC identity to existing password account via real external callback
+        // 1. Create user via verified OIDC callback first (prevents Pre-Account-Takeover silent merge into unverified password account)
         const start1 = await apiJson(server.baseUrl, '/api/v1/auth/external/corp-oidc/start');
         lastNonce = start1.json.data.nonce as string;
         const cb1 = await apiJson(
@@ -840,27 +817,36 @@ describe('Wisle-Cloud Admin Console E2E', () => {
           `/api/v1/auth/external/corp-oidc/callback?state=${encodeURIComponent(start1.json.data.state)}&code=c1&format=json`,
         );
         expect(cb1.status).toBe(200);
-        expect(cb1.json.data.user.id).toBe(userId);
-        expect(cb1.json.data.linked).toBe(true);
+        expect(cb1.json.data.created).toBe(true);
+        const userId = cb1.json.data.user.id as string;
         const oidcJwt = cb1.json.data.accessToken as string;
+
+        // Add email to adminEmails dynamically
+        server.ctx.config.adminEmails.push('linked_admin@example.com', 'id_only@example.com');
 
         // Verified OIDC session IS admin
         expect((await apiJson(server.baseUrl, '/api/v1/auth/me', { token: oidcJwt })).json.data.isAdmin).toBe(true);
         expect((await apiJson(server.baseUrl, '/api/v1/admin/session', { token: oidcJwt })).status).toBe(200);
 
-        // Pre-link password session, post-link password login, refreshed password token, and password-issued PKCE
-        // MUST ALL REMAIN non-admin (cannot inherit linked external identity privilege)!
-        expect((await apiJson(server.baseUrl, '/api/v1/auth/me', { token: oldPwdJwt })).json.data.isAdmin).toBe(
-          false,
-        );
-        expect((await apiJson(server.baseUrl, '/api/v1/admin/session', { token: oldPwdJwt })).status).toBe(403);
+        // 2. Add a password to the verified OIDC account, then sign in with password
+        const setPwdRes = await apiJson(server.baseUrl, '/api/v1/auth/password', {
+          method: 'POST',
+          token: oidcJwt,
+          body: { newPassword: 'StrongPassword123!' },
+        });
+        expect(setPwdRes.status).toBe(200);
 
         const newPwdLogin = await apiJson(server.baseUrl, '/api/v1/auth/login', {
           method: 'POST',
           body: { usernameOrEmail: 'linked_admin@example.com', password: 'StrongPassword123!' },
         });
         expect(newPwdLogin.status).toBe(200);
+        expect(newPwdLogin.json.data.user.id).toBe(userId);
         const newPwdJwt = newPwdLogin.json.data.accessToken as string;
+        const oldPwdRefresh = newPwdLogin.json.data.refreshToken as string;
+
+        // Password login, refreshed password token, and password-issued PKCE
+        // MUST ALL REMAIN non-admin (cannot inherit linked external identity privilege)!
         expect((await apiJson(server.baseUrl, '/api/v1/auth/me', { token: newPwdJwt })).json.data.isAdmin).toBe(
           false,
         );
@@ -880,7 +866,7 @@ describe('Wisle-Cloud Admin Console E2E', () => {
         const challenge = computePkceS256Challenge(verifier);
         const pkceAuth = await apiJson(server.baseUrl, '/api/v1/auth/oauth/authorize', {
           method: 'POST',
-          token: newPwdJwt,
+          token: refreshedPwd.json.data.accessToken as string,
           body: {
             clientId: 'cli-test',
             redirectUri: 'wisle://auth/callback',
@@ -2636,14 +2622,21 @@ describe('Wisle-Cloud Admin Console E2E', () => {
     expect(second.applied).toEqual([]);
     expect(second.skipped).toEqual(PG_CORE_MIGRATIONS.map((m) => m.id));
 
-    const expectedNewMigrations = PG_CORE_MIGRATIONS.filter((m) =>
-      ['0008_admin_hardening', '0009_federation_oidc_provenance', '0010_auth_refresh_rotations'].includes(
-        m.id,
-      ),
-    ).map((m) => m.id);
     const presentPreApplied = FROZEN_HISTORICAL_CHECKSUMS.filter((item) =>
       PG_CORE_MIGRATIONS.some((m) => m.id === item.id),
     );
+    const expectedNewMigrations = PG_CORE_MIGRATIONS.filter(
+      (m) => !presentPreApplied.some((item) => item.id === m.id),
+    ).map((m) => m.id);
+    expect(expectedNewMigrations).toEqual([
+      '0008_admin_hardening',
+      '0009_federation_oidc_provenance',
+      '0010_auth_refresh_rotations',
+      '0011_execution_switches_and_placements',
+      '0012_bot_fencing_and_revisions',
+      '0013_phase2_resident',
+      '0014_phase3_failover_im_reconcile',
+    ]);
 
     // 2a. Upgrading DB that ran original 6-stmt 0006_admin_console
     const upgradeOrigMock = createMockPgPool();

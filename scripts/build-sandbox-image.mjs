@@ -1,11 +1,184 @@
 import { spawnSync } from 'node:child_process';
-import { existsSync, readFileSync } from 'node:fs';
+import {
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+} from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(SCRIPT_DIR, '..');
 const DEFAULT_TAG = 'ghcr.io/wisle-ai/sandbox-harness:v1';
+
+export const REQUIRED_DSH_SHARED_EXPORTS = [
+  './workspace-access',
+  './model-pricing',
+  './git-worktree',
+  './internal-secret',
+  './verify-command',
+  './managed-task-runtime',
+  './secret-redactor',
+  './path-guard',
+  './lib/workspace-access.mjs',
+];
+
+export const REQUIRED_DSH_WHALE_EXPORTS = [
+  '.',
+  './tools',
+  './bot-tools',
+  './worker-tools',
+  './preset',
+  './whale-domain-codec',
+  './fencing-guard',
+];
+
+function isExcludedVendorFile(name) {
+  return (
+    name.endsWith('.test.js') ||
+    name.endsWith('.test.mjs') ||
+    name.endsWith('.test.ts') ||
+    name.endsWith('.spec.js') ||
+    name.endsWith('.spec.mjs') ||
+    name === '.DS_Store' ||
+    name === 'Thumbs.db'
+  );
+}
+
+function copyDirWhitelist(srcDir, destDir) {
+  let count = 0;
+  mkdirSync(destDir, { recursive: true });
+  for (const entry of readdirSync(srcDir, { withFileTypes: true })) {
+    if (entry.isSymbolicLink()) continue;
+    if (isExcludedVendorFile(entry.name)) continue;
+    const srcPath = join(srcDir, entry.name);
+    const destPath = join(destDir, entry.name);
+    if (entry.isDirectory()) {
+      count += copyDirWhitelist(srcPath, destPath);
+    } else if (entry.isFile()) {
+      mkdirSync(dirname(destPath), { recursive: true });
+      copyFileSync(srcPath, destPath);
+      count += 1;
+    }
+  }
+  return count;
+}
+
+/**
+ * Sync runtime-only `dsh-shared` and `dsh-whale` closures from the desktop repo
+ * into `docker/vendor/` (strictly excluding tests and dev-only sources).
+ */
+export function syncVendorClosures({ desktopRepoRoot, repoRoot = REPO_ROOT }) {
+  const absDesktop = resolve(desktopRepoRoot);
+  const srcShared = join(absDesktop, 'vendor', 'dsh-shared');
+  const srcWhale = join(absDesktop, 'vendor', 'dsh-whale');
+  if (!existsSync(join(srcShared, 'package.json'))) {
+    throw new Error(`Missing vendor/dsh-shared/package.json under ${absDesktop}`);
+  }
+  if (!existsSync(join(srcWhale, 'package.json'))) {
+    throw new Error(`Missing vendor/dsh-whale/package.json under ${absDesktop}`);
+  }
+
+  const destShared = join(repoRoot, 'docker', 'vendor', 'dsh-shared');
+  const destWhale = join(repoRoot, 'docker', 'vendor', 'dsh-whale');
+
+  rmSync(destShared, { recursive: true, force: true });
+  mkdirSync(destShared, { recursive: true });
+  copyFileSync(join(srcShared, 'package.json'), join(destShared, 'package.json'));
+  const sharedFiles = 1 + copyDirWhitelist(join(srcShared, 'lib'), join(destShared, 'lib'));
+
+  rmSync(destWhale, { recursive: true, force: true });
+  mkdirSync(destWhale, { recursive: true });
+  let whaleFiles = 0;
+  for (const topFile of ['package.json', 'cordis.patch.yml']) {
+    const src = join(srcWhale, topFile);
+    if (existsSync(src)) {
+      copyFileSync(src, join(destWhale, topFile));
+      whaleFiles += 1;
+    }
+  }
+  for (const subDir of ['lib', join('src', 'shared'), 'presets']) {
+    const src = join(srcWhale, subDir);
+    if (existsSync(src)) {
+      whaleFiles += copyDirWhitelist(src, join(destWhale, subDir));
+    }
+  }
+
+  return {
+    desktopRepoRoot: absDesktop,
+    destShared,
+    destWhale,
+    sharedFiles,
+    whaleFiles,
+  };
+}
+
+function resolveExportTarget(pkgExports, key) {
+  const entry = pkgExports?.[key];
+  if (typeof entry === 'string') return entry;
+  if (entry && typeof entry === 'object') {
+    if (typeof entry.import === 'string') return entry.import;
+    if (typeof entry.default === 'string') return entry.default;
+  }
+  return null;
+}
+
+export function verifyWhaleSandboxClosure(repoRoot = REPO_ROOT) {
+  const sharedRoot = join(repoRoot, 'docker', 'vendor', 'dsh-shared');
+  const whaleRoot = join(repoRoot, 'docker', 'vendor', 'dsh-whale');
+  const sharedPkgPath = join(sharedRoot, 'package.json');
+  const whalePkgPath = join(whaleRoot, 'package.json');
+
+  const missingSharedExports = [];
+  if (!existsSync(sharedPkgPath)) {
+    missingSharedExports.push('package.json');
+  } else {
+    const sharedPkg = JSON.parse(readFileSync(sharedPkgPath, 'utf8'));
+    for (const expKey of REQUIRED_DSH_SHARED_EXPORTS) {
+      const relTarget = resolveExportTarget(sharedPkg.exports, expKey);
+      if (!relTarget || !existsSync(join(sharedRoot, relTarget))) {
+        missingSharedExports.push(expKey);
+      }
+    }
+  }
+
+  const missingWhaleExports = [];
+  let hasBotPreset = false;
+  let hasBotWorkerPreset = false;
+  if (!existsSync(whalePkgPath)) {
+    missingWhaleExports.push('package.json');
+  } else {
+    const whalePkg = JSON.parse(readFileSync(whalePkgPath, 'utf8'));
+    for (const expKey of REQUIRED_DSH_WHALE_EXPORTS) {
+      const relTarget = resolveExportTarget(whalePkg.exports, expKey);
+      if (!relTarget || !existsSync(join(whaleRoot, relTarget))) {
+        missingWhaleExports.push(expKey);
+      }
+    }
+    const presetRel = resolveExportTarget(whalePkg.exports, './preset');
+    const presetPath = presetRel ? join(whaleRoot, presetRel) : '';
+    if (presetPath && existsSync(presetPath)) {
+      const presetSrc = readFileSync(presetPath, 'utf8');
+      hasBotPreset = /BOT_PRESET_ID\s*=\s*['"]dsh-bot['"]/.test(presetSrc) && presetSrc.includes('dsh-whale/bot-tools');
+      hasBotWorkerPreset =
+        /BOT_WORKER_PRESET_ID\s*=\s*['"]dsh-bot-worker['"]/.test(presetSrc) &&
+        presetSrc.includes('dsh-whale/worker-tools');
+    }
+  }
+
+  return {
+    dshSharedExportsComplete: missingSharedExports.length === 0,
+    dshWhalePresetAndExportsComplete:
+      missingWhaleExports.length === 0 && hasBotPreset && hasBotWorkerPreset,
+    missingSharedExports,
+    missingWhaleExports,
+    hasBotPreset,
+    hasBotWorkerPreset,
+  };
+}
 
 export function parseBuildArgs(argv) {
   const options = {
@@ -16,6 +189,7 @@ export function parseBuildArgs(argv) {
     push: false,
     dockerBin: process.env.WISLE_DOCKER_BIN || 'docker',
     buildArgs: [],
+    syncFrom: '',
   };
 
   for (let i = 0; i < argv.length; i += 1) {
@@ -41,6 +215,11 @@ export function parseBuildArgs(argv) {
       if (!val) throw new Error('--docker-bin requires a binary path');
       options.dockerBin = val;
       i += 1;
+    } else if (arg === '--sync-from') {
+      const val = argv[i + 1];
+      if (!val) throw new Error('--sync-from requires a desktop repo path');
+      options.syncFrom = val;
+      i += 1;
     } else if (arg === '--build-arg') {
       const val = argv[i + 1];
       if (!val || !val.includes('=')) throw new Error('--build-arg requires KEY=VALUE');
@@ -57,14 +236,38 @@ export function parseBuildArgs(argv) {
 export function validateSandboxDockerfile(repoRoot = REPO_ROOT) {
   const dockerfilePath = join(repoRoot, 'docker', 'Dockerfile.sandbox');
   const entrypointPath = join(repoRoot, 'docker', 'sandbox-entrypoint.mjs');
+  const patchPath = join(repoRoot, 'docker', 'sandbox-patch.yml');
+  const pluginPath = join(repoRoot, 'docker', 'wisle-sandbox-plugin', 'index.mjs');
+  const snapshotHelperPath = join(repoRoot, 'docker', 'sandbox-volume-snapshot.mjs');
+
   if (!existsSync(dockerfilePath)) {
     throw new Error(`Missing Dockerfile.sandbox at ${dockerfilePath}`);
   }
   if (!existsSync(entrypointPath)) {
     throw new Error(`Missing sandbox-entrypoint.mjs at ${entrypointPath}`);
   }
+  if (!existsSync(patchPath)) {
+    throw new Error(`Missing sandbox-patch.yml at ${patchPath}`);
+  }
+  if (!existsSync(pluginPath)) {
+    throw new Error(`Missing wisle-sandbox-plugin/index.mjs at ${pluginPath}`);
+  }
+  if (!existsSync(snapshotHelperPath)) {
+    throw new Error(`Missing sandbox-volume-snapshot.mjs at ${snapshotHelperPath}`);
+  }
 
   const content = readFileSync(dockerfilePath, 'utf8');
+  const patchContent = readFileSync(patchPath, 'utf8');
+  const pluginContent = readFileSync(pluginPath, 'utf8');
+
+  const patchIds = Array.from(patchContent.matchAll(/^\s*-\s*id:\s*([A-Za-z0-9._-]+)\s*$/gm)).map(
+    (m) => m[1],
+  );
+  const uniquePatchIds = new Set(patchIds);
+  const whalePatchCount = patchIds.filter((id) => id === 'dsh-whale').length;
+  const bridgePatchCount = patchIds.filter((id) => id === 'wisle-sandbox-bridge').length;
+  const closure = verifyWhaleSandboxClosure(repoRoot);
+
   const checks = {
     nodeRuntime: /^FROM\s+node:(2[4-9]|[3-9]\d)/m.test(content),
     gitInstalled: /\bgit\b/.test(content),
@@ -75,16 +278,64 @@ export function validateSandboxDockerfile(repoRoot = REPO_ROOT) {
     entrypointPresent: /sandbox-entrypoint\.mjs/.test(content),
   };
 
-  for (const [name, passed] of Object.entries(checks)) {
+  const securityChecks = {
+    tiniInit: /\/usr\/bin\/tini/.test(content),
+    volumeDeclared: /^VOLUME\s+\["\/home\/wisle\/\.dsh"\]/m.test(content),
+    volumeSnapshotHelperPresent: /sandbox-volume-snapshot\.mjs/.test(content),
+    noHardcodedInternalToken: !/WISLE_SANDBOX_INTERNAL_TOKEN\s*=/.test(content),
+    cordisPatchSingleMount:
+      bridgePatchCount === 1 &&
+      whalePatchCount === 1 &&
+      uniquePatchIds.size === patchIds.length,
+    pluginNoDuplicateWhaleMount: !/dsh-whale/.test(pluginContent),
+    pluginInternalAuthGuard:
+      /WISLE_SANDBOX_INTERNAL_TOKEN/.test(pluginContent) &&
+      /timingSafeEqual/.test(pluginContent) &&
+      /x-wisle-internal-token/.test(pluginContent),
+    pluginSwitchEndpointsPresent:
+      pluginContent.includes('/_wisle/sessions/materialize') &&
+      pluginContent.includes('/_wisle/sessions/export-active') &&
+      pluginContent.includes('/_wisle/sessions/activate') &&
+      pluginContent.includes('/_wisle/sessions/discard'),
+    pluginWakeAndBotEndpointsPresent:
+      pluginContent.includes('/_wisle/bots/wake-run') &&
+      pluginContent.includes('/_wisle/bots/state-stage') &&
+      pluginContent.includes('/_wisle/bots/state-activate') &&
+      pluginContent.includes('/_wisle/bots/state-export'),
+    dockerfileInstallsWhaleAndShared:
+      /docker\/vendor\/dsh-shared\/\s+\/opt\/wisle\/harness\/node_modules\/dsh-shared\//.test(content) &&
+      /docker\/vendor\/dsh-whale\/\s+\/opt\/wisle\/harness\/node_modules\/dsh-whale\//.test(content),
+    dshSharedExportsComplete: closure.dshSharedExportsComplete,
+    dshWhalePresetAndExportsComplete: closure.dshWhalePresetAndExportsComplete,
+  };
+
+  for (const [name, passed] of Object.entries({ ...checks, ...securityChecks })) {
     if (!passed) {
-      throw new Error(`Dockerfile.sandbox failed validation check: ${name}`);
+      const detail =
+        name === 'dshSharedExportsComplete'
+          ? ` (missing: ${closure.missingSharedExports.join(', ')})`
+          : name === 'dshWhalePresetAndExportsComplete'
+            ? ` (missing: ${closure.missingWhaleExports.join(', ')}, botPreset=${closure.hasBotPreset}, workerPreset=${closure.hasBotWorkerPreset})`
+            : '';
+      throw new Error(`Dockerfile.sandbox failed validation check: ${name}${detail}`);
     }
   }
-  return { dockerfilePath, entrypointPath, checks };
+  return {
+    dockerfilePath,
+    entrypointPath,
+    patchPath,
+    pluginPath,
+    snapshotHelperPath,
+    checks,
+    securityChecks,
+  };
 }
 
 export function buildDockerImagePlan(argv, repoRoot = REPO_ROOT) {
   const opts = parseBuildArgs(argv);
+  if (opts.syncFrom) {
+    syncVendorClosures({ desktopRepoRoot: opts.syncFrom, repoRoot });
+  }
   const validation = validateSandboxDockerfile(repoRoot);
 
   const dockerArgs = [
@@ -117,6 +368,7 @@ export function buildDockerImagePlan(argv, repoRoot = REPO_ROOT) {
     dockerfile: validation.dockerfilePath,
     entrypoint: validation.entrypointPath,
     checks: validation.checks,
+    securityChecks: validation.securityChecks,
   };
 }
 

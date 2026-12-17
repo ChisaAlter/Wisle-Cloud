@@ -4,12 +4,20 @@ import type { WisleCloudConfig } from '../../config.js';
 import { AppError } from '../../shared/errors.js';
 import { okJson, parseJsonBody, readBodyWithLimit, type AppEnv } from '../../shared/http.js';
 import type { BillingService } from '../billing/service.js';
+import type { BotPlacementService } from '../bots/placement-service.js';
 import type { SubscriptionService } from '../billing/subscription-service.js';
 import type { BundleService } from './bundle-service.js';
 import type { ConfirmationService } from './confirmation-service.js';
 import type { HandoffService } from './handoff-service.js';
 import type { SpaceRuntimeService } from './sandbox-driver.js';
+import {
+  deriveSandboxInternalToken,
+  exportBotStateFromSandbox,
+  materializeSessionIntoUpstream,
+  resolveCloudExecutionTarget,
+} from './session-materializer.js';
 import type { SpaceSessionService } from './session-service.js';
+import { markSessionMaterializedOnUpstream } from './space-proxy.js';
 export { createSpaceProxyRoutes } from './space-proxy.js';
 
 const StartRuntimeSchema = z.object({
@@ -46,6 +54,38 @@ const AppendEventSchema = z.object({
 const RespondConfirmationSchema = z.object({
   decision: z.enum(['allowed-once', 'rejected', 'snooze']),
   via: z.string().min(1).optional(),
+});
+
+const CreateConfirmationSchema = z.object({
+  sessionId: z.string().min(1),
+  botId: z.string().min(1).nullable().optional(),
+  kind: z.enum(['tool_approval', 'needs_you_ask', 'plan_approval']),
+  permissionTier: z.enum(['read-only', 'run', 'computer-use']),
+  toolName: z.string().min(1),
+  callId: z.string().min(1).nullable().optional(),
+  targetDeviceId: z.string().min(1).nullable().optional(),
+  title: z.string().min(1),
+  reason: z.string().min(1),
+  targetSummary: z.record(z.string(), z.unknown()).optional(),
+  actionDigest: z.string().min(1).max(128).nullable().optional(),
+  leaseEpoch: z.number().int().min(1).nullable().optional(),
+  ttlSec: z.number().int().min(1).max(86400).optional(),
+});
+
+const ConsumeConfirmationSchema = z.object({
+  actionDigest: z.string().min(1).max(128),
+  leaseEpoch: z.number().int().min(1),
+  hostId: z.string().min(1).max(128).optional(),
+});
+
+const VerifyStandingGrantSchema = z.object({
+  botId: z.string().min(1).optional(),
+  deviceId: z.string().min(1).nullable().optional(),
+  logicalRepoKey: z.string().min(1).nullable().optional(),
+  toolName: z.string().min(1),
+  requiredTier: z.enum(['read-only', 'run', 'computer-use']).optional(),
+  path: z.string().optional(),
+  command: z.string().optional(),
 });
 
 const CreateStandingGrantSchema = z.object({
@@ -95,6 +135,11 @@ const ExportSessionBundleSchema = z.object({
     .optional(),
 });
 
+const ExportActiveSessionSchema = ExportSessionBundleSchema.extend({
+  upToSeq: z.number().int().min(0).optional(),
+  freezeOperationId: z.string().min(1).max(128).optional(),
+});
+
 const ImportSessionBundleSchema = z.object({
   bundleSha256: z.string().min(1),
   manifest: z.unknown(),
@@ -109,6 +154,8 @@ const ImportSessionBundleSchema = z.object({
       }),
     )
     .optional(),
+  materialize: z.boolean().optional(),
+  cwd: z.string().max(4096).optional(),
 });
 
 const ProbeAttachmentsSchema = z.object({
@@ -128,6 +175,7 @@ export function createRuntimeRoutes(deps: {
   bundleService?: BundleService;
   billingService?: BillingService;
   subscriptionService?: SubscriptionService;
+  botPlacements?: BotPlacementService;
   config?: WisleCloudConfig;
   maxBundleBytes?: number;
   requireAuth: MiddlewareHandler<AppEnv>;
@@ -214,10 +262,19 @@ export function createRuntimeRoutes(deps: {
     return okJson(c, res);
   });
 
+  const isManagedScopeRequested = (c: Context<AppEnv>): boolean => {
+    const q = c.req.query('includeManagedOwners') ?? c.req.query('scope');
+    if (q === 'true' || q === '1' || q === 'managed') return true;
+    const h = (c.req.header('x-wisle-include-managed-owners') ?? '').trim().toLowerCase();
+    return h === '1' || h === 'true';
+  };
+
   // Sessions & Events
   router.get('/:spaceId/sessions', (c) => {
     const auth = c.get('auth');
-    const items = deps.sessionService.listSessions(auth.actorUserId, c.req.param('spaceId'));
+    const items = deps.sessionService.listSessions(auth.actorUserId, c.req.param('spaceId'), {
+      includeManagedBots: isManagedScopeRequested(c),
+    });
     return okJson(c, { items });
   });
 
@@ -242,6 +299,7 @@ export function createRuntimeRoutes(deps: {
       c.req.param('spaceId'),
       c.req.param('sessionId'),
       afterSeq,
+      { includeManagedBots: isManagedScopeRequested(c) },
     );
     return okJson(c, { items });
   });
@@ -254,11 +312,63 @@ export function createRuntimeRoutes(deps: {
       c.req.param('spaceId'),
       c.req.param('sessionId'),
       body,
+      { includeManagedBots: isManagedScopeRequested(c) },
     );
     return okJson(c, evt, 201);
   });
 
-  // Portable Session Bundle v1 export / import / manage & CAS attachment blobs
+  const maybeAttachBotWhaleDomain = async <T extends object>(params: {
+    actorUserId: string;
+    spaceId: string;
+    sessionId: string;
+    upstreamBaseUrl: string;
+    internalToken?: string;
+    freezeOperationId?: string;
+    exported: T;
+  }): Promise<T & { whaleDomain?: Record<string, unknown> }> => {
+    if (!deps.botPlacements) return params.exported;
+    const aclState = deps.sessionService.getSessionAclState(params.spaceId, params.sessionId);
+    let placement = aclState.botId
+      ? deps.botPlacements.getAuthoritativePlacementInternal(params.spaceId, aclState.botId)
+      : null;
+    if (!placement) {
+      const allPlacements = deps.botPlacements.listPlacements(params.actorUserId, params.spaceId);
+      placement =
+        allPlacements.find((p) => p.activeRawSessionId === params.sessionId) ?? null;
+    }
+    if (!placement) return params.exported;
+
+    const botStateRes = await exportBotStateFromSandbox({
+      upstreamBaseUrl: params.upstreamBaseUrl,
+      spaceId: params.spaceId,
+      actorUserId: params.actorUserId,
+      internalToken: params.internalToken,
+      botId: placement.botId,
+      botHomeRel: `data/bots/${placement.folder}`,
+      operationId: params.freezeOperationId,
+      expectedLeaseEpoch: placement.leaseEpoch,
+    });
+    if (botStateRes.outcome !== 'exported') {
+      return params.exported;
+    }
+    return {
+      ...params.exported,
+      whaleDomain: {
+        schemaVersion: 1,
+        botId: placement.botId,
+        folder: placement.folder,
+        name: placement.name,
+        homeLogicalChatId: placement.homeLogicalChatId,
+        sourceEpoch: placement.leaseEpoch,
+        leaseEpoch: placement.leaseEpoch,
+        botHomeRel: botStateRes.data.botHomeRel,
+        botStateDigest: botStateRes.data.botStateDigest,
+        files: botStateRes.data.files,
+      },
+    };
+  };
+
+  // Portable Session Bundle v1 export / export-active / import / manage & CAS attachment blobs
   const exportSessionHandler = async (
     c: Context<AppEnv, '/:spaceId/sessions/:sessionId/export'>,
   ) => {
@@ -270,17 +380,51 @@ export function createRuntimeRoutes(deps: {
       });
     }
     const auth = c.get('auth');
-    let body: z.infer<typeof ExportSessionBundleSchema> = {};
+    const spaceId = c.req.param('spaceId');
+    const sessionId = c.req.param('sessionId');
+    let body: z.infer<typeof ExportActiveSessionSchema> = {};
     if (c.req.method === 'POST') {
       const rawText = await c.req.text();
       if (rawText.trim()) {
-        body = ExportSessionBundleSchema.parse(JSON.parse(rawText));
+        body = ExportActiveSessionSchema.parse(JSON.parse(rawText));
       }
     }
+
+    // P0-1 fix: prefer exporting live turns + attachments directly from the running upstream sandbox
+    // rather than blindly reading stale control-plane space_session_events rows.
+    const runtimeStatus = deps.runtimeService.getRuntimeStatus(auth.actorUserId, spaceId);
+    if (runtimeStatus.state === 'running' && runtimeStatus.upstreamBaseUrl) {
+      const internalToken = deps.config
+        ? deriveSandboxInternalToken(deps.config, spaceId)
+        : undefined;
+      const liveExported = await deps.bundleService.exportActiveSessionFromUpstream({
+        actorUserId: auth.actorUserId,
+        spaceId,
+        sessionId,
+        upstreamBaseUrl: runtimeStatus.upstreamBaseUrl,
+        internalToken,
+        options: body,
+        requireUpstreamSupport: false,
+      });
+      if (liveExported) {
+        deps.runtimeService.touchRuntime(spaceId);
+        const enriched = await maybeAttachBotWhaleDomain({
+          actorUserId: auth.actorUserId,
+          spaceId,
+          sessionId,
+          upstreamBaseUrl: runtimeStatus.upstreamBaseUrl,
+          internalToken,
+          freezeOperationId: body.freezeOperationId,
+          exported: liveExported,
+        });
+        return okJson(c, enriched);
+      }
+    }
+
     const exported = deps.bundleService.exportSession(
       auth.actorUserId,
-      c.req.param('spaceId'),
-      c.req.param('sessionId'),
+      spaceId,
+      sessionId,
       body,
     );
     return okJson(c, exported);
@@ -288,6 +432,55 @@ export function createRuntimeRoutes(deps: {
 
   router.post('/:spaceId/sessions/:sessionId/export', exportSessionHandler);
   router.get('/:spaceId/sessions/:sessionId/export', exportSessionHandler);
+
+  router.post('/:spaceId/sessions/:sessionId/export-active', async (c) => {
+    if (!deps.bundleService) {
+      throw new AppError({
+        code: 'RUNTIME_UNAVAILABLE',
+        status: 501,
+        message: 'Portable session bundle service is not enabled',
+      });
+    }
+    const auth = c.get('auth');
+    const spaceId = c.req.param('spaceId');
+    const sessionId = c.req.param('sessionId');
+    const rawText = await c.req.text();
+    const body = rawText.trim() ? ExportActiveSessionSchema.parse(JSON.parse(rawText)) : {};
+
+    const runtimeStatus = deps.runtimeService.getRuntimeStatus(auth.actorUserId, spaceId);
+    if (runtimeStatus.state !== 'running' || !runtimeStatus.upstreamBaseUrl) {
+      throw new AppError({
+        code: 'RUNTIME_UNAVAILABLE',
+        status: 503,
+        retryable: true,
+        message: `Space ${spaceId} upstream runtime is not running for active session export`,
+      });
+    }
+
+    const internalToken = deps.config
+      ? deriveSandboxInternalToken(deps.config, spaceId)
+      : undefined;
+    const exported = await deps.bundleService.exportActiveSessionFromUpstream({
+      actorUserId: auth.actorUserId,
+      spaceId,
+      sessionId,
+      upstreamBaseUrl: runtimeStatus.upstreamBaseUrl,
+      internalToken,
+      options: body,
+      requireUpstreamSupport: true,
+    });
+    deps.runtimeService.touchRuntime(spaceId);
+    const enriched = await maybeAttachBotWhaleDomain({
+      actorUserId: auth.actorUserId,
+      spaceId,
+      sessionId,
+      upstreamBaseUrl: runtimeStatus.upstreamBaseUrl,
+      internalToken,
+      freezeOperationId: body.freezeOperationId,
+      exported: exported!,
+    });
+    return okJson(c, enriched);
+  });
 
   router.post('/:spaceId/sessions/import', async (c) => {
     if (!deps.bundleService) {
@@ -311,12 +504,98 @@ export function createRuntimeRoutes(deps: {
       });
     }
     const body = ImportSessionBundleSchema.parse(rawParsed);
-    const imported = deps.bundleService.importSession(
-      auth.actorUserId,
-      c.req.param('spaceId'),
-      body,
+    const spaceId = c.req.param('spaceId');
+    const mustMaterialize = body.materialize === true;
+    const allowAutoMaterialize = body.materialize !== false;
+
+    let runtimeDescriptor:
+      | Awaited<ReturnType<SpaceRuntimeService['ensureUpstreamForSpace']>>
+      | null = null;
+    if (mustMaterialize) {
+      runtimeDescriptor = await deps.runtimeService.ensureUpstreamForSpace(
+        auth.actorUserId,
+        spaceId,
+        { requireWrite: true },
+      );
+      if (runtimeDescriptor.state !== 'running' || !runtimeDescriptor.upstreamBaseUrl) {
+        throw new AppError({
+          code: 'RUNTIME_UNAVAILABLE',
+          status: 503,
+          retryable: true,
+          message: `Space ${spaceId} runtime is not ready to materialize imported session`,
+        });
+      }
+    } else if (allowAutoMaterialize) {
+      const currentStatus = deps.runtimeService.getRuntimeStatus(auth.actorUserId, spaceId);
+      if (currentStatus.state === 'running' && currentStatus.upstreamBaseUrl) {
+        runtimeDescriptor = currentStatus;
+      }
+    }
+
+    const targetMeta = resolveCloudExecutionTarget(runtimeDescriptor);
+    const imported = deps.bundleService.importSession(auth.actorUserId, spaceId, body, {
+      suppressMuxEmit: true,
+      targetMeta,
+    });
+
+    let materialized = false;
+    let materializedCwd: string | undefined;
+
+    if (runtimeDescriptor?.upstreamBaseUrl) {
+      try {
+        const matPayload = deps.bundleService.loadSessionMaterializationPayload(
+          auth.actorUserId,
+          spaceId,
+          imported.sessionId,
+          body.cwd,
+        );
+        if (!matPayload) {
+          throw new AppError({
+            code: 'SESSION_MATERIALIZE_FAILED',
+            status: 502,
+            retryable: true,
+            message: `Failed to load imported session ${imported.sessionId} for materialization`,
+          });
+        }
+        const matResult = await materializeSessionIntoUpstream({
+          upstreamBaseUrl: runtimeDescriptor.upstreamBaseUrl,
+          spaceId,
+          actorUserId: auth.actorUserId,
+          executionOwnerId: imported.session.executionOwnerId,
+          dshHomeDir: runtimeDescriptor.dshHomeDir,
+          internalToken: deps.config
+            ? deriveSandboxInternalToken(deps.config, spaceId)
+            : undefined,
+          payload: matPayload,
+        });
+        materialized = matResult.ok;
+        materializedCwd = matResult.cwd;
+        markSessionMaterializedOnUpstream(
+          spaceId,
+          runtimeDescriptor.upstreamBaseUrl,
+          imported.sessionId,
+        );
+        deps.runtimeService.touchRuntime(spaceId);
+      } catch (err) {
+        deps.bundleService.rollbackImportedSession(spaceId, imported.sessionId, imported.bundleId);
+        throw err;
+      }
+    }
+
+    deps.bundleService.emitImportedSessionAdded(spaceId, imported.session);
+
+    return okJson(
+      c,
+      {
+        ...imported,
+        materialized,
+        ...(materializedCwd ? { cwd: materializedCwd } : {}),
+        targetMode: targetMeta.targetMode,
+        executionTarget: targetMeta.executionTarget,
+        ...(targetMeta.targetDeviceId ? { targetDeviceId: targetMeta.targetDeviceId } : {}),
+      },
+      201,
     );
-    return okJson(c, imported, 201);
   });
 
   router.get('/:spaceId/bundles/:bundleId', (c) => {
@@ -421,6 +700,17 @@ export function createRuntimeRoutes(deps: {
   });
 
   // Confirmations & Standing Grants
+  router.post('/:spaceId/confirmations', async (c) => {
+    const auth = c.get('auth');
+    const body = await parseJsonBody(c, CreateConfirmationSchema);
+    const created = deps.confirmationService.createConfirmationRequest(
+      auth.actorUserId,
+      c.req.param('spaceId'),
+      body,
+    );
+    return okJson(c, created, 201);
+  });
+
   router.get('/:spaceId/confirmations/pending', (c) => {
     const auth = c.get('auth');
     const items = deps.confirmationService.listPending(
@@ -437,6 +727,18 @@ export function createRuntimeRoutes(deps: {
       auth.actorUserId,
       c.req.param('spaceId'),
       c.req.param('approvalId'),
+      body,
+    );
+    return okJson(c, res);
+  });
+
+  router.post('/:spaceId/confirmations/:requestId/consume', async (c) => {
+    const auth = c.get('auth');
+    const body = await parseJsonBody(c, ConsumeConfirmationSchema);
+    const res = deps.confirmationService.consumeConfirmation(
+      auth.actorUserId,
+      c.req.param('spaceId'),
+      c.req.param('requestId'),
       body,
     );
     return okJson(c, res);
@@ -460,6 +762,18 @@ export function createRuntimeRoutes(deps: {
       body,
     );
     return okJson(c, created, 201);
+  });
+
+  router.post('/:spaceId/standing-grants/:grantId/verify', async (c) => {
+    const auth = c.get('auth');
+    const body = await parseJsonBody(c, VerifyStandingGrantSchema);
+    const res = deps.confirmationService.verifyStandingGrant(
+      auth.actorUserId,
+      c.req.param('spaceId'),
+      c.req.param('grantId'),
+      body,
+    );
+    return okJson(c, res);
   });
 
   router.delete('/:spaceId/standing-grants/:grantId', (c) => {

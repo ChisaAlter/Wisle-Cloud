@@ -1,5 +1,5 @@
 import { EventEmitter } from 'node:events';
-import { and, asc, eq, gt } from 'drizzle-orm';
+import { and, asc, eq, gt, ne } from 'drizzle-orm';
 import type { WisleCloudConfig } from '../../config.js';
 import type { SqliteDb } from '../../db/index.js';
 import { spaceSessionEvents, spaceSessions } from '../../db/schema.js';
@@ -7,6 +7,8 @@ import { AppError } from '../../shared/errors.js';
 import type { BillingService } from '../billing/service.js';
 import type { SubscriptionService } from '../billing/subscription-service.js';
 import { IdentityService, newId } from '../identity/service.js';
+import { isManagedBotOwnerTag, type SessionVisibilityState } from '../switches/contract.js';
+import type { CloudExecutionTarget, CloudTargetMode } from './session-materializer.js';
 
 export interface SpaceSessionView {
   sessionId: string;
@@ -19,10 +21,34 @@ export interface SpaceSessionView {
   branch: string | null;
   archived: boolean;
   running: boolean;
+  ownerTag?: string | null;
+  botId?: string | null;
+  logicalChatId?: string | null;
+  generation?: number;
+  visibilityState?: SessionVisibilityState;
+  activeHostKind?: string | null;
+  activeHostId?: string | null;
+  targetInstanceId?: string | null;
+  leaseEpoch?: number;
+  placementEpoch?: number;
+  currentRootDigest?: string | null;
+  rootDigest?: string | null;
+  targetCwd?: string | null;
+  targetMode?: CloudTargetMode;
+  executionTarget?: CloudExecutionTarget;
+  targetDeviceId?: string;
+  presentation?: {
+    owner?: string;
+    title: string;
+  };
   projections: {
     values: {
       title: string;
       sessionListMetadata: { blank: boolean };
+      presentation?: {
+        owner?: string;
+        title: string;
+      };
     };
   };
   createdAtMs: number;
@@ -77,7 +103,18 @@ export class SpaceSessionService {
     });
   }
 
+  private isManagedBotRow(row: Pick<typeof spaceSessions.$inferSelect, 'botId' | 'ownerTag'>): boolean {
+    return Boolean(row.botId) || isManagedBotOwnerTag(row.ownerTag);
+  }
+
   private toSessionView(row: typeof spaceSessions.$inferSelect): SpaceSessionView {
+    const ownerTag = row.ownerTag ?? null;
+    const presentation = {
+      ...(ownerTag ? { owner: ownerTag } : {}),
+      title: row.title,
+    };
+    const leaseEpoch = row.leaseEpoch ?? 1;
+    const currentRootDigest = row.currentRootDigest ?? null;
     return {
       sessionId: row.id,
       spaceId: row.spaceId,
@@ -89,15 +126,157 @@ export class SpaceSessionService {
       branch: row.branch,
       archived: row.archived,
       running: row.running,
+      ownerTag,
+      botId: row.botId ?? null,
+      logicalChatId: row.logicalChatId ?? null,
+      generation: row.generation ?? 1,
+      visibilityState: (row.visibilityState as SessionVisibilityState) ?? 'active',
+      activeHostKind: row.activeHostKind ?? null,
+      activeHostId: row.activeHostId ?? null,
+      targetInstanceId: row.targetInstanceId ?? null,
+      leaseEpoch,
+      placementEpoch: leaseEpoch,
+      currentRootDigest,
+      rootDigest: currentRootDigest,
+      targetCwd: row.targetCwd ?? null,
+      presentation,
       projections: {
         values: {
           title: row.title,
           sessionListMetadata: { blank: false },
+          presentation,
         },
       },
       createdAtMs: row.createdAtMs,
       updatedAtMs: row.updatedAtMs,
     };
+  }
+
+  getHiddenSessionIds(spaceId: string): Set<string> {
+    const rows = this.db
+      .select({ id: spaceSessions.id })
+      .from(spaceSessions)
+      .where(and(eq(spaceSessions.spaceId, spaceId), ne(spaceSessions.visibilityState, 'active')))
+      .all();
+    return new Set(rows.map((r) => r.id));
+  }
+
+  getManagedBotSessionIds(spaceId: string): Set<string> {
+    const rows = this.db
+      .select({
+        id: spaceSessions.id,
+        botId: spaceSessions.botId,
+        ownerTag: spaceSessions.ownerTag,
+      })
+      .from(spaceSessions)
+      .where(eq(spaceSessions.spaceId, spaceId))
+      .all();
+    const out = new Set<string>();
+    for (const r of rows) {
+      if (this.isManagedBotRow(r)) {
+        out.add(r.id);
+      }
+    }
+    return out;
+  }
+
+  isManagedBotSession(spaceId: string, sessionId: string): boolean {
+    if (!spaceId || !sessionId) return false;
+    const row = this.db
+      .select({
+        botId: spaceSessions.botId,
+        ownerTag: spaceSessions.ownerTag,
+      })
+      .from(spaceSessions)
+      .where(and(eq(spaceSessions.id, sessionId), eq(spaceSessions.spaceId, spaceId)))
+      .get();
+    return Boolean(row && this.isManagedBotRow(row));
+  }
+
+  getSessionAclState(
+    spaceId: string,
+    sessionId: string,
+  ): {
+    exists: boolean;
+    visibilityState: SessionVisibilityState | null;
+    isManagedBot: boolean;
+    botId: string | null;
+    ownerTag: string | null;
+  } {
+    if (!spaceId || !sessionId) {
+      return {
+        exists: false,
+        visibilityState: null,
+        isManagedBot: false,
+        botId: null,
+        ownerTag: null,
+      };
+    }
+    const row = this.db
+      .select({
+        visibilityState: spaceSessions.visibilityState,
+        botId: spaceSessions.botId,
+        ownerTag: spaceSessions.ownerTag,
+      })
+      .from(spaceSessions)
+      .where(and(eq(spaceSessions.id, sessionId), eq(spaceSessions.spaceId, spaceId)))
+      .get();
+    if (!row) {
+      return {
+        exists: false,
+        visibilityState: null,
+        isManagedBot: false,
+        botId: null,
+        ownerTag: null,
+      };
+    }
+    return {
+      exists: true,
+      visibilityState: (row.visibilityState as SessionVisibilityState) ?? 'active',
+      isManagedBot: this.isManagedBotRow(row),
+      botId: row.botId ?? null,
+      ownerTag: row.ownerTag ?? null,
+    };
+  }
+
+  isSessionStaging(spaceId: string, sessionId: string): boolean {
+    if (!spaceId || !sessionId) return false;
+    const row = this.db
+      .select({ visibilityState: spaceSessions.visibilityState })
+      .from(spaceSessions)
+      .where(and(eq(spaceSessions.id, sessionId), eq(spaceSessions.spaceId, spaceId)))
+      .get();
+    return row?.visibilityState === 'staging';
+  }
+
+  isSessionHidden(spaceId: string, sessionId: string): boolean {
+    if (!spaceId || !sessionId) return false;
+    const row = this.db
+      .select({ visibilityState: spaceSessions.visibilityState })
+      .from(spaceSessions)
+      .where(and(eq(spaceSessions.id, sessionId), eq(spaceSessions.spaceId, spaceId)))
+      .get();
+    return Boolean(row && row.visibilityState !== 'active');
+  }
+
+  getActiveSessionView(
+    actorUserId: string,
+    spaceId: string,
+    sessionId: string,
+  ): SpaceSessionView | null {
+    this.identity.resolveExecutionContext(actorUserId, spaceId);
+    const row = this.db
+      .select()
+      .from(spaceSessions)
+      .where(
+        and(
+          eq(spaceSessions.id, sessionId),
+          eq(spaceSessions.spaceId, spaceId),
+          eq(spaceSessions.visibilityState, 'active'),
+        ),
+      )
+      .get();
+    return row ? this.toSessionView(row) : null;
   }
 
   createSession(
@@ -146,14 +325,21 @@ export class SpaceSessionService {
     return created;
   }
 
-  listSessions(actorUserId: string, spaceId: string): SpaceSessionView[] {
+  listSessions(
+    actorUserId: string,
+    spaceId: string,
+    options: { includeManagedBots?: boolean } = {},
+  ): SpaceSessionView[] {
     this.identity.resolveExecutionContext(actorUserId, spaceId);
     const rows = this.db
       .select()
       .from(spaceSessions)
-      .where(eq(spaceSessions.spaceId, spaceId))
+      .where(and(eq(spaceSessions.spaceId, spaceId), eq(spaceSessions.visibilityState, 'active')))
       .all();
-    return rows.map((r) => this.toSessionView(r));
+    const filtered = options.includeManagedBots
+      ? rows
+      : rows.filter((r) => !this.isManagedBotRow(r));
+    return filtered.map((r) => this.toSessionView(r));
   }
 
   appendEvent(
@@ -166,6 +352,7 @@ export class SpaceSessionService {
       surfaceOp?: unknown;
       ignorable?: boolean;
     },
+    options: { includeManagedBots?: boolean } = {},
   ): SpaceSessionEventView {
     const execCtx = this.identity.resolveExecutionContext(actorUserId, spaceId, {
       requireWrite: true,
@@ -177,7 +364,11 @@ export class SpaceSessionService {
       .where(and(eq(spaceSessions.id, sessionId), eq(spaceSessions.spaceId, spaceId)))
       .get();
 
-    if (!sessionRow) {
+    if (
+      !sessionRow ||
+      sessionRow.visibilityState === 'staging' ||
+      (!options.includeManagedBots && this.isManagedBotRow(sessionRow))
+    ) {
       throw new AppError({
         code: 'VALIDATION_ERROR',
         status: 404,
@@ -237,6 +428,7 @@ export class SpaceSessionService {
     spaceId: string,
     sessionId: string,
     afterSeq?: number,
+    options: { includeManagedBots?: boolean } = {},
   ): SpaceSessionEventView[] {
     this.identity.resolveExecutionContext(actorUserId, spaceId);
     const sessionRow = this.db
@@ -245,7 +437,11 @@ export class SpaceSessionService {
       .where(and(eq(spaceSessions.id, sessionId), eq(spaceSessions.spaceId, spaceId)))
       .get();
 
-    if (!sessionRow) {
+    if (
+      !sessionRow ||
+      sessionRow.visibilityState === 'staging' ||
+      (!options.includeManagedBots && this.isManagedBotRow(sessionRow))
+    ) {
       throw new AppError({
         code: 'VALIDATION_ERROR',
         status: 404,

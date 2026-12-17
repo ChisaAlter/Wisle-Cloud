@@ -244,6 +244,7 @@ export function createAdminRoutes(deps: {
   subscription: SubscriptionService;
   devices: DevicesService;
   runtime: SpaceRuntimeService;
+  onSubscriptionUpdated?: (event: { userId: string; updatedAtMs: number }) => void;
 }): Hono<AppEnv> {
   const router = new Hono<AppEnv>();
   router.use('*', deps.requireAdmin);
@@ -252,6 +253,18 @@ export function createAdminRoutes(deps: {
     const actor = requireAdminActor(c);
     return okJson(c, {
       actor,
+      serverId: deps.config.serverId,
+      serverMode: deps.config.serverMode,
+      subscriptionEnforce: deps.config.subscriptionEnforce,
+    });
+  });
+
+  router.get('/me', (c) => {
+    const actor = requireAdminActor(c);
+    return okJson(c, {
+      actor,
+      displayName: actor.kind === 'admin_user' ? actor.displayName : actor.label,
+      avatarUrl: actor.kind === 'admin_user' ? actor.avatarUrl : null,
       serverId: deps.config.serverId,
       serverMode: deps.config.serverMode,
       subscriptionEnforce: deps.config.subscriptionEnforce,
@@ -368,6 +381,14 @@ export function createAdminRoutes(deps: {
         requestId: getRequestId(c),
       });
     });
+    try {
+      deps.onSubscriptionUpdated?.({
+        userId: result.subscription.ownerUserId,
+        updatedAtMs: Date.now(),
+      });
+    } catch {
+      // Ignore broadcast error during admin grant
+    }
     return okJson(c, result);
   });
 

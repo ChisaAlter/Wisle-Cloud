@@ -320,7 +320,7 @@ export function createFederationWellKnownRoutes(
       scopes_supported: ['openid', 'profile', 'email'],
       token_endpoint_auth_methods_supported: ['client_secret_post', 'client_secret_basic'],
       code_challenge_methods_supported: ['S256'],
-      claims_supported: ['sub', 'email', 'email_verified', 'preferred_username', 'name'],
+      claims_supported: ['sub', 'email', 'email_verified', 'preferred_username', 'name', 'picture'],
     });
   });
 

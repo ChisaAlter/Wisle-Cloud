@@ -220,6 +220,17 @@ CREATE TABLE IF NOT EXISTS space_sessions (
   branch TEXT,
   archived INTEGER NOT NULL DEFAULT 0,
   running INTEGER NOT NULL DEFAULT 0,
+  owner_tag TEXT,
+  bot_id TEXT,
+  logical_chat_id TEXT,
+  generation INTEGER NOT NULL DEFAULT 1,
+  visibility_state TEXT NOT NULL DEFAULT 'active',
+  active_host_kind TEXT,
+  active_host_id TEXT,
+  target_instance_id TEXT,
+  lease_epoch INTEGER NOT NULL DEFAULT 1,
+  current_root_digest TEXT,
+  target_cwd TEXT,
   created_at_ms INTEGER NOT NULL,
   updated_at_ms INTEGER NOT NULL
 );
@@ -255,6 +266,10 @@ CREATE TABLE IF NOT EXISTS confirmation_requests (
   decided_by_user_id TEXT,
   decided_via TEXT,
   decided_at_ms INTEGER,
+  action_digest TEXT,
+  lease_epoch INTEGER,
+  consumed_at_ms INTEGER,
+  consumed_by_host TEXT,
   created_at_ms INTEGER NOT NULL,
   expires_at_ms INTEGER NOT NULL
 );
@@ -644,6 +659,163 @@ CREATE TABLE IF NOT EXISTS oidc_idp_external_states (
   oidc_code_challenge_method TEXT NOT NULL DEFAULT 'S256',
   created_at_ms INTEGER NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS execution_switches (
+  operation_id TEXT PRIMARY KEY NOT NULL,
+  space_id TEXT NOT NULL REFERENCES spaces(id) ON DELETE CASCADE,
+  actor_user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  resource_kind TEXT NOT NULL,
+  resource_id TEXT NOT NULL,
+  request_digest TEXT NOT NULL,
+  source_host_json TEXT NOT NULL,
+  source_epoch INTEGER NOT NULL,
+  target_host_json TEXT NOT NULL,
+  target_instance_id TEXT,
+  preallocated_target_ids_json TEXT NOT NULL,
+  root_digest TEXT,
+  watermarks_json TEXT,
+  state TEXT NOT NULL,
+  verified_receipt_json TEXT,
+  error_code TEXT,
+  error_message TEXT,
+  created_at_ms INTEGER NOT NULL,
+  updated_at_ms INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS execution_switches_space_resource_idx ON execution_switches(space_id, resource_kind, resource_id);
+CREATE INDEX IF NOT EXISTS execution_switches_space_state_idx ON execution_switches(space_id, state, updated_at_ms);
+
+CREATE TABLE IF NOT EXISTS bot_placements (
+  space_id TEXT NOT NULL REFERENCES spaces(id) ON DELETE CASCADE,
+  bot_id TEXT NOT NULL,
+  folder TEXT NOT NULL,
+  name TEXT NOT NULL,
+  active_host_kind TEXT NOT NULL DEFAULT 'local',
+  active_host_id TEXT,
+  target_instance_id TEXT,
+  lease_epoch INTEGER NOT NULL DEFAULT 1,
+  lease_expires_at_ms INTEGER,
+  current_root_digest TEXT,
+  home_logical_chat_id TEXT,
+  active_raw_session_id TEXT,
+  host_state TEXT NOT NULL DEFAULT 'active',
+  auto_failover_enabled INTEGER NOT NULL DEFAULT 0,
+  snapshot_revision INTEGER NOT NULL DEFAULT 1,
+  created_at_ms INTEGER NOT NULL,
+  updated_at_ms INTEGER NOT NULL,
+  PRIMARY KEY (space_id, bot_id)
+);
+CREATE INDEX IF NOT EXISTS bot_placements_space_host_idx ON bot_placements(space_id, active_host_kind);
+
+CREATE TABLE IF NOT EXISTS bot_cron_slot_claims (
+  space_id TEXT NOT NULL REFERENCES spaces(id) ON DELETE CASCADE,
+  bot_id TEXT NOT NULL,
+  automation_id TEXT NOT NULL,
+  slot_at TEXT NOT NULL,
+  lease_epoch INTEGER NOT NULL,
+  host_id TEXT,
+  claimed_at_ms INTEGER NOT NULL,
+  PRIMARY KEY (space_id, bot_id, automation_id, slot_at)
+);
+CREATE INDEX IF NOT EXISTS bot_cron_slot_claims_space_bot_idx ON bot_cron_slot_claims(space_id, bot_id, claimed_at_ms);
+
+CREATE TABLE IF NOT EXISTS bot_wake_schedules (
+  space_id TEXT NOT NULL REFERENCES spaces(id) ON DELETE CASCADE,
+  bot_id TEXT NOT NULL,
+  automation_id TEXT NOT NULL,
+  next_run_at_ms INTEGER NOT NULL,
+  enabled INTEGER NOT NULL DEFAULT 1,
+  definition_version INTEGER NOT NULL DEFAULT 1,
+  updated_at_ms INTEGER NOT NULL,
+  PRIMARY KEY (space_id, bot_id, automation_id)
+);
+CREATE INDEX IF NOT EXISTS bot_wake_schedules_due_idx ON bot_wake_schedules(space_id, enabled, next_run_at_ms);
+
+CREATE TABLE IF NOT EXISTS bot_worker_receipts (
+  space_id TEXT NOT NULL REFERENCES spaces(id) ON DELETE CASCADE,
+  dispatch_id TEXT NOT NULL,
+  bot_id TEXT NOT NULL,
+  lease_epoch INTEGER NOT NULL,
+  outcome TEXT NOT NULL,
+  result_json TEXT NOT NULL DEFAULT '{}',
+  created_at_ms INTEGER NOT NULL,
+  PRIMARY KEY (space_id, dispatch_id)
+);
+CREATE INDEX IF NOT EXISTS bot_worker_receipts_space_bot_idx ON bot_worker_receipts(space_id, bot_id, created_at_ms);
+
+CREATE TABLE IF NOT EXISTS bot_group_deliveries (
+  space_id TEXT NOT NULL REFERENCES spaces(id) ON DELETE CASCADE,
+  group_id TEXT NOT NULL,
+  delivery_id TEXT NOT NULL,
+  seq INTEGER NOT NULL,
+  sender_bot_id TEXT NOT NULL,
+  target_bot_id TEXT NOT NULL,
+  target_epoch INTEGER NOT NULL,
+  payload_digest TEXT NOT NULL,
+  payload_json TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'delivered',
+  created_at_ms INTEGER NOT NULL,
+  PRIMARY KEY (space_id, group_id, delivery_id)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS bot_group_deliveries_group_seq_uq ON bot_group_deliveries(space_id, group_id, seq);
+
+CREATE TABLE IF NOT EXISTS bot_checkpoints (
+  id TEXT PRIMARY KEY NOT NULL,
+  space_id TEXT NOT NULL REFERENCES spaces(id) ON DELETE CASCADE,
+  bot_id TEXT NOT NULL,
+  lease_epoch INTEGER NOT NULL,
+  root_digest TEXT NOT NULL,
+  watermarks_json TEXT NOT NULL DEFAULT '{}',
+  replicated_to_cloud INTEGER NOT NULL DEFAULT 0,
+  created_at_ms INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS bot_checkpoints_space_bot_created_idx ON bot_checkpoints(space_id, bot_id, created_at_ms);
+
+CREATE TABLE IF NOT EXISTS im_inbox_events (
+  id TEXT PRIMARY KEY NOT NULL,
+  space_id TEXT NOT NULL REFERENCES spaces(id) ON DELETE CASCADE,
+  bot_id TEXT NOT NULL,
+  channel TEXT NOT NULL,
+  account_id TEXT NOT NULL,
+  conversation_id TEXT NOT NULL,
+  event_id TEXT NOT NULL,
+  payload_json TEXT NOT NULL,
+  delivered_epoch INTEGER NOT NULL,
+  status TEXT NOT NULL DEFAULT 'delivered',
+  created_at_ms INTEGER NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS im_inbox_events_scope_uq ON im_inbox_events(space_id, channel, account_id, conversation_id, event_id);
+CREATE INDEX IF NOT EXISTS im_inbox_events_space_bot_idx ON im_inbox_events(space_id, bot_id, created_at_ms);
+
+CREATE TABLE IF NOT EXISTS im_outbound_receipts (
+  id TEXT PRIMARY KEY NOT NULL,
+  space_id TEXT NOT NULL REFERENCES spaces(id) ON DELETE CASCADE,
+  bot_id TEXT NOT NULL,
+  lease_epoch INTEGER NOT NULL,
+  channel TEXT NOT NULL,
+  business_key TEXT NOT NULL,
+  payload_digest TEXT NOT NULL,
+  status TEXT NOT NULL,
+  provider_receipt_id TEXT,
+  error_message TEXT,
+  created_at_ms INTEGER NOT NULL,
+  updated_at_ms INTEGER NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS im_outbound_receipts_biz_uq ON im_outbound_receipts(space_id, bot_id, channel, business_key);
+CREATE INDEX IF NOT EXISTS im_outbound_receipts_status_idx ON im_outbound_receipts(space_id, status, updated_at_ms);
+
+CREATE TABLE IF NOT EXISTS bot_reconcile_conflicts (
+  id TEXT PRIMARY KEY NOT NULL,
+  space_id TEXT NOT NULL REFERENCES spaces(id) ON DELETE CASCADE,
+  bot_id TEXT NOT NULL,
+  base_root_digest TEXT,
+  data_type TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'open',
+  payload_json TEXT NOT NULL,
+  resolution_json TEXT,
+  created_at_ms INTEGER NOT NULL,
+  updated_at_ms INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS bot_reconcile_conflicts_space_bot_idx ON bot_reconcile_conflicts(space_id, bot_id, status, created_at_ms);
 `;
 
 function ensureSqliteColumns(rawSqlite: Database.Database): void {
@@ -703,6 +875,62 @@ function ensureSqliteColumns(rawSqlite: Database.Database): void {
       rawSqlite.exec(`ALTER TABLE ${tableName} ADD COLUMN auth_verified_email TEXT`);
     }
   }
+  const sessionColumns = rawSqlite
+    .prepare('PRAGMA table_info(space_sessions)')
+    .all() as Array<{ name?: string }>;
+  if (sessionColumns.length > 0) {
+    const missingSessionCols: Array<[string, string]> = [
+      ['owner_tag', 'TEXT'],
+      ['bot_id', 'TEXT'],
+      ['logical_chat_id', 'TEXT'],
+      ['generation', 'INTEGER NOT NULL DEFAULT 1'],
+      ['visibility_state', "TEXT NOT NULL DEFAULT 'active'"],
+      ['active_host_kind', 'TEXT'],
+      ['active_host_id', 'TEXT'],
+      ['target_instance_id', 'TEXT'],
+      ['lease_epoch', 'INTEGER NOT NULL DEFAULT 1'],
+      ['current_root_digest', 'TEXT'],
+      ['target_cwd', 'TEXT'],
+    ];
+    for (const [colName, colDef] of missingSessionCols) {
+      if (!sessionColumns.some((col) => col.name === colName)) {
+        rawSqlite.exec(`ALTER TABLE space_sessions ADD COLUMN ${colName} ${colDef}`);
+      }
+    }
+  }
+  const switchColumns = rawSqlite
+    .prepare('PRAGMA table_info(execution_switches)')
+    .all() as Array<{ name?: string }>;
+  if (switchColumns.length > 0 && !switchColumns.some((col) => col.name === 'watermarks_json')) {
+    rawSqlite.exec('ALTER TABLE execution_switches ADD COLUMN watermarks_json TEXT');
+  }
+  const botPlacementColumns = rawSqlite
+    .prepare('PRAGMA table_info(bot_placements)')
+    .all() as Array<{ name?: string }>;
+  if (
+    botPlacementColumns.length > 0 &&
+    !botPlacementColumns.some((col) => col.name === 'snapshot_revision')
+  ) {
+    rawSqlite.exec(
+      'ALTER TABLE bot_placements ADD COLUMN snapshot_revision INTEGER NOT NULL DEFAULT 1',
+    );
+  }
+  const confirmationColumns = rawSqlite
+    .prepare('PRAGMA table_info(confirmation_requests)')
+    .all() as Array<{ name?: string }>;
+  if (confirmationColumns.length > 0) {
+    const missingConfirmCols: Array<[string, string]> = [
+      ['action_digest', 'TEXT'],
+      ['lease_epoch', 'INTEGER'],
+      ['consumed_at_ms', 'INTEGER'],
+      ['consumed_by_host', 'TEXT'],
+    ];
+    for (const [colName, colDef] of missingConfirmCols) {
+      if (!confirmationColumns.some((col) => col.name === colName)) {
+        rawSqlite.exec(`ALTER TABLE confirmation_requests ADD COLUMN ${colName} ${colDef}`);
+      }
+    }
+  }
 }
 
 export function createSqliteDatabase(sqlitePath: string): DatabaseHandle {
@@ -710,12 +938,21 @@ export function createSqliteDatabase(sqlitePath: string): DatabaseHandle {
     mkdirSync(dirname(sqlitePath), { recursive: true });
   }
   const rawSqlite = new Database(sqlitePath);
-  rawSqlite.pragma('journal_mode = WAL');
-  rawSqlite.pragma('foreign_keys = ON');
-  rawSqlite.pragma('recursive_triggers = ON');
-  rawSqlite.pragma('busy_timeout = 5000');
-  rawSqlite.exec(SQLITE_BOOTSTRAP_SQL);
-  ensureSqliteColumns(rawSqlite);
+  try {
+    rawSqlite.pragma('journal_mode = WAL');
+    rawSqlite.pragma('foreign_keys = ON');
+    rawSqlite.pragma('recursive_triggers = ON');
+    rawSqlite.pragma('busy_timeout = 5000');
+    rawSqlite.exec(SQLITE_BOOTSTRAP_SQL);
+    ensureSqliteColumns(rawSqlite);
+  } catch (err) {
+    try {
+      rawSqlite.close();
+    } catch {
+      // Preserve original initialization error
+    }
+    throw err;
+  }
 
   const db = drizzleSqlite(rawSqlite, { schema });
   return {

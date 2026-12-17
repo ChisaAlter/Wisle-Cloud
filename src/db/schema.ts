@@ -225,6 +225,17 @@ export const spaceSessions = sqliteTable('space_sessions', {
   branch: text('branch'),
   archived: integer('archived', { mode: 'boolean' }).notNull().default(false),
   running: integer('running', { mode: 'boolean' }).notNull().default(false),
+  ownerTag: text('owner_tag'),
+  botId: text('bot_id'),
+  logicalChatId: text('logical_chat_id'),
+  generation: integer('generation').notNull().default(1),
+  visibilityState: text('visibility_state').notNull().default('active'), // 'staging' | 'active' | 'retired'
+  activeHostKind: text('active_host_kind'),
+  activeHostId: text('active_host_id'),
+  targetInstanceId: text('target_instance_id'),
+  leaseEpoch: integer('lease_epoch').notNull().default(1),
+  currentRootDigest: text('current_root_digest'),
+  targetCwd: text('target_cwd'),
   createdAtMs: integer('created_at_ms').notNull(),
   updatedAtMs: integer('updated_at_ms').notNull(),
 });
@@ -273,6 +284,10 @@ export const confirmationRequests = sqliteTable('confirmation_requests', {
   decidedByUserId: text('decided_by_user_id'),
   decidedVia: text('decided_via'),
   decidedAtMs: integer('decided_at_ms'),
+  actionDigest: text('action_digest'),
+  leaseEpoch: integer('lease_epoch'),
+  consumedAtMs: integer('consumed_at_ms'),
+  consumedByHost: text('consumed_by_host'),
   createdAtMs: integer('created_at_ms').notNull(),
   expiresAtMs: integer('expires_at_ms').notNull(),
 });
@@ -745,3 +760,252 @@ export const oidcIdpExternalStates = sqliteTable('oidc_idp_external_states', {
   oidcCodeChallengeMethod: text('oidc_code_challenge_method').notNull().default('S256'),
   createdAtMs: integer('created_at_ms').notNull(),
 });
+
+export const executionSwitches = sqliteTable(
+  'execution_switches',
+  {
+    operationId: text('operation_id').primaryKey(),
+    spaceId: text('space_id')
+      .notNull()
+      .references(() => spaces.id, { onDelete: 'cascade' }),
+    actorUserId: text('actor_user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    resourceKind: text('resource_kind').notNull(), // 'session' | 'bot'
+    resourceId: text('resource_id').notNull(),
+    requestDigest: text('request_digest').notNull(),
+    sourceHostJson: text('source_host_json').notNull(),
+    sourceEpoch: integer('source_epoch').notNull(),
+    targetHostJson: text('target_host_json').notNull(),
+    targetInstanceId: text('target_instance_id'),
+    preallocatedTargetIdsJson: text('preallocated_target_ids_json').notNull(),
+    rootDigest: text('root_digest'),
+    watermarksJson: text('watermarks_json'),
+    state: text('state').notNull(), // 'REQUESTED' | 'FREEZING' | 'SEALED' | 'PREPARED' | 'COMMITTED' | 'ABORTED'
+    verifiedReceiptJson: text('verified_receipt_json'),
+    errorCode: text('error_code'),
+    errorMessage: text('error_message'),
+    createdAtMs: integer('created_at_ms').notNull(),
+    updatedAtMs: integer('updated_at_ms').notNull(),
+  },
+  (t) => [
+    index('execution_switches_space_resource_idx').on(t.spaceId, t.resourceKind, t.resourceId),
+    index('execution_switches_space_state_idx').on(t.spaceId, t.state, t.updatedAtMs),
+  ],
+);
+
+export const botPlacements = sqliteTable(
+  'bot_placements',
+  {
+    spaceId: text('space_id')
+      .notNull()
+      .references(() => spaces.id, { onDelete: 'cascade' }),
+    botId: text('bot_id').notNull(),
+    folder: text('folder').notNull(),
+    name: text('name').notNull(),
+    activeHostKind: text('active_host_kind').notNull().default('local'), // 'local' | 'cloud-sandbox' | 'cloud-local-target'
+    activeHostId: text('active_host_id'),
+    targetInstanceId: text('target_instance_id'),
+    leaseEpoch: integer('lease_epoch').notNull().default(1),
+    leaseExpiresAtMs: integer('lease_expires_at_ms'),
+    currentRootDigest: text('current_root_digest'),
+    homeLogicalChatId: text('home_logical_chat_id'),
+    activeRawSessionId: text('active_raw_session_id'),
+    hostState: text('host_state').notNull().default('active'), // 'active' | 'switching' | 'offline' | 'retired'
+    autoFailoverEnabled: integer('auto_failover_enabled', { mode: 'boolean' })
+      .notNull()
+      .default(false),
+    snapshotRevision: integer('snapshot_revision').notNull().default(1),
+    createdAtMs: integer('created_at_ms').notNull(),
+    updatedAtMs: integer('updated_at_ms').notNull(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.spaceId, t.botId] }),
+    index('bot_placements_space_host_idx').on(t.spaceId, t.activeHostKind),
+  ],
+);
+
+export const botCronSlotClaims = sqliteTable(
+  'bot_cron_slot_claims',
+  {
+    spaceId: text('space_id')
+      .notNull()
+      .references(() => spaces.id, { onDelete: 'cascade' }),
+    botId: text('bot_id').notNull(),
+    automationId: text('automation_id').notNull(),
+    slotAt: text('slot_at').notNull(),
+    leaseEpoch: integer('lease_epoch').notNull(),
+    hostId: text('host_id'),
+    claimedAtMs: integer('claimed_at_ms').notNull(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.spaceId, t.botId, t.automationId, t.slotAt] }),
+    index('bot_cron_slot_claims_space_bot_idx').on(t.spaceId, t.botId, t.claimedAtMs),
+  ],
+);
+
+export const botWakeSchedules = sqliteTable(
+  'bot_wake_schedules',
+  {
+    spaceId: text('space_id')
+      .notNull()
+      .references(() => spaces.id, { onDelete: 'cascade' }),
+    botId: text('bot_id').notNull(),
+    automationId: text('automation_id').notNull(),
+    nextRunAtMs: integer('next_run_at_ms').notNull(),
+    enabled: integer('enabled', { mode: 'boolean' }).notNull().default(true),
+    definitionVersion: integer('definition_version').notNull().default(1),
+    updatedAtMs: integer('updated_at_ms').notNull(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.spaceId, t.botId, t.automationId] }),
+    index('bot_wake_schedules_due_idx').on(t.spaceId, t.enabled, t.nextRunAtMs),
+  ],
+);
+
+export const botWorkerReceipts = sqliteTable(
+  'bot_worker_receipts',
+  {
+    spaceId: text('space_id')
+      .notNull()
+      .references(() => spaces.id, { onDelete: 'cascade' }),
+    dispatchId: text('dispatch_id').notNull(),
+    botId: text('bot_id').notNull(),
+    leaseEpoch: integer('lease_epoch').notNull(),
+    outcome: text('outcome').notNull(),
+    resultJson: text('result_json').notNull().default('{}'),
+    createdAtMs: integer('created_at_ms').notNull(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.spaceId, t.dispatchId] }),
+    index('bot_worker_receipts_space_bot_idx').on(t.spaceId, t.botId, t.createdAtMs),
+  ],
+);
+
+export const botGroupDeliveries = sqliteTable(
+  'bot_group_deliveries',
+  {
+    spaceId: text('space_id')
+      .notNull()
+      .references(() => spaces.id, { onDelete: 'cascade' }),
+    groupId: text('group_id').notNull(),
+    deliveryId: text('delivery_id').notNull(),
+    seq: integer('seq').notNull(),
+    senderBotId: text('sender_bot_id').notNull(),
+    targetBotId: text('target_bot_id').notNull(),
+    targetEpoch: integer('target_epoch').notNull(),
+    payloadDigest: text('payload_digest').notNull(),
+    payloadJson: text('payload_json').notNull(),
+    status: text('status').notNull().default('delivered'),
+    createdAtMs: integer('created_at_ms').notNull(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.spaceId, t.groupId, t.deliveryId] }),
+    uniqueIndex('bot_group_deliveries_group_seq_uq').on(t.spaceId, t.groupId, t.seq),
+  ],
+);
+
+export const botCheckpoints = sqliteTable(
+  'bot_checkpoints',
+  {
+    id: text('id').primaryKey(),
+    spaceId: text('space_id')
+      .notNull()
+      .references(() => spaces.id, { onDelete: 'cascade' }),
+    botId: text('bot_id').notNull(),
+    leaseEpoch: integer('lease_epoch').notNull(),
+    rootDigest: text('root_digest').notNull(),
+    watermarksJson: text('watermarks_json').notNull().default('{}'),
+    replicatedToCloud: integer('replicated_to_cloud', { mode: 'boolean' })
+      .notNull()
+      .default(false),
+    createdAtMs: integer('created_at_ms').notNull(),
+  },
+  (t) => [
+    index('bot_checkpoints_space_bot_created_idx').on(t.spaceId, t.botId, t.createdAtMs),
+  ],
+);
+
+export const imInboxEvents = sqliteTable(
+  'im_inbox_events',
+  {
+    id: text('id').primaryKey(),
+    spaceId: text('space_id')
+      .notNull()
+      .references(() => spaces.id, { onDelete: 'cascade' }),
+    botId: text('bot_id').notNull(),
+    channel: text('channel').notNull(),
+    accountId: text('account_id').notNull(),
+    conversationId: text('conversation_id').notNull(),
+    eventId: text('event_id').notNull(),
+    payloadJson: text('payload_json').notNull(),
+    deliveredEpoch: integer('delivered_epoch').notNull(),
+    status: text('status').notNull().default('delivered'),
+    createdAtMs: integer('created_at_ms').notNull(),
+  },
+  (t) => [
+    uniqueIndex('im_inbox_events_scope_uq').on(
+      t.spaceId,
+      t.channel,
+      t.accountId,
+      t.conversationId,
+      t.eventId,
+    ),
+    index('im_inbox_events_space_bot_idx').on(t.spaceId, t.botId, t.createdAtMs),
+  ],
+);
+
+export const imOutboundReceipts = sqliteTable(
+  'im_outbound_receipts',
+  {
+    id: text('id').primaryKey(),
+    spaceId: text('space_id')
+      .notNull()
+      .references(() => spaces.id, { onDelete: 'cascade' }),
+    botId: text('bot_id').notNull(),
+    leaseEpoch: integer('lease_epoch').notNull(),
+    channel: text('channel').notNull(),
+    businessKey: text('business_key').notNull(),
+    payloadDigest: text('payload_digest').notNull(),
+    status: text('status').notNull(), // 'sent' | 'pending_reconcile' | 'failed' | 'reconciled'
+    providerReceiptId: text('provider_receipt_id'),
+    errorMessage: text('error_message'),
+    createdAtMs: integer('created_at_ms').notNull(),
+    updatedAtMs: integer('updated_at_ms').notNull(),
+  },
+  (t) => [
+    uniqueIndex('im_outbound_receipts_biz_uq').on(
+      t.spaceId,
+      t.botId,
+      t.channel,
+      t.businessKey,
+    ),
+    index('im_outbound_receipts_status_idx').on(t.spaceId, t.status, t.updatedAtMs),
+  ],
+);
+
+export const botReconcileConflicts = sqliteTable(
+  'bot_reconcile_conflicts',
+  {
+    id: text('id').primaryKey(),
+    spaceId: text('space_id')
+      .notNull()
+      .references(() => spaces.id, { onDelete: 'cascade' }),
+    botId: text('bot_id').notNull(),
+    baseRootDigest: text('base_root_digest'),
+    dataType: text('data_type').notNull(),
+    status: text('status').notNull().default('open'), // 'open' | 'resolved'
+    payloadJson: text('payload_json').notNull(),
+    resolutionJson: text('resolution_json'),
+    createdAtMs: integer('created_at_ms').notNull(),
+    updatedAtMs: integer('updated_at_ms').notNull(),
+  },
+  (t) => [
+    index('bot_reconcile_conflicts_space_bot_idx').on(
+      t.spaceId,
+      t.botId,
+      t.status,
+      t.createdAtMs,
+    ),
+  ],
+);

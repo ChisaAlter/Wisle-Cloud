@@ -73,6 +73,7 @@ export interface OidcClaimsPayload {
   sub: string;
   preferred_username: string;
   name: string;
+  picture?: string;
   email_verified: boolean;
   email?: string;
   wisle_auth_method: 'password' | 'external_oauth';
@@ -614,6 +615,7 @@ export class FederationService {
   private resolveOidcClaims(
     userId: string,
     authProvenance: AuthProvenance,
+    issuer: string,
   ): OidcClaimsPayload {
     const userRow = this.identity.getUserById(userId);
     if (!userRow) {
@@ -632,10 +634,21 @@ export class FederationService {
         : null;
     const emailVerified = Boolean(currentVerifiedEmail);
 
+    let picture: string | undefined;
+    if (userRow.avatarUrl) {
+      const rawAvatar = userRow.avatarUrl.trim();
+      if (/^https?:\/\//i.test(rawAvatar)) {
+        picture = rawAvatar;
+      } else if (rawAvatar.startsWith('/')) {
+        picture = `${issuer.replace(/\/+$/, '')}${rawAvatar}`;
+      }
+    }
+
     return {
       sub: userRow.id,
       preferred_username: userRow.username,
       name: userRow.displayName,
+      ...(picture ? { picture } : {}),
       email_verified: emailVerified,
       ...(currentVerifiedEmail ? { email: currentVerifiedEmail } : {}),
       wisle_auth_method:
@@ -761,13 +774,14 @@ export class FederationService {
     }
 
     const provenance = provenanceFromRow(codeRow);
-    const claims = this.resolveOidcClaims(codeRow.userId, provenance);
+    const claims = this.resolveOidcClaims(codeRow.userId, provenance, issuer);
     const signingKey = await this.getOrCreateSigningKey();
 
     const idToken = await new SignJWT({
       nonce: codeRow.nonce,
       preferred_username: claims.preferred_username,
       name: claims.name,
+      ...(claims.picture !== undefined ? { picture: claims.picture } : {}),
       email_verified: claims.email_verified,
       wisle_auth_method: claims.wisle_auth_method,
       ...(claims.wisle_auth_provider !== undefined
@@ -877,7 +891,7 @@ export class FederationService {
           ? verifiedPayload.auth_verified_email
           : null,
     });
-    return this.resolveOidcClaims(verifiedSub, tokenProvenance);
+    return this.resolveOidcClaims(verifiedSub, tokenProvenance, expectedIssuer);
   }
 
   private async getOrCreateSigningKey(): Promise<LoadedSigningKey> {

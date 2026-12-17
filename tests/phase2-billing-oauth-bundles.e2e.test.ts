@@ -659,18 +659,39 @@ describe('Wisle-Cloud Wave 3: Billing, External OAuth/OIDC & Portable Session Bu
         expect(badNonceRes.status).toBe(401);
         expect(badNonceRes.json.error.code).toBe('AUTH_PKCE_INVALID');
 
-        // 5. Verified OIDC login (email_verified: true + valid RS256 JWKS + matching nonce) safely links to existing Alice & issues Wisle session
-        const oidcStartValid = await apiJson(
+        // 5a. Pre-Account-Takeover protection: verified OIDC MUST refuse silent merge into pure unverified password account alice@example.com
+        const oidcStartConflict = await apiJson(
           server.baseUrl,
           '/api/v1/auth/external/corp-oidc/start',
         );
-        lastNonceIssuedToUpstream = oidcStartValid.json.data.nonce as string;
+        lastNonceIssuedToUpstream = oidcStartConflict.json.data.nonce as string;
         nextOidcPayload = {
           sub: 'oidc_alice_verified',
           email: 'alice@example.com',
           email_verified: true,
           name: 'Alice Verified',
           preferred_username: 'alice_corp',
+        };
+        const conflictOidcRes = await apiJson(
+          server.baseUrl,
+          `/api/v1/auth/external/corp-oidc/callback?state=${encodeURIComponent(oidcStartConflict.json.data.state)}&code=oidc_conflict&format=json`,
+        );
+        expect(conflictOidcRes.status).toBe(409);
+        expect(conflictOidcRes.json.error.code).toBe('CONFLICT');
+        expect(victimId).toBeTruthy();
+
+        // 5b. Verified OIDC login (email_verified: true + valid RS256 JWKS + matching nonce) safely links to existing verified external OAuth user (ghnew@example.com)
+        const oidcStartValid = await apiJson(
+          server.baseUrl,
+          '/api/v1/auth/external/corp-oidc/start',
+        );
+        lastNonceIssuedToUpstream = oidcStartValid.json.data.nonce as string;
+        nextOidcPayload = {
+          sub: 'oidc_ghnew_verified',
+          email: 'ghnew@example.com',
+          email_verified: true,
+          name: 'GH New Verified',
+          preferred_username: 'ghnew_corp',
         };
         const validOidcRes = await apiJson(
           server.baseUrl,
@@ -680,10 +701,10 @@ describe('Wisle-Cloud Wave 3: Billing, External OAuth/OIDC & Portable Session Bu
         expect(validOidcRes.json.data.mode).toBe('session');
         expect(validOidcRes.json.data.linked).toBe(true);
         expect(validOidcRes.json.data.created).toBe(false);
-        expect(validOidcRes.json.data.user.id).toBe(victimId);
+        expect(validOidcRes.json.data.user.id).toBe(tokenRes.json.data.user.id);
         expect(validOidcRes.json.data.accessToken).toBeTruthy();
 
-        // Password login for Alice still works after external identity linking
+        // Password login for Alice still works undisturbed
         const pwdStillWorks = await apiJson(server.baseUrl, '/api/v1/auth/login', {
           method: 'POST',
           body: { usernameOrEmail: 'alice', password: 'victim-strong-password' },

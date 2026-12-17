@@ -9,6 +9,8 @@ export type AdminActor =
       readonly sessionId: string;
       readonly email: string;
       readonly username: string;
+      readonly displayName: string;
+      readonly avatarUrl: string | null;
       readonly label: string;
     };
 

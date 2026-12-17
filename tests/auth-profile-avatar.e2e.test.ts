@@ -195,7 +195,7 @@ describe('User profile, avatar upload, password change & official oauth path', (
     }
   });
 
-  it('reports emailVerification capability when SMTP config is enabled', async () => {
+  it('reports emailVerification capability as false even when smtpConfigured is set', async () => {
     await withTempCloudServer(
       {
         config: {
@@ -205,7 +205,7 @@ describe('User profile, avatar upload, password change & official oauth path', (
       async ({ server }) => {
         const info = await apiJson(server.baseUrl, '/api/v1/server-info');
         expect(info.status).toBe(200);
-        expect(info.json.data.capabilities.emailVerification).toBe(true);
+        expect(info.json.data.capabilities.emailVerification).toBe(false);
       },
     );
   });

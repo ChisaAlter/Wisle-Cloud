@@ -7,7 +7,7 @@ RUN apt-get update \
 
 RUN groupadd --gid 10001 wisle \
   && useradd --uid 10001 --gid 10001 --create-home --home-dir /home/wisle --shell /bin/bash wisle \
-  && mkdir -p /home/wisle/.dsh/workspace /opt/wisle/harness /opt/wisle/vendor \
+  && mkdir -p /home/wisle/.dsh/workspace /home/wisle/.dsh/data/bots /opt/wisle/harness /opt/wisle/vendor \
   && chown -R wisle:wisle /home/wisle
 
 WORKDIR /opt/wisle/harness
@@ -17,9 +17,26 @@ RUN printf '{"name":"wisle-sandbox-harness","version":"1.0.0","private":true}\n'
   && npm cache clean --force
 
 COPY --chown=wisle:wisle docker/vendor/ /opt/wisle/vendor/
+COPY --chown=wisle:wisle docker/vendor/dsh-shared/ /opt/wisle/harness/node_modules/dsh-shared/
+COPY --chown=wisle:wisle docker/vendor/dsh-whale/ /opt/wisle/harness/node_modules/dsh-whale/
 COPY --chown=wisle:wisle docker/wisle-sandbox-plugin/ /opt/wisle/harness/node_modules/wisle-sandbox-plugin/
 COPY --chown=wisle:wisle docker/sandbox-patch.yml /opt/wisle/sandbox-patch.yml
 COPY --chown=wisle:wisle docker/sandbox-entrypoint.mjs /opt/wisle/sandbox-entrypoint.mjs
+COPY --chown=wisle:wisle docker/sandbox-volume-snapshot.mjs /opt/wisle/sandbox-volume-snapshot.mjs
+
+# Fail-fast verification of Linux Node 24 dsh-whale + dsh-shared + dsh-bot preset closure
+RUN node --input-type=module -e "\
+  import { createRequire } from 'node:module'; \
+  const req = createRequire('/opt/wisle/harness/package.json'); \
+  for (const mod of ['dsh-shared/workspace-access','dsh-shared/model-pricing','dsh-shared/git-worktree','dsh-shared/internal-secret','dsh-shared/verify-command','dsh-shared/managed-task-runtime','dsh-shared/secret-redactor','dsh-shared/path-guard','dsh-whale','dsh-whale/bot-tools','dsh-whale/worker-tools','dsh-whale/preset']) { \
+    await import(mod); \
+  } \
+  const preset = await import('dsh-whale/preset'); \
+  if (preset.BOT_PRESET_ID !== 'dsh-bot' || preset.BOT_WORKER_PRESET_ID !== 'dsh-bot-worker') { \
+    throw new Error('Unexpected dsh-bot preset ids'); \
+  } \
+  req.resolve('@deepseek-ai/dsh-tools'); \
+"
 
 ENV HOME=/home/wisle \
     DSH_HOME=/home/wisle/.dsh \

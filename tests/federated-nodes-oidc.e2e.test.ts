@@ -920,19 +920,7 @@ describe('Federated User-Linked Servers & Official OIDC IdP (Category 2A)', () =
     let selfHostedServer: Awaited<ReturnType<typeof startWisleCloudServer>> | null = null;
 
     try {
-      // 1. User registers via password, then ALSO links verified GitHub email matching downstream adminEmails
-      const pwdReg = await apiJson(officialServer.baseUrl, '/api/v1/auth/register', {
-        method: 'POST',
-        body: {
-          username: 'alice_fed_dual',
-          email: adminEmail,
-          password: 'Password123!',
-          displayName: 'Alice Dual',
-        },
-      });
-      expect(pwdReg.status).toBe(201);
-      const pwdBearer = pwdReg.json.data.accessToken as string;
-
+      // 1. User signs in via verified GitHub email matching downstream adminEmails, then also sets a password
       const ghLinkStart = await apiJson(officialServer.baseUrl, '/api/v1/auth/external/github/start');
       expect(ghLinkStart.status).toBe(200);
       const ghLinkCb = await fetch(
@@ -943,8 +931,25 @@ describe('Federated User-Linked Servers & Official OIDC IdP (Category 2A)', () =
         ok: boolean;
         data: { accessToken: string; user: { id: string } };
       };
-      expect(ghLinkJson.data.user.id).toBe(pwdReg.json.data.user.id);
       const ghBearer = ghLinkJson.data.accessToken;
+
+      const setPwdRes = await apiJson(officialServer.baseUrl, '/api/v1/auth/password', {
+        method: 'POST',
+        token: ghBearer,
+        body: { newPassword: 'Password123!' },
+      });
+      expect(setPwdRes.status).toBe(200);
+
+      const pwdLogin = await apiJson(officialServer.baseUrl, '/api/v1/auth/login', {
+        method: 'POST',
+        body: {
+          usernameOrEmail: adminEmail,
+          password: 'Password123!',
+        },
+      });
+      expect(pwdLogin.status).toBe(200);
+      expect(pwdLogin.json.data.user.id).toBe(ghLinkJson.data.user.id);
+      const pwdBearer = pwdLogin.json.data.accessToken as string;
 
       const createRes = await apiJson(officialServer.baseUrl, '/api/v1/linked-servers', {
         method: 'POST',

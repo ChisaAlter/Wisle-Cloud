@@ -185,6 +185,8 @@ function actorFromOperationRow(row: typeof adminExternalOperations.$inferSelect)
       sessionId: 'reconciled',
       email: row.actorLabel,
       username: row.actorLabel,
+      displayName: row.actorLabel,
+      avatarUrl: null,
       label: row.actorLabel,
     };
   }

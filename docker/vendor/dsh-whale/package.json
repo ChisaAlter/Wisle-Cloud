@@ -1,0 +1,82 @@
+{
+  "name": "dsh-whale",
+  "description": "First-party DeepSeek Harness plugin for the desktop whale-girl assistant: persistent assistant session, settings, skills, memory home and orchestration tools.",
+  "version": "0.1.0",
+  "type": "module",
+  "main": "lib/index.js",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ChisaAlter/Deepseek-Harness-Desktop.git",
+    "directory": "vendor/dsh-whale"
+  },
+  "homepage": "https://github.com/ChisaAlter/Deepseek-Harness-Desktop/tree/main/vendor/dsh-whale",
+  "engines": {
+    "node": "^22.19.0 || >=24.0.0"
+  },
+  "keywords": [
+    "dsh-plugin",
+    "deepseek-harness",
+    "whale-assistant",
+    "desktop-pet"
+  ],
+  "dependencies": {},
+  "peerDependencies": {
+    "@deepseek-ai/cordis": "^4.0.1",
+    "@deepseek-ai/schemastery": "^3.18.2",
+    "@deepseek-ai/dsh-agent": "^0.1.5-rc.2 || 0.2.1-alpha.1 || 0.2.1-alpha.3 || 0.2.1-rc.2 || 0.2.1-rc.4 || 0.2.2-rc.1 || 0.2.2-rc.2 || 0.2.3-alpha.2",
+    "@deepseek-ai/dsh-llm": "^0.1.5-rc.2 || 0.2.1-alpha.1 || 0.2.1-alpha.3 || 0.2.1-rc.2 || 0.2.1-rc.4 || 0.2.2-rc.1 || 0.2.2-rc.2 || 0.2.3-alpha.2",
+    "@deepseek-ai/dsh-scope": "^0.1.5-rc.2 || 0.2.1-alpha.1 || 0.2.1-alpha.3 || 0.2.1-rc.2 || 0.2.1-rc.4 || 0.2.2-rc.1 || 0.2.2-rc.2 || 0.2.3-alpha.2",
+    "@deepseek-ai/dsh-session": "^0.1.5-rc.2 || 0.2.1-alpha.1 || 0.2.1-alpha.3 || 0.2.1-rc.2 || 0.2.1-rc.4 || 0.2.2-rc.1 || 0.2.2-rc.2 || 0.2.3-alpha.2",
+    "@deepseek-ai/dsh-settings": "^0.1.5-rc.2 || 0.2.1-alpha.1 || 0.2.1-alpha.3 || 0.2.1-rc.2 || 0.2.1-rc.4 || 0.2.2-rc.1 || 0.2.2-rc.2 || 0.2.3-alpha.2",
+    "@deepseek-ai/dsh-storage-domain": "^0.1.5-rc.2 || 0.2.1-alpha.1 || 0.2.1-alpha.3 || 0.2.1-rc.2 || 0.2.1-rc.4 || 0.2.2-rc.1 || 0.2.2-rc.2 || 0.2.3-alpha.2",
+    "@deepseek-ai/dsh-system-prompt": "^0.1.5-rc.2 || 0.2.1-alpha.1 || 0.2.1-alpha.3 || 0.2.1-rc.2 || 0.2.1-rc.4 || 0.2.2-rc.1 || 0.2.2-rc.2 || 0.2.3-alpha.2",
+    "@deepseek-ai/dsh-tools": "^0.1.5-rc.2 || 0.2.1-alpha.1 || 0.2.1-alpha.3 || 0.2.1-rc.2 || 0.2.1-rc.4 || 0.2.2-rc.1 || 0.2.2-rc.2 || 0.2.3-alpha.2",
+    "yaml": "^2.8.1",
+    "zod": "^4.0.0"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "inject": [
+        "@deepseek-ai/dsh-client-connection",
+        "@deepseek-ai/dsh-client-locale",
+        "@deepseek-ai/dsh-client-ui-sidebar",
+        "@deepseek-ai/dsh-client-ui-sidebar-right",
+        "@deepseek-ai/dsh-client-ui-settings",
+        "@deepseek-ai/dsh-client-ui-conversation",
+        "@deepseek-ai/dsh-client-ui-layout",
+        "@deepseek-ai/dsh-client-ui-workspace"
+      ],
+      "platform": "web"
+    }
+  },
+  "exports": {
+    ".": "./lib/index.js",
+    "./tools": "./lib/tools.js",
+    "./bot-tools": "./lib/bots/bot-tools-plugin.js",
+    "./worker-tools": "./lib/bots/worker-tools-plugin.js",
+    "./scope": "./lib/scope.js",
+    "./persona": "./lib/persona.js",
+    "./preset": "./lib/preset.js",
+    "./whale-domain-codec": "./lib/bots/whale-domain-codec.js",
+    "./fencing-guard": "./lib/bots/fencing-guard.js",
+    "./resident-fencing": "./lib/bots/resident-fencing.js",
+    "./offline-reconcile": "./lib/bots/offline-reconcile.js",
+    "./client": "./client/client.js",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "lib",
+    "src/shared",
+    "assets",
+    "client",
+    "presets",
+    "stickers",
+    "README.md",
+    "cordis.patch.yml"
+  ]
+}
