@@ -40,6 +40,7 @@ import {
   type SwitchPreallocatedTargetIds,
   type SwitchResourceKind,
   type VerifiedMaterializationReceipt,
+  type WorkspaceSnapshotV1,
 } from './contract.js';
 
 const SAFE_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
@@ -205,7 +206,9 @@ export interface PrepareSwitchInput {
     blobs?: Record<string, string>;
     expectedOwnerTag?: string;
     botHomeRel?: string;
+    workspaceSnapshot?: WorkspaceSnapshotV1;
   };
+  workspaceSnapshot?: WorkspaceSnapshotV1;
   sessionMetadata?: {
     title?: string;
     logicalRepoKey?: string | null;
@@ -965,6 +968,8 @@ export class ExecutionSwitchService {
               ...(matPayload.lineage ?? {}),
               agentPreset: G1_WHALE_CONTRACT.agentPreset,
             };
+          } else if (input.workspaceSnapshot) {
+            matPayload.workspaceSnapshot = input.workspaceSnapshot;
           }
 
           const matResult = await materializeSessionIntoUpstream({
@@ -991,6 +996,15 @@ export class ExecutionSwitchService {
               eventCount: matResult.eventCount,
               attachmentCount: matResult.attachmentCount,
               staged: matResult.staged,
+              ...(matResult.workspaceSynced !== undefined
+                ? { workspaceSynced: matResult.workspaceSynced }
+                : {}),
+              ...(matResult.workspaceDigest
+                ? { workspaceDigest: matResult.workspaceDigest }
+                : {}),
+              ...(matResult.workspaceFileCount !== undefined
+                ? { workspaceFileCount: matResult.workspaceFileCount }
+                : {}),
             },
             {
               operationId,
@@ -1051,6 +1065,12 @@ export class ExecutionSwitchService {
               isBotResource && authoritativeBotFolder
                 ? `data/bots/${authoritativeBotFolder}`
                 : input.materializePayload.botHomeRel,
+            ...(!isBotResource && (input.workspaceSnapshot ?? input.materializePayload.workspaceSnapshot)
+              ? {
+                  workspaceSnapshot:
+                    input.workspaceSnapshot ?? input.materializePayload.workspaceSnapshot,
+                }
+              : {}),
           },
           fetchImpl: this.fetchImpl,
         });
@@ -1068,6 +1088,15 @@ export class ExecutionSwitchService {
             eventCount: matResult.eventCount,
             attachmentCount: matResult.attachmentCount,
             staged: matResult.staged,
+            ...(matResult.workspaceSynced !== undefined
+              ? { workspaceSynced: matResult.workspaceSynced }
+              : {}),
+            ...(matResult.workspaceDigest
+              ? { workspaceDigest: matResult.workspaceDigest }
+              : {}),
+            ...(matResult.workspaceFileCount !== undefined
+              ? { workspaceFileCount: matResult.workspaceFileCount }
+              : {}),
           },
           {
             operationId,
@@ -1829,11 +1858,51 @@ export class ExecutionSwitchService {
             message: `Execution switch ${operationId} is already COMMITTED and cannot be aborted or rolled back`,
           });
         }
+        const resolveActiveSourceSessionId = (): string | undefined => {
+          if (row.watermarksJson) {
+            try {
+              const wm = JSON.parse(row.watermarksJson) as Record<string, unknown>;
+              if (typeof wm?.sourceSessionId === 'string' && wm.sourceSessionId.trim()) {
+                return wm.sourceSessionId.trim();
+              }
+              const rm = wm?.rootManifest as { sessions?: Array<{ rawSessionId?: unknown }> } | undefined;
+              const rawFromManifest = rm?.sessions?.[0]?.rawSessionId;
+              if (typeof rawFromManifest === 'string' && rawFromManifest.trim()) {
+                return rawFromManifest.trim();
+              }
+            } catch {
+              // Ignore malformed watermarksJson
+            }
+          }
+          if (row.resourceKind === 'session') {
+            const directRow = tx
+              .select({ id: spaceSessions.id })
+              .from(spaceSessions)
+              .where(and(eq(spaceSessions.id, row.resourceId), eq(spaceSessions.spaceId, spaceId)))
+              .get();
+            if (directRow) return directRow.id;
+            const logicalRow = tx
+              .select({ id: spaceSessions.id })
+              .from(spaceSessions)
+              .where(
+                and(
+                  eq(spaceSessions.spaceId, spaceId),
+                  eq(spaceSessions.logicalChatId, row.resourceId),
+                  eq(spaceSessions.visibilityState, 'active'),
+                ),
+              )
+              .get();
+            return logicalRow?.id ?? row.resourceId;
+          }
+          const botPlacement = this.botPlacements.getAuthoritativePlacementInternal(spaceId, row.resourceId);
+          return botPlacement?.activeRawSessionId ?? undefined;
+        };
+
         if (row.state === 'ABORTED') {
           return {
             view: this.toView(row),
             cleanedStaging: false,
-            sourceSessionId: row.resourceKind === 'session' ? row.resourceId : undefined,
+            sourceSessionId: resolveActiveSourceSessionId(),
           };
         }
 
@@ -1891,7 +1960,7 @@ export class ExecutionSwitchService {
         return {
           view: this.toView(updated),
           cleanedStaging,
-          sourceSessionId: row.resourceKind === 'session' ? row.resourceId : undefined,
+          sourceSessionId: resolveActiveSourceSessionId(),
         };
       },
       { behavior: 'immediate' },

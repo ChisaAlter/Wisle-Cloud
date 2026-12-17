@@ -3,6 +3,7 @@ import { z } from 'zod';
 import type { WisleCloudConfig } from '../../config.js';
 import { AppError } from '../../shared/errors.js';
 import { okJson, parseJsonBody, readBodyWithLimit, type AppEnv } from '../../shared/http.js';
+import { isStrictBase64 } from '../../shared/base64.js';
 import type { BillingService } from '../billing/service.js';
 import type { BotPlacementService } from '../bots/placement-service.js';
 import type { SubscriptionService } from '../billing/subscription-service.js';
@@ -138,6 +139,7 @@ const ExportSessionBundleSchema = z.object({
 const ExportActiveSessionSchema = ExportSessionBundleSchema.extend({
   upToSeq: z.number().int().min(0).optional(),
   freezeOperationId: z.string().min(1).max(128).optional(),
+  includeWorkspace: z.boolean().optional(),
 });
 
 const ImportSessionBundleSchema = z.object({
@@ -789,7 +791,6 @@ export function createRuntimeRoutes(deps: {
   return router;
 }
 
-const STRICT_BASE64_RE = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
 const MAX_HANDOFF_TTL_SEC = 86400;
 
 const JsonPackUploadSchema = z.object({
@@ -822,7 +823,7 @@ function parseValidTtlSec(raw: string | undefined): number | undefined {
 
 function decodeStrictBase64(raw: string): Buffer {
   const cleaned = raw.replace(/\s+/g, '');
-  if (!cleaned || cleaned.length % 4 !== 0 || !STRICT_BASE64_RE.test(cleaned)) {
+  if (!cleaned || cleaned.length % 4 !== 0 || !isStrictBase64(cleaned)) {
     throw new AppError({
       code: 'VALIDATION_ERROR',
       status: 400,

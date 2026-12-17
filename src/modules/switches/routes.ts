@@ -34,6 +34,24 @@ const SealSwitchSchema = z.object({
   upToSeq: z.number().int().min(0).optional(),
 });
 
+const WorkspaceSnapshotSchema = z.object({
+  specVersion: z.literal(1),
+  projectName: z.string().min(1).max(200),
+  workspaceSlug: z
+    .string()
+    .min(1)
+    .max(64)
+    .regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/)
+    .refine((v) => !v.includes('..'), 'workspaceSlug must not contain ..'),
+  excludedRules: z.array(z.string().min(1).max(128)).max(256),
+  fileCount: z.number().int().min(0).max(5000),
+  totalBytes: z.number().int().min(0).max(32 * 1024 * 1024),
+  workspaceDigest: z.string().regex(/^[0-9a-fA-F]{64}$/),
+  codec: z.literal('gzip'),
+  archiveSha256: z.string().regex(/^[0-9a-fA-F]{64}$/),
+  archiveBase64: z.string().min(1),
+});
+
 const PrepareSwitchSchema = z.object({
   verifiedReceipt: z.unknown().optional(),
   materializeOnSandbox: z.boolean().optional(),
@@ -96,8 +114,10 @@ const PrepareSwitchSchema = z.object({
       blobs: z.record(z.string(), z.string()).optional(),
       expectedOwnerTag: z.string().optional(),
       botHomeRel: z.string().optional(),
+      workspaceSnapshot: WorkspaceSnapshotSchema.optional(),
     })
     .optional(),
+  workspaceSnapshot: WorkspaceSnapshotSchema.optional(),
   sessionMetadata: z
     .object({
       title: z.string().min(1).max(200).optional(),

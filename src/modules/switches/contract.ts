@@ -188,6 +188,19 @@ export interface SwitchPreallocatedTargetIds {
   [key: string]: string | undefined;
 }
 
+export interface WorkspaceSnapshotV1 {
+  specVersion: 1;
+  projectName: string;
+  workspaceSlug: string;
+  excludedRules: string[];
+  fileCount: number;
+  totalBytes: number;
+  workspaceDigest: string;
+  codec: 'gzip';
+  archiveSha256: string;
+  archiveBase64: string;
+}
+
 export interface VerifiedMaterializationReceipt {
   ok: true;
   verified: true;
@@ -201,4 +214,7 @@ export interface VerifiedMaterializationReceipt {
   eventCount?: number;
   attachmentCount?: number;
   staged?: boolean;
+  workspaceSynced?: boolean;
+  workspaceDigest?: string;
+  workspaceFileCount?: number;
 }

@@ -21,6 +21,10 @@ const allowInsecureInternalAuth = process.env.WISLE_ALLOW_INSECURE_INTERNAL_AUTH
 const host = process.env.HOST || '0.0.0.0';
 const port = Number(process.env.PORT || '8788');
 const stateFilePath = join(dshHome, 'runner-state.json');
+// Set by the control-plane SelfHostedProcessSandboxDriver (absent inside Docker containers).
+const isSelfHostedProcess = process.env.WISLE_EXECUTION_MODE === 'self_hosted_process';
+const runtimeMode = isSelfHostedProcess ? 'self_hosted_process' : 'cloud_sandbox';
+const runtimeSource = isSelfHostedProcess ? 'self_hosted_subprocess' : 'cloud_sandbox';
 
 const REAL_DSH_BIN = '/opt/wisle/harness/node_modules/@deepseek-ai/dsh/lib/bin.js';
 const SANDBOX_PATCH_PATH = '/opt/wisle/sandbox-patch.yml';
@@ -161,6 +165,60 @@ if (externalEntry && existsSync(externalEntry)) {
   const initialState = loadInitialState();
   const sessions = initialState.sessions;
   const workspaces = initialState.workspaces;
+  let cachedPlugin = null;
+  void loadSandboxPluginHelpers()
+    .then((p) => {
+      cachedPlugin = p;
+      for (const s of sessions) ensureSessionLogOnDisk(s, p);
+    })
+    .catch(() => {});
+
+  function ensureSessionLogOnDisk(record, pluginHelpers = cachedPlugin) {
+    if (!record || !record.sessionId || !pluginHelpers?.projectKey || !pluginHelpers?.encodeSegment) {
+      return;
+    }
+    try {
+      const resolvedCwd =
+        (typeof record.cwd === 'string' && record.cwd.trim()) ||
+        (dshHome ? join(dshHome, 'workspace') : `/wisle/spaces/${spaceId}`);
+      const sessionDir = join(
+        dshHome,
+        'sessions',
+        pluginHelpers.projectKey(resolvedCwd),
+        pluginHelpers.encodeSegment(record.sessionId),
+      );
+      const plainPath = join(sessionDir, 'session.v4.jsonl');
+      const zstdPath = join(sessionDir, 'session.v4.jsonl.zstd');
+      if (existsSync(plainPath) || existsSync(zstdPath)) return;
+      mkdirSync(sessionDir, { recursive: true });
+      const header = {
+        type: 'session',
+        version: 4,
+        id: record.sessionId,
+        createdAt: typeof record.createdAt === 'number' ? record.createdAt : record.updatedAt || Date.now(),
+        cwd: resolvedCwd,
+        isSeeded: Boolean(record.isSeeded),
+        delegationDepth: typeof record.delegationDepth === 'number' ? record.delegationDepth : 0,
+        ...(record.agentPreset ? { agentPreset: record.agentPreset } : {}),
+      };
+      const lines = [JSON.stringify(header)];
+      if (Array.isArray(record.events) && record.events.length > 0) {
+        for (const evt of record.events) lines.push(JSON.stringify(evt));
+      } else if (typeof record.title === 'string' && record.title.trim()) {
+        lines.push(
+          JSON.stringify({
+            type: 'session/title',
+            seq: 0,
+            time: header.createdAt,
+            data: { title: record.title.trim() },
+          }),
+        );
+      }
+      writeFileSync(plainPath, `${lines.join('\n')}\n`, 'utf8');
+    } catch {
+      // Best-effort initialization on read-only mounts
+    }
+  }
 
   function persistState() {
     try {
@@ -284,17 +342,19 @@ if (externalEntry && existsSync(externalEntry)) {
       (presentationTitle && presentationTitle.trim()) ||
       'Sandbox Session';
     const record = {
-      sessionId: requestedId || `ses_sbx_${num}`,
+      sessionId: requestedId || `${isSelfHostedProcess ? 'ses_sub_' : 'ses_sbx_'}${num}`,
       spaceId,
       title,
+      createdAt: now,
       updatedAt: now,
       asOfSeq: 1,
-      blank: false,
+      blank: input.blank === false ? false : true,
       workspaceId: typeof input.workspaceId === 'string' ? input.workspaceId : undefined,
       cwd: typeof input.cwd === 'string' ? input.cwd : undefined,
       agentPreset: typeof input.agentPreset === 'string' ? input.agentPreset : undefined,
     };
     sessions.push(record);
+    ensureSessionLogOnDisk(record);
 
     const targetWs =
       (record.workspaceId && workspaces.find((w) => w.workspaceId === record.workspaceId)) ||
@@ -364,12 +424,16 @@ if (externalEntry && existsSync(externalEntry)) {
     const title = (typeof input.title === 'string' && input.title.trim()) || 'Sandbox Session';
     const lineage = input.lineage && typeof input.lineage === 'object' ? input.lineage : {};
 
+    const hasContentEvents = normalizedEvents.some(
+      (e) => e.type !== 'session/title' && e.type !== 'session/presentation',
+    );
     let existing = sessions.find((s) => s.sessionId === sessionId);
     if (existing) {
       existing.title = title;
       existing.updatedAt = updatedAt;
       existing.createdAt = existing.createdAt || createdAt;
       existing.asOfSeq = Math.max(existing.asOfSeq || 0, normalizedEvents.length);
+      existing.blank = !hasContentEvents;
       existing.cwd = resolvedCwd;
       existing.events = normalizedEvents;
       existing.isSeeded = Boolean(lineage.isSeeded);
@@ -383,7 +447,7 @@ if (externalEntry && existsSync(externalEntry)) {
         createdAt,
         updatedAt,
         asOfSeq: Math.max(1, normalizedEvents.length),
-        blank: false,
+        blank: !hasContentEvents,
         workspaceId: defaultWorkspaceId,
         cwd: resolvedCwd,
         agentPreset: typeof lineage.agentPreset === 'string' ? lineage.agentPreset : undefined,
@@ -393,6 +457,7 @@ if (externalEntry && existsSync(externalEntry)) {
       };
       sessions.push(existing);
     }
+    ensureSessionLogOnDisk(existing);
 
     const targetWs = workspaces[0];
     if (targetWs && !targetWs.sessionIds.includes(sessionId)) {
@@ -457,6 +522,29 @@ if (externalEntry && existsSync(externalEntry)) {
     const input = payload && typeof payload === 'object' ? payload : {};
     if (method === 'session/list') {
       return { handled: true, value: { items: sessions.map(buildSessionSummary) } };
+    }
+    if (
+      method === 'session/send' ||
+      method === 'session/prompt' ||
+      method === 'turn/start' ||
+      method === 'message/send' ||
+      method === 'agent/prompt' ||
+      method === 'agent/run'
+    ) {
+      const targetId = typeof input.sessionId === 'string' ? input.sessionId : '';
+      const found = targetId ? sessions.find((s) => s.sessionId === targetId) : null;
+      if (found && found.blank) {
+        found.blank = false;
+        found.updatedAt = Date.now();
+        found.asOfSeq = (found.asOfSeq || 1) + 1;
+        persistState();
+        broadcastStreamFrame('session/control', () => ({
+          type: 'projection',
+          sessionId: found.sessionId,
+          seq: found.asOfSeq,
+          changes: [{ key: 'sessionListMetadata', val: { blank: false } }],
+        }));
+      }
     }
     if (method === 'session/create') {
       const { record } = findOrCreateSession(input);
@@ -551,7 +639,7 @@ if (externalEntry && existsSync(externalEntry)) {
       res.end(
         JSON.stringify({
           ok: true,
-          mode: 'cloud_sandbox',
+          mode: runtimeMode,
           pid: process.pid,
           uid: typeof process.getuid === 'function' ? process.getuid() : null,
           spaceId,
@@ -616,8 +704,17 @@ if (externalEntry && existsSync(externalEntry)) {
             }
 
             if (url.pathname === '/_wisle/sessions/export-active') {
+              const reqSid =
+                (typeof body?.sessionId === 'string' && body.sessionId.trim()) ||
+                (typeof body?.rawSessionId === 'string' && body.rawSessionId.trim()) ||
+                '';
+              const memSession = reqSid ? sessions.find((s) => s.sessionId === reqSid) : null;
+              if (memSession) {
+                ensureSessionLogOnDisk(memSession, plugin);
+              }
               const result = await plugin.handleExportActiveSession({
                 dshHome,
+                workspaceRoot: workspaceDir,
                 body,
               });
               res.writeHead(200, { 'content-type': 'application/json' });
@@ -628,10 +725,12 @@ if (externalEntry && existsSync(externalEntry)) {
             if (url.pathname === '/_wisle/sessions/activate') {
               const result = await plugin.handleActivateSession({
                 dshHome,
+                workspaceRoot: workspaceDir,
                 body,
               });
               const exported = await plugin.handleExportActiveSession({
                 dshHome,
+                workspaceRoot: workspaceDir,
                 body: { sessionId: result.rawSessionId },
               }).catch(() => null);
               if (exported) {
@@ -728,7 +827,7 @@ if (externalEntry && existsSync(externalEntry)) {
           res.end(
             JSON.stringify({
               ok: true,
-              value: { pid: process.pid, spaceId, dshHome, source: 'cloud_sandbox' },
+              value: { pid: process.pid, spaceId, dshHome, source: runtimeSource },
             }),
           );
           return;
@@ -764,7 +863,7 @@ if (externalEntry && existsSync(externalEntry)) {
               spaceId,
               pid: process.pid,
               action: body?.action || 'git-status',
-              source: 'cloud_sandbox',
+              source: runtimeSource,
             },
           }),
         );

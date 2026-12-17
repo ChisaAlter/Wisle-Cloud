@@ -273,6 +273,7 @@ export class AuthService {
         cloudSandbox: true,
         githubApp: true,
         portableBundle: true,
+        workspaceSync: true,
         emailVerification: false,
       },
       defaultModels: this.config.defaultModels,

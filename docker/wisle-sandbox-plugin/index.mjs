@@ -1,6 +1,7 @@
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import {
+  chmodSync,
   copyFileSync,
   existsSync,
   lstatSync,
@@ -9,6 +10,7 @@ import {
   readFileSync,
   realpathSync,
   renameSync,
+  rmdirSync,
   rmSync,
   statSync,
   writeFileSync,
@@ -17,7 +19,13 @@ import { createRequire } from 'node:module';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
-import { constants as zlibConstants, zstdCompressSync, zstdDecompressSync } from 'node:zlib';
+import {
+  constants as zlibConstants,
+  gunzipSync,
+  gzipSync,
+  zstdCompressSync,
+  zstdDecompressSync,
+} from 'node:zlib';
 
 const ZSTD_MAGIC = 0xfd2fb528;
 const ZSTD_CHECKSUM_OPTS =
@@ -81,6 +89,62 @@ const BOT_STAGING_ROOT_DIR = '.wisle-bot-staging';
 const BOT_RECEIPTS_ROOT_DIR = '.wisle-bot-receipts';
 const BOT_FENCES_ROOT_DIR = '.wisle-bot-fences';
 const WAKE_CLAIMS_ROOT_DIR = '.wisle-wake-claims';
+const WORKSPACE_META_ROOT_DIR = '.wisle-workspace-meta';
+
+const SAFE_WORKSPACE_SLUG_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+/** Linear-time strict Base64 check (the old nested-quantifier regex overflowed the V8 regexp stack for > ~4.2M chars). */
+function isStrictBase64(value) {
+  const len = value.length;
+  if (len === 0 || len % 4 !== 0) return false;
+  let end = len;
+  if (value.charCodeAt(end - 1) === 61) end -= 1;
+  if (end > 0 && value.charCodeAt(end - 1) === 61) end -= 1;
+  for (let i = 0; i < end; i += 1) {
+    const c = value.charCodeAt(i);
+    if (!((c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c === 43 || c === 47)) return false;
+  }
+  return true;
+}
+const MAX_WORKSPACE_FILES = 5000;
+const MAX_WORKSPACE_SINGLE_FILE_BYTES = 8 * 1024 * 1024;
+const MAX_WORKSPACE_TOTAL_BYTES = 32 * 1024 * 1024;
+const MAX_WORKSPACE_ARCHIVE_BYTES = 32 * 1024 * 1024;
+const MAX_WORKSPACE_GUNZIP_BYTES = 48 * 1024 * 1024;
+
+export const DEFAULT_WORKSPACE_EXCLUDED_RULES = Object.freeze([
+  '.git',
+  'node_modules',
+  '.pnpm-store',
+  'dist',
+  'build',
+  'out',
+  '.next',
+  '.nuxt',
+  'target',
+  '.venv',
+  'venv',
+  '__pycache__',
+  '.pytest_cache',
+  '.mypy_cache',
+  '.turbo',
+  '.cache',
+  'coverage',
+  '.DS_Store',
+  'Thumbs.db',
+  // Local secret env files never travel to / from the cloud sandbox (pattern entries are contract-informational;
+  // matching is done by `isSecretEnvFileName`).
+  '.env',
+  '.env.*',
+]);
+const DEFAULT_WORKSPACE_EXCLUDED_SET = new Set(DEFAULT_WORKSPACE_EXCLUDED_RULES);
+const SECRET_ENV_FILE_EXEMPT_NAMES = new Set(['.env.example', '.env.sample', '.env.template', '.env.dist']);
+
+/** `.env` and `.env.*` (e.g. `.env.local`, `.env.production`) are secrets; `.env.example|sample|template|dist` are safe templates. */
+export function isSecretEnvFileName(name) {
+  if (typeof name !== 'string') return false;
+  if (name === '.env') return true;
+  return name.startsWith('.env.') && !SECRET_ENV_FILE_EXEMPT_NAMES.has(name);
+}
 
 const FORBIDDEN_BOT_FILE_BASENAMES = new Set(['bot.json', 'AGENTS.md', 'CLAUDE.md']);
 const ALLOWED_TOP_LEVEL_BOT_FILES = new Set([
@@ -465,6 +529,574 @@ function resolveSessionCwd(dshHome, workspaceRoot, body) {
     }
   }
   return resolvedCwd;
+}
+
+function isExcludedWorkspaceSegment(segment, extraExcludedSet = null) {
+  return (
+    segment.startsWith('.wisle-') ||
+    isSecretEnvFileName(segment) ||
+    DEFAULT_WORKSPACE_EXCLUDED_SET.has(segment) ||
+    Boolean(extraExcludedSet && extraExcludedSet.has(segment))
+  );
+}
+
+function assertSafeWorkspaceSlug(raw) {
+  const trimmed = typeof raw === 'string' ? raw.trim() : '';
+  if (!SAFE_WORKSPACE_SLUG_RE.test(trimmed) || trimmed.includes('..')) {
+    throw new SandboxPluginError(
+      400,
+      'VALIDATION_ERROR',
+      `Invalid workspaceSlug: ${String(raw)}`,
+    );
+  }
+  return trimmed;
+}
+
+function assertSafeWorkspaceRelPath(raw, extraExcludedSet = null) {
+  if (typeof raw !== 'string' || raw.length === 0) {
+    throw new SandboxPluginError(400, 'VALIDATION_ERROR', 'Workspace file relPath must be a non-empty string');
+  }
+  if (
+    raw.includes('\0') ||
+    raw.includes('\\') ||
+    raw.startsWith('/') ||
+    raw.endsWith('/') ||
+    /^[A-Za-z]:/.test(raw)
+  ) {
+    throw new SandboxPluginError(400, 'VALIDATION_ERROR', `Unsafe workspace relPath: ${raw}`);
+  }
+  const segments = raw.split('/');
+  if (segments.length === 0) {
+    throw new SandboxPluginError(400, 'VALIDATION_ERROR', `Invalid workspace relPath: ${raw}`);
+  }
+  for (const seg of segments) {
+    if (!seg || seg === '.' || seg === '..') {
+      throw new SandboxPluginError(400, 'VALIDATION_ERROR', `Path traversal forbidden in workspace relPath: ${raw}`);
+    }
+    if (isExcludedWorkspaceSegment(seg, extraExcludedSet)) {
+      throw new SandboxPluginError(400, 'VALIDATION_ERROR', `Excluded path segment forbidden in workspace relPath: ${raw}`);
+    }
+  }
+  return raw;
+}
+
+function compareWorkspaceEntriesAscii(a, b) {
+  return a.relPath < b.relPath ? -1 : a.relPath > b.relPath ? 1 : 0;
+}
+
+export function computeWorkspaceDigest(entries) {
+  const sorted = [...entries].sort(compareWorkspaceEntriesAscii);
+  const canonical = sorted.map((e) => ({
+    relPath: e.relPath,
+    sha256: e.sha256,
+    bytes: e.bytes,
+    mode: e.mode,
+  }));
+  return sha256Hex(Buffer.from(JSON.stringify(canonical), 'utf8'));
+}
+
+function decodeStrictWorkspaceBase64(raw, label, maxBytes) {
+  if (typeof raw !== 'string') {
+    throw new SandboxPluginError(400, 'VALIDATION_ERROR', `${label} must be a base64 string`);
+  }
+  const cleaned = raw.trim();
+  // Reject oversized payloads by length BEFORE scanning/decoding (413, not a misleading 400).
+  if (cleaned.length > Math.ceil(maxBytes / 3) * 4 + 4) {
+    throw new SandboxPluginError(
+      413,
+      'WORKSPACE_SYNC_TOO_LARGE',
+      `${label} exceeds size limit (${maxBytes} bytes)`,
+    );
+  }
+  if (!isStrictBase64(cleaned)) {
+    throw new SandboxPluginError(400, 'VALIDATION_ERROR', `${label} is not valid strict base64`);
+  }
+  const buf = Buffer.from(cleaned, 'base64');
+  if (buf.byteLength > maxBytes) {
+    throw new SandboxPluginError(
+      413,
+      'WORKSPACE_SYNC_TOO_LARGE',
+      `${label} exceeds size limit (${maxBytes} bytes)`,
+    );
+  }
+  return buf;
+}
+
+export function verifyAndDecodeWorkspaceSnapshot(snapshot) {
+  if (!snapshot || typeof snapshot !== 'object' || Array.isArray(snapshot)) {
+    throw new SandboxPluginError(400, 'VALIDATION_ERROR', 'workspaceSnapshot must be a JSON object');
+  }
+  if (snapshot.specVersion !== 1) {
+    throw new SandboxPluginError(
+      400,
+      'VALIDATION_ERROR',
+      `Unsupported workspaceSnapshot.specVersion: ${String(snapshot.specVersion)}`,
+    );
+  }
+  if (snapshot.codec !== 'gzip') {
+    throw new SandboxPluginError(
+      400,
+      'VALIDATION_ERROR',
+      `Unsupported workspaceSnapshot.codec: ${String(snapshot.codec)}`,
+    );
+  }
+  const projectName = typeof snapshot.projectName === 'string' ? snapshot.projectName.trim() : '';
+  if (!projectName || projectName.length > 200 || projectName.includes('\0')) {
+    throw new SandboxPluginError(400, 'VALIDATION_ERROR', 'workspaceSnapshot.projectName is invalid');
+  }
+  const workspaceSlug = assertSafeWorkspaceSlug(snapshot.workspaceSlug);
+  if (!Array.isArray(snapshot.excludedRules)) {
+    throw new SandboxPluginError(400, 'VALIDATION_ERROR', 'workspaceSnapshot.excludedRules must be an array');
+  }
+  const extraExcludedSet = new Set(
+    snapshot.excludedRules.filter((r) => typeof r === 'string' && r.trim().length > 0),
+  );
+  if (
+    typeof snapshot.fileCount !== 'number' ||
+    !Number.isInteger(snapshot.fileCount) ||
+    snapshot.fileCount < 0 ||
+    snapshot.fileCount > MAX_WORKSPACE_FILES
+  ) {
+    throw new SandboxPluginError(
+      snapshot.fileCount > MAX_WORKSPACE_FILES ? 413 : 400,
+      snapshot.fileCount > MAX_WORKSPACE_FILES ? 'WORKSPACE_SYNC_TOO_LARGE' : 'VALIDATION_ERROR',
+      `Invalid workspaceSnapshot.fileCount: ${String(snapshot.fileCount)}`,
+    );
+  }
+  if (
+    typeof snapshot.totalBytes !== 'number' ||
+    !Number.isInteger(snapshot.totalBytes) ||
+    snapshot.totalBytes < 0 ||
+    snapshot.totalBytes > MAX_WORKSPACE_TOTAL_BYTES
+  ) {
+    throw new SandboxPluginError(
+      snapshot.totalBytes > MAX_WORKSPACE_TOTAL_BYTES ? 413 : 400,
+      snapshot.totalBytes > MAX_WORKSPACE_TOTAL_BYTES ? 'WORKSPACE_SYNC_TOO_LARGE' : 'VALIDATION_ERROR',
+      `Invalid workspaceSnapshot.totalBytes: ${String(snapshot.totalBytes)}`,
+    );
+  }
+  const expectedWorkspaceDigest = normalizeDigest(snapshot.workspaceDigest, 'workspaceDigest');
+  const expectedArchiveSha256 = normalizeDigest(snapshot.archiveSha256, 'archiveSha256');
+  if (!expectedWorkspaceDigest || !expectedArchiveSha256) {
+    throw new SandboxPluginError(
+      400,
+      'VALIDATION_ERROR',
+      'workspaceSnapshot requires workspaceDigest and archiveSha256',
+    );
+  }
+  if (typeof snapshot.archiveBase64 !== 'string' || !snapshot.archiveBase64.trim()) {
+    throw new SandboxPluginError(400, 'VALIDATION_ERROR', 'workspaceSnapshot.archiveBase64 is required');
+  }
+
+  const gzipBuf = decodeStrictWorkspaceBase64(
+    snapshot.archiveBase64,
+    'workspaceSnapshot.archiveBase64',
+    MAX_WORKSPACE_ARCHIVE_BYTES,
+  );
+  const actualArchiveSha = sha256Hex(gzipBuf);
+  if (!sha256EqualHex(actualArchiveSha, expectedArchiveSha256)) {
+    throw new SandboxPluginError(
+      422,
+      'VERIFICATION_FAILED',
+      `workspaceSnapshot archiveSha256 mismatch: expected ${expectedArchiveSha256}, got ${actualArchiveSha}`,
+    );
+  }
+
+  let rawJsonBuf;
+  try {
+    rawJsonBuf = gunzipSync(gzipBuf, { maxOutputLength: MAX_WORKSPACE_GUNZIP_BYTES });
+  } catch (err) {
+    if (err && typeof err === 'object' && err.code === 'ERR_BUFFER_TOO_LARGE') {
+      throw new SandboxPluginError(
+        413,
+        'WORKSPACE_SYNC_TOO_LARGE',
+        'Decompressed workspaceSnapshot archive exceeds size limit',
+      );
+    }
+    throw new SandboxPluginError(
+      422,
+      'VERIFICATION_FAILED',
+      `Failed to decompress workspaceSnapshot archive: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+
+  let archiveObj;
+  try {
+    archiveObj = JSON.parse(rawJsonBuf.toString('utf8'));
+  } catch {
+    throw new SandboxPluginError(422, 'VERIFICATION_FAILED', 'Decompressed workspaceSnapshot is not valid JSON');
+  }
+  if (!archiveObj || typeof archiveObj !== 'object' || !Array.isArray(archiveObj.entries)) {
+    throw new SandboxPluginError(422, 'VERIFICATION_FAILED', 'workspaceSnapshot archive missing entries array');
+  }
+  if (archiveObj.entries.length > MAX_WORKSPACE_FILES) {
+    throw new SandboxPluginError(
+      413,
+      'WORKSPACE_SYNC_TOO_LARGE',
+      `workspaceSnapshot entry count ${archiveObj.entries.length} exceeds limit (${MAX_WORKSPACE_FILES})`,
+    );
+  }
+  if (archiveObj.entries.length !== snapshot.fileCount) {
+    throw new SandboxPluginError(
+      422,
+      'VERIFICATION_FAILED',
+      `workspaceSnapshot fileCount mismatch: expected ${snapshot.fileCount}, got ${archiveObj.entries.length}`,
+    );
+  }
+
+  const seenPaths = new Set();
+  const decodedFiles = [];
+  let sumBytes = 0;
+  let prevRelPath = null;
+
+  for (let i = 0; i < archiveObj.entries.length; i += 1) {
+    const entry = archiveObj.entries[i];
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+      throw new SandboxPluginError(422, 'VERIFICATION_FAILED', `Invalid workspace entry at index ${i}`);
+    }
+    const relPath = assertSafeWorkspaceRelPath(entry.relPath, extraExcludedSet);
+    if (seenPaths.has(relPath)) {
+      throw new SandboxPluginError(422, 'VERIFICATION_FAILED', `Duplicate workspace entry relPath: ${relPath}`);
+    }
+    if (prevRelPath !== null && prevRelPath > relPath) {
+      throw new SandboxPluginError(
+        422,
+        'VERIFICATION_FAILED',
+        `workspaceSnapshot entries must be sorted strictly ASCII ascending (${prevRelPath} > ${relPath})`,
+      );
+    }
+    prevRelPath = relPath;
+    seenPaths.add(relPath);
+
+    const mode = entry.mode;
+    if (mode !== 0o644 && mode !== 0o755) {
+      throw new SandboxPluginError(422, 'VERIFICATION_FAILED', `Invalid workspace file mode for ${relPath}: ${String(mode)}`);
+    }
+    const expectedEntrySha = normalizeDigest(entry.sha256, `entries[${relPath}].sha256`);
+    if (!expectedEntrySha) {
+      throw new SandboxPluginError(422, 'VERIFICATION_FAILED', `Missing sha256 for workspace file ${relPath}`);
+    }
+    if (
+      typeof entry.bytes !== 'number' ||
+      !Number.isInteger(entry.bytes) ||
+      entry.bytes < 0 ||
+      entry.bytes > MAX_WORKSPACE_SINGLE_FILE_BYTES
+    ) {
+      throw new SandboxPluginError(
+        entry.bytes > MAX_WORKSPACE_SINGLE_FILE_BYTES ? 413 : 422,
+        entry.bytes > MAX_WORKSPACE_SINGLE_FILE_BYTES ? 'WORKSPACE_SYNC_TOO_LARGE' : 'VERIFICATION_FAILED',
+        `Invalid byte length for workspace file ${relPath}`,
+      );
+    }
+    const buf = decodeStrictWorkspaceBase64(
+      entry.contentBase64,
+      `entries[${relPath}].contentBase64`,
+      MAX_WORKSPACE_SINGLE_FILE_BYTES,
+    );
+    if (buf.byteLength !== entry.bytes) {
+      throw new SandboxPluginError(
+        422,
+        'VERIFICATION_FAILED',
+        `Workspace file ${relPath} byte length mismatch: expected ${entry.bytes}, got ${buf.byteLength}`,
+      );
+    }
+    const actualEntrySha = sha256Hex(buf);
+    if (!sha256EqualHex(actualEntrySha, expectedEntrySha)) {
+      throw new SandboxPluginError(
+        422,
+        'VERIFICATION_FAILED',
+        `Workspace file ${relPath} SHA-256 mismatch: expected ${expectedEntrySha}, got ${actualEntrySha}`,
+      );
+    }
+    sumBytes += buf.byteLength;
+    if (sumBytes > MAX_WORKSPACE_TOTAL_BYTES) {
+      throw new SandboxPluginError(
+        413,
+        'WORKSPACE_SYNC_TOO_LARGE',
+        `Workspace total bytes exceed limit (${MAX_WORKSPACE_TOTAL_BYTES})`,
+      );
+    }
+    decodedFiles.push({
+      relPath,
+      sha256: expectedEntrySha,
+      bytes: buf.byteLength,
+      mode,
+      buffer: buf,
+    });
+  }
+
+  if (sumBytes !== snapshot.totalBytes) {
+    throw new SandboxPluginError(
+      422,
+      'VERIFICATION_FAILED',
+      `workspaceSnapshot totalBytes mismatch: expected ${snapshot.totalBytes}, got ${sumBytes}`,
+    );
+  }
+
+  const actualWorkspaceDigest = computeWorkspaceDigest(decodedFiles);
+  if (!sha256EqualHex(actualWorkspaceDigest, expectedWorkspaceDigest)) {
+    throw new SandboxPluginError(
+      422,
+      'VERIFICATION_FAILED',
+      `workspaceSnapshot workspaceDigest mismatch: expected ${expectedWorkspaceDigest}, got ${actualWorkspaceDigest}`,
+    );
+  }
+
+  return {
+    projectName,
+    workspaceSlug,
+    excludedRules: [...DEFAULT_WORKSPACE_EXCLUDED_RULES],
+    workspaceDigest: expectedWorkspaceDigest,
+    fileCount: decodedFiles.length,
+    totalBytes: sumBytes,
+    files: decodedFiles,
+  };
+}
+
+function verifyWorkspaceFilesOnDisk(rootDir, manifestWorkspace) {
+  const files = Array.isArray(manifestWorkspace?.files) ? manifestWorkspace.files : [];
+  const verifiedEntries = [];
+  for (const item of files) {
+    const relPath = assertSafeWorkspaceRelPath(item.relPath);
+    const fullPath = assertNoSymlinkUnder(rootDir, join(rootDir, ...relPath.split('/')));
+    if (!existsSync(fullPath)) {
+      throw new SandboxPluginError(
+        422,
+        'VERIFICATION_FAILED',
+        `Workspace file missing on disk: ${relPath}`,
+      );
+    }
+    const bytes = readFileSync(fullPath);
+    const actualSha = sha256Hex(bytes);
+    if (bytes.byteLength !== item.bytes || !sha256EqualHex(actualSha, item.sha256)) {
+      throw new SandboxPluginError(
+        422,
+        'VERIFICATION_FAILED',
+        `Workspace file ${relPath} failed readback SHA-256 verification`,
+      );
+    }
+    verifiedEntries.push({
+      relPath,
+      sha256: item.sha256,
+      bytes: item.bytes,
+      mode: item.mode,
+    });
+  }
+  const recomputedDigest = computeWorkspaceDigest(verifiedEntries);
+  if (!sha256EqualHex(recomputedDigest, manifestWorkspace.workspaceDigest)) {
+    throw new SandboxPluginError(
+      422,
+      'VERIFICATION_FAILED',
+      `Workspace disk readback digest mismatch: expected ${manifestWorkspace.workspaceDigest}, got ${recomputedDigest}`,
+    );
+  }
+  return {
+    verified: true,
+    workspaceDigest: recomputedDigest,
+    fileCount: verifiedEntries.length,
+  };
+}
+
+function removeStaleLiveWorkspaceFiles(targetDir, currentDir, keepRelPathSet, relPrefix = '') {
+  if (!existsSync(currentDir)) return;
+  const entries = readdirSync(currentDir, { withFileTypes: true });
+  for (const dirent of entries) {
+    if (isExcludedWorkspaceSegment(dirent.name) || dirent.isSymbolicLink()) {
+      continue;
+    }
+    const childPath = join(currentDir, dirent.name);
+    const childRel = relPrefix ? `${relPrefix}/${dirent.name}` : dirent.name;
+    if (dirent.isDirectory()) {
+      removeStaleLiveWorkspaceFiles(targetDir, childPath, keepRelPathSet, childRel);
+      try {
+        if (readdirSync(childPath).length === 0) {
+          rmdirSync(childPath);
+        }
+      } catch {
+        // Non-empty or already gone
+      }
+    } else if (dirent.isFile() && !keepRelPathSet.has(childRel)) {
+      assertNoSymlinkUnder(targetDir, childPath);
+      rmSync(childPath, { force: true });
+    }
+  }
+}
+
+function writeWorkspaceProjectMeta(dshHome, workspaceMeta) {
+  const safeSlug = assertSafeWorkspaceSlug(workspaceMeta.workspaceSlug);
+  const metaPath = assertNoSymlinkUnder(
+    dshHome,
+    join(dshHome, WORKSPACE_META_ROOT_DIR, `${safeSlug}.json`),
+  );
+  atomicWriteFile(
+    metaPath,
+    JSON.stringify(
+      {
+        specVersion: 1,
+        projectName: workspaceMeta.projectName,
+        workspaceSlug: safeSlug,
+        workspaceDigest: workspaceMeta.workspaceDigest,
+        fileCount: workspaceMeta.fileCount,
+        updatedAtMs: Date.now(),
+      },
+      null,
+      2,
+    ),
+  );
+}
+
+function promoteStagedWorkspaceToLive(dshHome, workspaceRoot, stagingWorkspaceDir, manifestWorkspace) {
+  const safeSlug = assertSafeWorkspaceSlug(manifestWorkspace.workspaceSlug);
+  const projectsRoot = assertNoSymlinkUnder(dshHome, join(workspaceRoot, 'projects'));
+  mkdirSync(projectsRoot, { recursive: true });
+  const targetDir = assertNoSymlinkUnder(dshHome, join(projectsRoot, safeSlug));
+  assertNoSymlinkUnder(workspaceRoot, targetDir);
+  mkdirSync(targetDir, { recursive: true });
+
+  const files = Array.isArray(manifestWorkspace.files) ? manifestWorkspace.files : [];
+  const keepRelPathSet = new Set();
+  for (const item of files) {
+    const relPath = assertSafeWorkspaceRelPath(item.relPath);
+    keepRelPathSet.add(relPath);
+    const srcPath = assertNoSymlinkUnder(stagingWorkspaceDir, join(stagingWorkspaceDir, ...relPath.split('/')));
+    const destPath = assertNoSymlinkUnder(targetDir, join(targetDir, ...relPath.split('/')));
+    atomicMoveFile(srcPath, destPath);
+    if (process.platform !== 'win32' && (item.mode === 0o755 || item.mode === 0o644)) {
+      try {
+        chmodSync(destPath, item.mode);
+      } catch {
+        // Best-effort POSIX permission sync
+      }
+    }
+  }
+
+  removeStaleLiveWorkspaceFiles(targetDir, targetDir, keepRelPathSet);
+  verifyWorkspaceFilesOnDisk(targetDir, manifestWorkspace);
+  writeWorkspaceProjectMeta(dshHome, manifestWorkspace);
+  return targetDir;
+}
+
+function isProjectWorkspaceDir(workspaceRoot, rawCwd) {
+  if (typeof rawCwd !== 'string' || !rawCwd.trim() || rawCwd.includes('\0')) {
+    return { valid: false };
+  }
+  const resolvedCwd = resolve(rawCwd.trim());
+  const projectsRoot = resolve(workspaceRoot, 'projects');
+  if (!existsSync(projectsRoot) || !existsSync(resolvedCwd)) {
+    return { valid: false };
+  }
+  const cwdLstat = lstatIfExists(resolvedCwd);
+  if (!cwdLstat || cwdLstat.isSymbolicLink() || !cwdLstat.isDirectory()) {
+    return { valid: false };
+  }
+  const projectsReal = realpathSync(projectsRoot);
+  const cwdReal = realpathSync(resolvedCwd);
+  if (!isRelativeInside(projectsReal, cwdReal) || cwdReal === projectsReal) {
+    return { valid: false };
+  }
+  const rel = relative(projectsReal, cwdReal);
+  if (!rel || rel.includes(sep) || !SAFE_WORKSPACE_SLUG_RE.test(rel) || rel.includes('..')) {
+    return { valid: false };
+  }
+  return { valid: true, slug: rel, resolvedCwd: cwdReal };
+}
+
+export function packWorkspaceDirectory(targetDir, { projectName, workspaceSlug }) {
+  const safeSlug = assertSafeWorkspaceSlug(workspaceSlug);
+  const cleanProjectName =
+    typeof projectName === 'string' && projectName.trim() ? projectName.trim().slice(0, 200) : safeSlug;
+  const absRoot = resolve(targetDir);
+  const rootStat = lstatIfExists(absRoot);
+  if (!rootStat || rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
+    throw new SandboxPluginError(400, 'VALIDATION_ERROR', `Workspace directory unavailable: ${targetDir}`);
+  }
+  const rootReal = realpathSync(absRoot);
+
+  const entries = [];
+  let totalBytes = 0;
+
+  const walk = (currentDir, relPrefix) => {
+    const dirents = readdirSync(currentDir, { withFileTypes: true });
+    dirents.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+    for (const dirent of dirents) {
+      if (isExcludedWorkspaceSegment(dirent.name) || dirent.isSymbolicLink()) {
+        continue;
+      }
+      const fullPath = join(currentDir, dirent.name);
+      const st = lstatIfExists(fullPath);
+      if (!st || st.isSymbolicLink()) continue;
+      if (!isRelativeInside(rootReal, realpathSync(fullPath))) continue;
+      const relPath = relPrefix ? `${relPrefix}/${dirent.name}` : dirent.name;
+      if (st.isDirectory()) {
+        walk(fullPath, relPath);
+      } else if (st.isFile()) {
+        assertSafeWorkspaceRelPath(relPath);
+        if (entries.length >= MAX_WORKSPACE_FILES) {
+          throw new SandboxPluginError(
+            413,
+            'WORKSPACE_SYNC_TOO_LARGE',
+            `Workspace file count exceeds limit (${MAX_WORKSPACE_FILES})`,
+          );
+        }
+        if (st.size > MAX_WORKSPACE_SINGLE_FILE_BYTES) {
+          throw new SandboxPluginError(
+            413,
+            'WORKSPACE_SYNC_TOO_LARGE',
+            `Workspace file ${relPath} exceeds single-file limit (${MAX_WORKSPACE_SINGLE_FILE_BYTES} bytes)`,
+          );
+        }
+        const bytesBuf = readFileSync(fullPath);
+        if (bytesBuf.byteLength > MAX_WORKSPACE_SINGLE_FILE_BYTES) {
+          throw new SandboxPluginError(
+            413,
+            'WORKSPACE_SYNC_TOO_LARGE',
+            `Workspace file ${relPath} exceeds single-file limit`,
+          );
+        }
+        totalBytes += bytesBuf.byteLength;
+        if (totalBytes > MAX_WORKSPACE_TOTAL_BYTES) {
+          throw new SandboxPluginError(
+            413,
+            'WORKSPACE_SYNC_TOO_LARGE',
+            `Workspace total bytes exceed limit (${MAX_WORKSPACE_TOTAL_BYTES} bytes)`,
+          );
+        }
+        entries.push({
+          relPath,
+          sha256: sha256Hex(bytesBuf),
+          bytes: bytesBuf.byteLength,
+          mode: (st.mode & 0o111) ? 0o755 : 0o644,
+          contentBase64: bytesBuf.toString('base64'),
+        });
+      }
+    }
+  };
+
+  walk(rootReal, '');
+  entries.sort(compareWorkspaceEntriesAscii);
+  const workspaceDigest = computeWorkspaceDigest(entries);
+  const archivePayloadBuf = Buffer.from(JSON.stringify({ entries }), 'utf8');
+  const gzipBuf = gzipSync(archivePayloadBuf);
+  if (gzipBuf.byteLength > MAX_WORKSPACE_ARCHIVE_BYTES) {
+    throw new SandboxPluginError(
+      413,
+      'WORKSPACE_SYNC_TOO_LARGE',
+      `Compressed workspace archive exceeds limit (${MAX_WORKSPACE_ARCHIVE_BYTES} bytes)`,
+    );
+  }
+  const archiveSha256 = sha256Hex(gzipBuf);
+  return {
+    specVersion: 1,
+    projectName: cleanProjectName,
+    workspaceSlug: safeSlug,
+    excludedRules: [...DEFAULT_WORKSPACE_EXCLUDED_RULES],
+    fileCount: entries.length,
+    totalBytes,
+    workspaceDigest,
+    codec: 'gzip',
+    archiveSha256,
+    archiveBase64: gzipBuf.toString('base64'),
+  };
 }
 
 function computeContentDigest(sessionId, jsonlBytes, attachmentEntries) {
@@ -1014,7 +1646,28 @@ export async function handleMaterializeSession({
   mkdirSync(dshHome, { recursive: true });
   mkdirSync(workspaceRoot, { recursive: true });
 
-  const resolvedCwd = resolveSessionCwd(dshHome, workspaceRoot, body);
+  let decodedWorkspace = null;
+  let workspaceTargetDir = '';
+  if (body?.workspaceSnapshot !== undefined && body?.workspaceSnapshot !== null) {
+    if (botHomeRel) {
+      throw new SandboxPluginError(
+        400,
+        'VALIDATION_ERROR',
+        'workspaceSnapshot cannot be combined with botHomeRel',
+      );
+    }
+    decodedWorkspace = verifyAndDecodeWorkspaceSnapshot(body.workspaceSnapshot);
+    const projectsRoot = assertNoSymlinkUnder(dshHome, join(workspaceRoot, 'projects'));
+    workspaceTargetDir = assertNoSymlinkUnder(
+      dshHome,
+      join(projectsRoot, decodedWorkspace.workspaceSlug),
+    );
+    assertNoSymlinkUnder(workspaceRoot, workspaceTargetDir);
+  }
+
+  const resolvedCwd = decodedWorkspace
+    ? workspaceTargetDir
+    : resolveSessionCwd(dshHome, workspaceRoot, body);
   const preparedAttachments = prepareAndVerifyInputAttachments(body);
   const jsonlBuffer = buildJsonlPayloadBuffer(rawSessionId, resolvedCwd, body);
   const preComputed = computeContentDigest(
@@ -1070,6 +1723,10 @@ export async function handleMaterializeSession({
               'VERIFICATION_FAILED',
               `Staged files for operationId ${operationId} failed integrity recheck`,
             );
+          }
+          if (manifest.workspace) {
+            const stagedWorkspaceDir = assertNoSymlinkUnder(dshHome, join(stagingDir, 'workspace'));
+            verifyWorkspaceFilesOnDisk(stagedWorkspaceDir, manifest.workspace);
           }
         }
       }
@@ -1132,6 +1789,29 @@ export async function handleMaterializeSession({
         })),
       });
 
+      let stagedWorkspaceManifest = null;
+      if (decodedWorkspace) {
+        const stagingWorkspaceDir = assertNoSymlinkUnder(dshHome, join(stagingDir, 'workspace'));
+        mkdirSync(stagingWorkspaceDir, { recursive: true });
+        for (const item of decodedWorkspace.files) {
+          const destPath = assertNoSymlinkUnder(
+            stagingWorkspaceDir,
+            join(stagingWorkspaceDir, ...item.relPath.split('/')),
+          );
+          atomicWriteFile(destPath, item.buffer);
+        }
+        stagedWorkspaceManifest = {
+          projectName: decodedWorkspace.projectName,
+          workspaceSlug: decodedWorkspace.workspaceSlug,
+          targetDir: workspaceTargetDir,
+          workspaceDigest: decodedWorkspace.workspaceDigest,
+          fileCount: decodedWorkspace.fileCount,
+          totalBytes: decodedWorkspace.totalBytes,
+          files: decodedWorkspace.files.map(({ buffer: _omit, ...meta }) => meta),
+        };
+        verifyWorkspaceFilesOnDisk(stagingWorkspaceDir, stagedWorkspaceManifest);
+      }
+
       const receipt = {
         ok: true,
         verified: true,
@@ -1146,6 +1826,13 @@ export async function handleMaterializeSession({
         eventCount: verified.eventCount,
         attachmentCount: verified.attachmentCount,
         staged: true,
+        ...(stagedWorkspaceManifest
+          ? {
+              workspaceSynced: true,
+              workspaceDigest: stagedWorkspaceManifest.workspaceDigest,
+              workspaceFileCount: stagedWorkspaceManifest.fileCount,
+            }
+          : {}),
       };
 
       const manifest = {
@@ -1161,6 +1848,7 @@ export async function handleMaterializeSession({
         ...(leaseEpoch !== undefined ? { leaseEpoch } : {}),
         ...(expectedOwnerTag ? { expectedOwnerTag } : {}),
         ...(botHomeRel ? { botHomeRel } : {}),
+        ...(stagedWorkspaceManifest ? { workspace: stagedWorkspaceManifest } : {}),
         cwd: resolvedCwd,
         eventCount: verified.eventCount,
         attachmentCount: verified.attachmentCount,
@@ -1227,6 +1915,40 @@ export async function handleMaterializeSession({
       });
     }
 
+    if (decodedWorkspace) {
+      const directStagingDir = assertNoSymlinkUnder(
+        dshHome,
+        join(dshHome, STAGING_ROOT_DIR, `direct-ws-${randomUUID()}`),
+      );
+      try {
+        mkdirSync(directStagingDir, { recursive: true });
+        for (const item of decodedWorkspace.files) {
+          const destPath = assertNoSymlinkUnder(
+            directStagingDir,
+            join(directStagingDir, ...item.relPath.split('/')),
+          );
+          atomicWriteFile(destPath, item.buffer);
+        }
+        const directWsManifest = {
+          projectName: decodedWorkspace.projectName,
+          workspaceSlug: decodedWorkspace.workspaceSlug,
+          targetDir: workspaceTargetDir,
+          workspaceDigest: decodedWorkspace.workspaceDigest,
+          fileCount: decodedWorkspace.fileCount,
+          totalBytes: decodedWorkspace.totalBytes,
+          files: decodedWorkspace.files.map(({ buffer: _omit, ...meta }) => meta),
+        };
+        verifyWorkspaceFilesOnDisk(directStagingDir, directWsManifest);
+        promoteStagedWorkspaceToLive(dshHome, workspaceRoot, directStagingDir, directWsManifest);
+      } finally {
+        try {
+          rmSync(directStagingDir, { recursive: true, force: true });
+        } catch {
+          // Best-effort cleanup
+        }
+      }
+    }
+
     const sessionPath = assertNoSymlinkUnder(dshHome, join(dshHome, finalSessionRelPath));
     atomicWriteFile(sessionPath, diskSessionBuffer);
     writtenSessionPath = sessionPath;
@@ -1254,6 +1976,13 @@ export async function handleMaterializeSession({
       eventCount: verified.eventCount,
       attachmentCount: verified.attachmentCount,
       staged: false,
+      ...(decodedWorkspace
+        ? {
+            workspaceSynced: true,
+            workspaceDigest: decodedWorkspace.workspaceDigest,
+            workspaceFileCount: decodedWorkspace.fileCount,
+          }
+        : {}),
     };
 
     if (operationId) {
@@ -1305,6 +2034,7 @@ export async function handleMaterializeSession({
  */
 export async function handleExportActiveSession({
   dshHome,
+  workspaceRoot = join(dshHome, 'workspace'),
   sessionQuery = null,
   body,
 }) {
@@ -1483,6 +2213,26 @@ export async function handleExportActiveSession({
     activeFreezeOp = freezeOperationId;
   }
 
+  let workspaceSnapshot;
+  if (body?.includeWorkspace === true) {
+    const proj = isProjectWorkspaceDir(workspaceRoot, parsed.header.cwd);
+    if (proj.valid) {
+      const metaPath = assertNoSymlinkUnder(
+        dshHome,
+        join(dshHome, WORKSPACE_META_ROOT_DIR, `${proj.slug}.json`),
+      );
+      const savedMeta = readJsonFileIfExists(metaPath);
+      const projectName =
+        typeof savedMeta?.projectName === 'string' && savedMeta.projectName.trim()
+          ? savedMeta.projectName.trim()
+          : proj.slug;
+      workspaceSnapshot = packWorkspaceDirectory(proj.resolvedCwd, {
+        projectName,
+        workspaceSlug: proj.slug,
+      });
+    }
+  }
+
   return {
     ok: true,
     sessionId,
@@ -1501,6 +2251,7 @@ export async function handleExportActiveSession({
     events: exportedEvents,
     attachments,
     blobs,
+    ...(workspaceSnapshot ? { workspaceSnapshot } : {}),
   };
 }
 
@@ -1511,6 +2262,7 @@ export async function handleExportActiveSession({
  */
 export async function handleActivateSession({
   dshHome,
+  workspaceRoot = join(dshHome, 'workspace'),
   sessionQuery = null,
   body,
 }) {
@@ -1612,7 +2364,11 @@ export async function handleActivateSession({
     );
   }
 
-  if (manifest.botHomeRel) {
+  if (manifest.workspace) {
+    const stagingWorkspaceDir = assertNoSymlinkUnder(dshHome, join(stagingDir, 'workspace'));
+    verifyWorkspaceFilesOnDisk(stagingWorkspaceDir, manifest.workspace);
+    promoteStagedWorkspaceToLive(dshHome, workspaceRoot, stagingWorkspaceDir, manifest.workspace);
+  } else if (manifest.botHomeRel) {
     resolveSafeBotHome(dshHome, manifest.botHomeRel);
   } else {
     mkdirSync(assertNoSymlinkUnder(dshHome, manifest.cwd), { recursive: true });
@@ -1713,6 +2469,13 @@ export async function handleActivateSession({
       cwd: manifest.cwd,
       leaseEpoch,
       rootDigest,
+      ...(manifest.workspace
+        ? {
+            workspaceSynced: true,
+            workspaceDigest: manifest.workspace.workspaceDigest,
+            workspaceFileCount: manifest.workspace.fileCount,
+          }
+        : {}),
     };
 
     atomicWriteFile(
@@ -1853,6 +2616,27 @@ export function handleDiscardStaging({ dshHome, body }) {
       }
       rmSync(freezePath, { force: true });
       unfrozen = true;
+    }
+  }
+
+  // Fallback sweep: release any freeze marker owned by this aborted operationId
+  // even when caller passed a logical session ID or omitted unfreezeSessionId.
+  const matchFreezeOpId = expectedFreezeOpId || operationId;
+  if (!unfrozen && matchFreezeOpId) {
+    const frozenDir = assertNoSymlinkUnder(dshHome, join(dshHome, FROZEN_ROOT_DIR));
+    if (existsSync(frozenDir)) {
+      for (const dirent of readdirSync(frozenDir, { withFileTypes: true })) {
+        if (!dirent.isFile() || !dirent.name.endsWith('.json')) continue;
+        const candidatePath = assertNoSymlinkUnder(frozenDir, join(frozenDir, dirent.name));
+        const freezeRec = readJsonFileIfExists(candidatePath);
+        if (freezeRec && freezeRec.freezeOperationId === matchFreezeOpId) {
+          rmSync(candidatePath, { force: true });
+          unfrozen = true;
+          if (!unfreezeSessionId && typeof freezeRec.sessionId === 'string') {
+            unfreezeSessionId = freezeRec.sessionId;
+          }
+        }
+      }
     }
   }
 
@@ -3049,6 +3833,7 @@ export async function apply(ctx) {
       try {
         const result = await handleExportActiveSession({
           dshHome,
+          workspaceRoot,
           sessionQuery: ctx.get('sessionQuery'),
           body,
         });
@@ -3082,6 +3867,7 @@ export async function apply(ctx) {
       try {
         const result = await handleActivateSession({
           dshHome,
+          workspaceRoot,
           sessionQuery: ctx.get('sessionQuery'),
           body,
         });

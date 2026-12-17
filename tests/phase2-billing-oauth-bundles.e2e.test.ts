@@ -1601,7 +1601,9 @@ describe('Wisle-Cloud Wave 3: Billing, External OAuth/OIDC & Portable Session Bu
       for (const item of sesListRpc.result.value.items as any[]) {
         expect(item.projections.kind).toBe('sequenced');
         expect(typeof item.projections.asOfSeq).toBe('number');
-        expect(item.projections.values.sessionListMetadata).toEqual({ blank: false });
+        expect(item.projections.values.sessionListMetadata).toEqual({
+          blank: item.sessionId === runnerSessionId,
+        });
       }
 
       // session/projections resolves both runner session and DB session fallback

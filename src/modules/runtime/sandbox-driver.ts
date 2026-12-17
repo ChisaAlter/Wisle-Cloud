@@ -14,6 +14,8 @@ import type {
 import { IdentityService, newId } from '../identity/service.js';
 import {
   DockerSandboxDriver,
+  SANDBOX_INTERNAL_TOKEN_ENV,
+  deriveSandboxInternalToken,
   type DockerSandboxDriverOptions,
   type SandboxEvictionEvent,
   type SandboxRunnerTokenProvider,
@@ -266,7 +268,16 @@ export class SelfHostedProcessSandboxDriver implements SandboxDriver {
       actorUserId: input.actorUserId,
     });
 
-    const handle = await this.spawnFactory(runnerSpec);
+    // Public/persisted descriptor spec never carries secrets; the per-Space internal token is
+    // injected only into the environment of the actually spawned child process.
+    const spawnSpec: SelfHostedRunnerLaunchSpec = {
+      ...runnerSpec,
+      env: {
+        ...runnerSpec.env,
+        [SANDBOX_INTERNAL_TOKEN_ENV]: deriveSandboxInternalToken(this.config, input.spaceId),
+      },
+    };
+    const handle = await this.spawnFactory(spawnSpec);
     if (this.closed || entry.intentionallyStopping) {
       await handle.kill('SIGTERM');
       return entry.descriptor;

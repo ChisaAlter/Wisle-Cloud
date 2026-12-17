@@ -24,14 +24,14 @@ import {
   type SessionMaterializeEvent,
   type SessionMaterializePayload,
 } from './session-materializer.js';
-import type { SessionVisibilityState } from '../switches/contract.js';
+import type { SessionVisibilityState, WorkspaceSnapshotV1 } from '../switches/contract.js';
 import type { SpaceSessionService, SpaceSessionView } from './session-service.js';
 
 const SAFE_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
 const HARNESS_SHA256_ATTACHMENT_ID_RE = /^sha256:([0-9a-fA-F]{64})$/i;
 const SAFE_ATTACHMENT_ID_RE = /^(?:sha256:[0-9a-fA-F]{64}|[A-Za-z0-9_-]{1,128})$/;
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
-const STRICT_BASE64_RE = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+import { isStrictBase64 } from '../../shared/base64.js';
 
 const ALLOWED_IMAGE_MEDIA_TYPES = new Set([
   'image/png',
@@ -204,11 +204,13 @@ export interface ExportedBundleV1 {
   cwd?: string;
   frozen?: boolean;
   freezeOperationId?: string | null;
+  workspaceSnapshot?: WorkspaceSnapshotV1;
 }
 
 export interface ExportActiveSessionOptions extends ExportSessionOptions {
   upToSeq?: number;
   freezeOperationId?: string;
+  includeWorkspace?: boolean;
 }
 
 export interface ExportSessionOptions {
@@ -338,7 +340,7 @@ function decodeStrictBase64(raw: string, label: string): Buffer {
   if (!cleaned && raw.length === 0) {
     return Buffer.alloc(0);
   }
-  if (cleaned.length % 4 !== 0 || !STRICT_BASE64_RE.test(cleaned)) {
+  if (cleaned.length % 4 !== 0 || !isStrictBase64(cleaned)) {
     throw new AppError({
       code: 'VALIDATION_ERROR',
       status: 400,
@@ -1177,6 +1179,7 @@ export class BundleService {
       internalToken,
       upToSeq: options.upToSeq,
       freezeOperationId: options.freezeOperationId,
+      includeWorkspace: options.includeWorkspace,
       fetchImpl,
     });
 
@@ -1506,6 +1509,9 @@ export class BundleService {
       frozen: exported.frozen,
       ...(exported.freezeOperationId !== undefined
         ? { freezeOperationId: exported.freezeOperationId }
+        : {}),
+      ...(exported.workspaceSnapshot
+        ? { workspaceSnapshot: exported.workspaceSnapshot }
         : {}),
     };
   }

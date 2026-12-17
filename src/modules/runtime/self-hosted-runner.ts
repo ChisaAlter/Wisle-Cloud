@@ -1,11 +1,27 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { existsSync, mkdirSync } from 'node:fs';
 import { createServer as createNetServer, Socket as NetSocket } from 'node:net';
-import { join, resolve, sep } from 'node:path';
+import { dirname, join, resolve, sep } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import type { WisleCloudConfig } from '../../config.js';
 import { AppError } from '../../shared/errors.js';
 
 const SAFE_SPACE_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
+
+/**
+ * Repo-bundled real sandbox entrypoint (loads the real `wisle-sandbox-plugin` internal handlers:
+ * staging / activate / export-active / discard / workspaceSnapshot). Used as the default self-hosted
+ * runner entry when `WISLE_RUNNER_ENTRY_PATH` is not configured, so a Docker-less self-hosted
+ * deployment gets the same `/_wisle/*` surface that `server-info` advertises.
+ */
+export const BUNDLED_SANDBOX_ENTRYPOINT_PATH = resolve(
+  dirname(fileURLToPath(import.meta.url)),
+  '..',
+  '..',
+  '..',
+  'docker',
+  'sandbox-entrypoint.mjs',
+);
 
 const SAFE_ENV_ALLOWLIST = [
   'PATH',
@@ -85,6 +101,7 @@ function buildSanitizedEnv(
   port: number,
   input: {
     spaceId: string;
+    runnerId?: string;
     executionOwnerId: string;
     actorUserId: string;
   },
@@ -101,7 +118,11 @@ function buildSanitizedEnv(
   env.USERPROFILE = dshHomeDir;
   env.DSH_HOME = dshHomeDir;
   env.DSH_CLOUD_ISOLATED_HOME = '1';
+  env.WISLE_EXECUTION_MODE = 'self_hosted_process';
   env.WISLE_SPACE_ID = input.spaceId;
+  if (input.runnerId) {
+    env.WISLE_RUNNER_ID = input.runnerId;
+  }
   env.WISLE_EXECUTION_OWNER_ID = input.executionOwnerId;
   env.WISLE_ACTOR_USER_ID = input.actorUserId;
   env.WISLE_RUNNER_ISOLATED = '1';
@@ -142,7 +163,11 @@ export function buildSelfHostedRunnerConfig(
   const workspaceDir = join(dshHomeDir, 'workspace');
   const port = input.port ?? 0;
   const harnessEntryPath =
-    input.harnessEntryPath ?? config.runnerEntryPath ?? join(dshHomeDir, 'runner-entry.mjs');
+    input.harnessEntryPath ??
+    config.runnerEntryPath ??
+    (existsSync(BUNDLED_SANDBOX_ENTRYPOINT_PATH)
+      ? BUNDLED_SANDBOX_ENTRYPOINT_PATH
+      : join(dshHomeDir, 'runner-entry.mjs'));
   const command = input.nodeExecPath ?? config.runnerCommand ?? process.execPath;
 
   return {

@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import {
   appendFileSync,
   existsSync,
@@ -13,8 +13,11 @@ import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { gunzipSync, gzipSync } from 'node:zlib';
 import { describe, expect, it } from 'vitest';
 import { createConfig } from '../src/config.js';
+import { computeBundleSha256, type BundleManifestV1 } from '../src/modules/runtime/bundle-service.js';
+import { apiJson, withTempCloudServer } from './helpers.js';
 import {
   buildDockerRunSpec,
   deriveSandboxInternalToken,
@@ -869,4 +872,829 @@ describe('Real Sandbox Plugin Switch Endpoints, Auth Hardening, Driver & Volume 
       rmSync(tempRoot, { recursive: true, force: true });
     }
   });
+
+  it('supports WorkspaceSnapshotV1 staging -> activation -> sandbox code edits -> export-active roundtrip and rejects tampering/traversal', async () => {
+    const spaceId = 'spc_ws_sync_1';
+    const internalToken = 'tok_ws_sync_secret_001';
+    const plugin = await startRealSandboxPluginServer({ spaceId, internalToken });
+    const headers = {
+      'content-type': 'application/json',
+      [SANDBOX_INTERNAL_TOKEN_HEADER]: internalToken,
+      [SANDBOX_SPACE_ID_HEADER]: spaceId,
+    };
+
+    const excludedRules = [
+      '.git',
+      'node_modules',
+      '.pnpm-store',
+      'dist',
+      'build',
+      'out',
+      '.next',
+      '.nuxt',
+      'target',
+      '.venv',
+      'venv',
+      '__pycache__',
+      '.pytest_cache',
+      '.mypy_cache',
+      '.turbo',
+      '.cache',
+      'coverage',
+      '.DS_Store',
+      'Thumbs.db',
+    ];
+
+    const buildSnapshot = (
+      files: Array<{ relPath: string; content: string; mode?: number }>,
+      opts: { projectName?: string; workspaceSlug?: string } = {},
+    ) => {
+      const entries = files
+        .map((f) => {
+          const buf = Buffer.from(f.content, 'utf8');
+          return {
+            relPath: f.relPath,
+            sha256: sha256Hex(buf),
+            bytes: buf.byteLength,
+            mode: f.mode ?? 0o644,
+            contentBase64: buf.toString('base64'),
+          };
+        })
+        .sort((a, b) => (a.relPath < b.relPath ? -1 : a.relPath > b.relPath ? 1 : 0));
+      const workspaceDigest = sha256Hex(
+        Buffer.from(
+          JSON.stringify(
+            entries.map((e) => ({
+              relPath: e.relPath,
+              sha256: e.sha256,
+              bytes: e.bytes,
+              mode: e.mode,
+            })),
+          ),
+          'utf8',
+        ),
+      );
+      const gzipBuf = gzipSync(Buffer.from(JSON.stringify({ entries }), 'utf8'));
+      return {
+        specVersion: 1 as const,
+        projectName: opts.projectName ?? 'demo-app',
+        workspaceSlug: opts.workspaceSlug ?? 'demo-app-a1b2c3d4',
+        excludedRules,
+        fileCount: entries.length,
+        totalBytes: entries.reduce((sum, e) => sum + e.bytes, 0),
+        workspaceDigest,
+        codec: 'gzip' as const,
+        archiveSha256: sha256Hex(gzipBuf),
+        archiveBase64: gzipBuf.toString('base64'),
+      };
+    };
+
+    try {
+      const initialSnap = buildSnapshot([
+        { relPath: 'README.md', content: '# Demo App\n' },
+        { relPath: 'package.json', content: '{"name":"demo-app","type":"module"}\n' },
+        { relPath: 'src/math.js', content: 'export const add = (a, b) => a + b;\n' },
+      ]);
+      const opId = 'op_ws_roundtrip_1';
+      const sessionId = 'ses_ws_roundtrip_1';
+      const rootDigest = sha256Hex('root-ws-roundtrip-1');
+
+      // 1. Stage materialize with workspaceSnapshot (live project dir must NOT exist yet)
+      const matRes = await fetch(`${plugin.baseUrl}/_wisle/sessions/materialize`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          sessionId,
+          spaceId,
+          title: 'Workspace Sync Session',
+          staging: true,
+          operationId: opId,
+          rootDigest,
+          targetInstanceId: `sbx_${spaceId}`,
+          targetMode: 'cloud-sandbox',
+          leaseEpoch: 2,
+          events: [{ seq: 0, type: 'user/message', time: 1700000001000, data: { text: 'init' } }],
+          attachments: [],
+          blobs: {},
+          workspaceSnapshot: initialSnap,
+        }),
+      });
+      expect(matRes.status).toBe(200);
+      const matBody = (await matRes.json()) as any;
+      expect(matBody.ok).toBe(true);
+      expect(matBody.verified).toBe(true);
+      expect(matBody.staged).toBe(true);
+      expect(matBody.workspaceSynced).toBe(true);
+      expect(matBody.workspaceDigest).toBe(initialSnap.workspaceDigest);
+      expect(matBody.workspaceFileCount).toBe(3);
+
+      const expectedProjectDir = join(plugin.dshHome, 'workspace', 'projects', initialSnap.workspaceSlug);
+      expect(resolve(matBody.cwd)).toBe(resolve(expectedProjectDir));
+      expect(existsSync(expectedProjectDir)).toBe(false);
+      expect(existsSync(join(plugin.dshHome, '.wisle-staging', opId, 'workspace', 'src', 'math.js'))).toBe(true);
+
+      // 2. Activate: atomically promotes workspace files into <workspaceRoot>/projects/<slug>
+      const actRes = await fetch(`${plugin.baseUrl}/_wisle/sessions/activate`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          operationId: opId,
+          rootDigest,
+          leaseEpoch: 2,
+          targetInstanceId: `sbx_${spaceId}`,
+        }),
+      });
+      expect(actRes.status).toBe(200);
+      const actBody = (await actRes.json()) as any;
+      expect(actBody.ok).toBe(true);
+      expect(actBody.activated).toBe(true);
+      expect(actBody.workspaceSynced).toBe(true);
+      expect(actBody.workspaceDigest).toBe(initialSnap.workspaceDigest);
+      expect(actBody.workspaceFileCount).toBe(3);
+      expect(readFileSync(join(expectedProjectDir, 'src', 'math.js'), 'utf8')).toBe(
+        'export const add = (a, b) => a + b;\n',
+      );
+      expect(existsSync(join(plugin.dshHome, '.wisle-staging', opId))).toBe(false);
+
+      // 3. Simulate cloud agent coding: modify file, add file, delete file, plus drop excluded dirs
+      writeFileSync(
+        join(expectedProjectDir, 'src', 'math.js'),
+        'export const add = (a, b) => a + b;\nexport const mul = (a, b) => a * b;\n',
+        'utf8',
+      );
+      writeFileSync(join(expectedProjectDir, 'src', 'extra.js'), 'export const answer = 42;\n', 'utf8');
+      rmSync(join(expectedProjectDir, 'README.md'), { force: true });
+      mkdirSync(join(expectedProjectDir, 'node_modules', 'fake-pkg'), { recursive: true });
+      writeFileSync(join(expectedProjectDir, 'node_modules', 'fake-pkg', 'index.js'), 'module.exports = 1;\n');
+      mkdirSync(join(expectedProjectDir, '.git'), { recursive: true });
+      writeFileSync(join(expectedProjectDir, '.git', 'HEAD'), 'ref: refs/heads/main\n');
+
+      // 4. export-active WITHOUT includeWorkspace must NOT return workspaceSnapshot
+      const expWithoutWs = await fetch(`${plugin.baseUrl}/_wisle/sessions/export-active`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ sessionId }),
+      });
+      expect(expWithoutWs.status).toBe(200);
+      const expWithoutWsBody = (await expWithoutWs.json()) as any;
+      expect(expWithoutWsBody.workspaceSnapshot).toBeUndefined();
+
+      // 5. export-active WITH includeWorkspace: true captures exact cloud changes and excludes .git/node_modules
+      const expWithWs = await fetch(`${plugin.baseUrl}/_wisle/sessions/export-active`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ sessionId, includeWorkspace: true, freezeOperationId: 'op_ws_back_1' }),
+      });
+      expect(expWithWs.status).toBe(200);
+      const expWithWsBody = (await expWithWs.json()) as any;
+      expect(expWithWsBody.frozen).toBe(true);
+      expect(expWithWsBody.workspaceSnapshot).toBeDefined();
+      expect(expWithWsBody.workspaceSnapshot.specVersion).toBe(1);
+      expect(expWithWsBody.workspaceSnapshot.projectName).toBe('demo-app');
+      expect(expWithWsBody.workspaceSnapshot.workspaceSlug).toBe(initialSnap.workspaceSlug);
+      expect(expWithWsBody.workspaceSnapshot.fileCount).toBe(3);
+
+      const exportedGzip = Buffer.from(expWithWsBody.workspaceSnapshot.archiveBase64, 'base64');
+      expect(sha256Hex(exportedGzip)).toBe(expWithWsBody.workspaceSnapshot.archiveSha256);
+      const exportedArchive = JSON.parse(gunzipSync(exportedGzip).toString('utf8')) as {
+        entries: Array<{ relPath: string; contentBase64: string }>;
+      };
+      const exportedMap = new Map(
+        exportedArchive.entries.map((e) => [e.relPath, Buffer.from(e.contentBase64, 'base64').toString('utf8')]),
+      );
+      expect(Array.from(exportedMap.keys())).toEqual(['package.json', 'src/extra.js', 'src/math.js']);
+      expect(exportedMap.get('src/math.js')).toContain('export const mul');
+      expect(exportedMap.get('src/extra.js')).toBe('export const answer = 42;\n');
+      expect(exportedMap.has('README.md')).toBe(false);
+
+      // 6. Security rejections: path traversal, excluded segment, tampered archiveSha256, tampered workspaceDigest, bad slug
+      const traversalSnap = buildSnapshot([{ relPath: '../escape.txt', content: 'evil' }]);
+      const travRes = await fetch(`${plugin.baseUrl}/_wisle/sessions/materialize`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          sessionId: 'ses_ws_trav',
+          spaceId,
+          title: 'Trav',
+          staging: true,
+          operationId: 'op_ws_trav',
+          rootDigest: sha256Hex('trav'),
+          events: [],
+          attachments: [],
+          blobs: {},
+          workspaceSnapshot: traversalSnap,
+        }),
+      });
+      expect(travRes.status).toBe(400);
+
+      const excludedSegSnap = buildSnapshot([{ relPath: 'node_modules/evil/index.js', content: 'bad' }]);
+      const exclRes = await fetch(`${plugin.baseUrl}/_wisle/sessions/materialize`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          sessionId: 'ses_ws_excl',
+          spaceId,
+          title: 'Excl',
+          staging: true,
+          operationId: 'op_ws_excl',
+          rootDigest: sha256Hex('excl'),
+          events: [],
+          attachments: [],
+          blobs: {},
+          workspaceSnapshot: excludedSegSnap,
+        }),
+      });
+      expect(exclRes.status).toBe(400);
+
+      const tamperedArchiveSnap = { ...initialSnap, archiveSha256: '0'.repeat(64) };
+      const tampArchRes = await fetch(`${plugin.baseUrl}/_wisle/sessions/materialize`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          sessionId: 'ses_ws_tamp1',
+          spaceId,
+          title: 'Tamp1',
+          staging: true,
+          operationId: 'op_ws_tamp1',
+          rootDigest: sha256Hex('tamp1'),
+          events: [],
+          attachments: [],
+          blobs: {},
+          workspaceSnapshot: tamperedArchiveSnap,
+        }),
+      });
+      expect(tampArchRes.status).toBe(422);
+
+      const tamperedDigestSnap = { ...initialSnap, workspaceDigest: 'f'.repeat(64) };
+      const tampDigRes = await fetch(`${plugin.baseUrl}/_wisle/sessions/materialize`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          sessionId: 'ses_ws_tamp2',
+          spaceId,
+          title: 'Tamp2',
+          staging: true,
+          operationId: 'op_ws_tamp2',
+          rootDigest: sha256Hex('tamp2'),
+          events: [],
+          attachments: [],
+          blobs: {},
+          workspaceSnapshot: tamperedDigestSnap,
+        }),
+      });
+      expect(tampDigRes.status).toBe(422);
+
+      // 7. Discard cleans up staged workspace without touching live projects/
+      const discardSlug = 'discard-proj-deadbeef';
+      const discardSnap = buildSnapshot([{ relPath: 'a.txt', content: 'temp' }], {
+        projectName: 'discard-proj',
+        workspaceSlug: discardSlug,
+      });
+      const discMat = await fetch(`${plugin.baseUrl}/_wisle/sessions/materialize`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          sessionId: 'ses_ws_disc',
+          spaceId,
+          title: 'Discard',
+          staging: true,
+          operationId: 'op_ws_disc',
+          rootDigest: sha256Hex('disc'),
+          events: [],
+          attachments: [],
+          blobs: {},
+          workspaceSnapshot: discardSnap,
+        }),
+      });
+      expect(discMat.status).toBe(200);
+      expect(existsSync(join(plugin.dshHome, '.wisle-staging', 'op_ws_disc', 'workspace', 'a.txt'))).toBe(true);
+
+      const discRes = await fetch(`${plugin.baseUrl}/_wisle/sessions/discard`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ operationId: 'op_ws_disc' }),
+      });
+      expect(discRes.status).toBe(200);
+      expect(existsSync(join(plugin.dshHome, '.wisle-staging', 'op_ws_disc'))).toBe(false);
+      expect(existsSync(join(plugin.dshHome, 'workspace', 'projects', discardSlug))).toBe(false);
+    } finally {
+      await plugin.close();
+    }
+  });
+
+  it('wires capabilities.workspaceSync, switches/prepare workspaceSnapshot, and export-active includeWorkspace through real control plane + sandbox plugin', async () => {
+    const jwtSecret = 'test-jwt-signing-secret-must-be-at-least-32-chars';
+    const plugins = new Map<string, MountedPluginServer>();
+
+    await withTempCloudServer(
+      {
+        config: { jwtSecret },
+        customDrivers: {
+          cloud_sandbox: {
+            mode: 'cloud_sandbox',
+            async start(req) {
+              let srv = plugins.get(req.spaceId);
+              if (!srv) {
+                const token = deriveSandboxInternalToken({ jwtSecret }, req.spaceId);
+                srv = await startRealSandboxPluginServer({
+                  spaceId: req.spaceId,
+                  internalToken: token,
+                });
+                plugins.set(req.spaceId, srv);
+              }
+              return {
+                spaceId: req.spaceId,
+                executionMode: 'cloud_sandbox',
+                executionOwnerId: req.executionOwnerId,
+                actorUserId: req.actorUserId,
+                targetDeviceId: req.targetDeviceId ?? null,
+                state: 'running',
+                runnerId: `sbx_${req.spaceId}`,
+                upstreamBaseUrl: srv.baseUrl,
+                dshHomeDir: srv.dshHome,
+                lastActiveAtMs: Date.now(),
+              };
+            },
+            async stop(spaceId) {
+              const srv = plugins.get(spaceId);
+              if (srv) {
+                await srv.close();
+                plugins.delete(spaceId);
+              }
+              return {
+                spaceId,
+                executionMode: 'cloud_sandbox',
+                executionOwnerId: '',
+                actorUserId: '',
+                targetDeviceId: null,
+                state: 'stopped',
+                runnerId: `sbx_${spaceId}`,
+                lastActiveAtMs: Date.now(),
+              };
+            },
+            async wake(spaceId, actorUserId) {
+              const srv = plugins.get(spaceId);
+              return {
+                spaceId,
+                executionMode: 'cloud_sandbox',
+                executionOwnerId: actorUserId,
+                actorUserId,
+                targetDeviceId: null,
+                state: srv ? 'running' : 'stopped',
+                runnerId: `sbx_${spaceId}`,
+                ...(srv ? { upstreamBaseUrl: srv.baseUrl, dshHomeDir: srv.dshHome } : {}),
+                lastActiveAtMs: Date.now(),
+              };
+            },
+            async closeAll() {
+              for (const srv of plugins.values()) {
+                await srv.close();
+              }
+              plugins.clear();
+            },
+          },
+        },
+      },
+      async ({ server }) => {
+        // 1. server-info advertises capabilities.workspaceSync === true
+        const infoRes = await apiJson<any>(server.baseUrl, '/api/v1/server-info');
+        expect(infoRes.status).toBe(200);
+        expect(infoRes.json.data.capabilities.workspaceSync).toBe(true);
+
+        // 2. Register user & get default space + start real sandbox runtime
+        const reg = await apiJson<any>(server.baseUrl, '/api/v1/auth/register', {
+          method: 'POST',
+          body: { username: 'wsuser', email: 'wsuser@example.com', password: 'Password123!' },
+        });
+        expect(reg.status).toBe(201);
+        const token = reg.json.data.accessToken as string;
+        const spacesRes = await apiJson<any>(server.baseUrl, '/api/v1/spaces', { token });
+        expect(spacesRes.status).toBe(200);
+        const spaceId = spacesRes.json.data.items[0].id as string;
+        const startRt = await apiJson<any>(
+          server.baseUrl,
+          `/api/v1/spaces/${spaceId}/runtime/start`,
+          { method: 'POST', token, body: { mode: 'cloud_sandbox' } },
+        );
+        expect(startRt.status).toBe(200);
+
+        // 3. Build canonical workspaceSnapshot + valid Portable Session Bundle v1
+        const fileBuf = Buffer.from('export const version = 1;\n', 'utf8');
+        const wsEntries = [
+          {
+            relPath: 'index.js',
+            sha256: sha256Hex(fileBuf),
+            bytes: fileBuf.byteLength,
+            mode: 0o644,
+            contentBase64: fileBuf.toString('base64'),
+          },
+        ];
+        const wsDigest = sha256Hex(
+          Buffer.from(
+            JSON.stringify(
+              wsEntries.map((e) => ({
+                relPath: e.relPath,
+                sha256: e.sha256,
+                bytes: e.bytes,
+                mode: e.mode,
+              })),
+            ),
+            'utf8',
+          ),
+        );
+        const wsGzip = gzipSync(Buffer.from(JSON.stringify({ entries: wsEntries }), 'utf8'));
+        const workspaceSnapshot = {
+          specVersion: 1 as const,
+          projectName: 'ctrl-proj',
+          workspaceSlug: 'ctrl-proj-12345678',
+          excludedRules: ['.git', 'node_modules'],
+          fileCount: 1,
+          totalBytes: fileBuf.byteLength,
+          workspaceDigest: wsDigest,
+          codec: 'gzip' as const,
+          archiveSha256: sha256Hex(wsGzip),
+          archiveBase64: wsGzip.toString('base64'),
+        };
+
+        const evtLine = JSON.stringify({
+          type: 'user/message',
+          seq: 0,
+          time: 1700000000000,
+          surfaceOp: 'append',
+          data: { text: 'move project to cloud' },
+          ignorable: false,
+        });
+        const uncompressedEvt = Buffer.from(evtLine, 'utf8');
+        const compressedEvt = gzipSync(uncompressedEvt);
+        const manifest: BundleManifestV1 = {
+          bundleVersion: '1.0',
+          sessionId: 'lses_ctrl_1',
+          spaceId,
+          title: 'Ctrl Project Session',
+          createdAtMs: 1700000000000,
+          exportedAtMs: 1700000001000,
+          sourceRuntime: {
+            kind: 'desktop',
+            os: 'win32',
+            arch: 'x64',
+            harnessFormatVersion: 4,
+            clientVersion: '0.4.0',
+          },
+          workspaceRef: { mode: 'logical-folder', logicalRepoKey: 'folder:ctrl-proj', relativeSubdir: '.' },
+          lineage: {
+            origin: 'primary',
+            parentSessionId: null,
+            isSeeded: false,
+            inheritedEventCount: 0,
+            delegationDepth: 0,
+            agentPreset: null,
+          },
+          eventsDigest: {
+            codec: 'gzip',
+            sha256Uncompressed: sha256Hex(uncompressedEvt),
+            sha256Compressed: sha256Hex(compressedEvt),
+            uncompressedBytes: uncompressedEvt.byteLength,
+            compressedBytes: compressedEvt.byteLength,
+            eventCount: 1,
+            firstSeq: 0,
+            lastSeq: 0,
+          },
+          attachments: [],
+        };
+        const bundleSha256 = computeBundleSha256(manifest);
+        const rootDigest = sha256Hex('ctrl-root-digest-1');
+        const opId = 'sw_ctrl_ws_1';
+
+        // 4. Create -> Seal -> Prepare (with bundle + workspaceSnapshot) -> Commit
+        const created = await apiJson<any>(server.baseUrl, `/api/v1/spaces/${spaceId}/switches`, {
+          method: 'POST',
+          token,
+          body: {
+            operationId: opId,
+            resourceKind: 'session',
+            resourceId: 'lses_ctrl_1',
+            sourceHost: { kind: 'local', hostId: 'dev_1' },
+            sourceEpoch: 1,
+            targetHost: { kind: 'cloud-sandbox', spaceId },
+          },
+        });
+        expect(created.status).toBe(201);
+        const cloudSessionId = created.json.data.switch.preallocatedTargetIds.rawSessionId as string;
+
+        const sealed = await apiJson<any>(
+          server.baseUrl,
+          `/api/v1/spaces/${spaceId}/switches/${opId}/seal`,
+          {
+            method: 'POST',
+            token,
+            body: { rootDigest, tailSeq: 0 },
+          },
+        );
+        expect(sealed.status).toBe(200);
+
+        const prepared = await apiJson<any>(
+          server.baseUrl,
+          `/api/v1/spaces/${spaceId}/switches/${opId}/prepare`,
+          {
+            method: 'POST',
+            token,
+            body: {
+              materializeOnSandbox: true,
+              staging: true,
+              rootDigest,
+              bundle: {
+                bundleSha256,
+                manifest,
+                eventsGzipBase64: compressedEvt.toString('base64'),
+                blobs: {},
+              },
+              workspaceSnapshot,
+            },
+          },
+        );
+        expect(prepared.status, JSON.stringify(prepared.json)).toBe(200);
+        const receipt = prepared.json.data.switch.verifiedReceipt;
+        expect(receipt.workspaceSynced).toBe(true);
+        expect(receipt.workspaceDigest).toBe(wsDigest);
+        expect(receipt.workspaceFileCount).toBe(1);
+
+        const committed = await apiJson<any>(
+          server.baseUrl,
+          `/api/v1/spaces/${spaceId}/switches/${opId}/commit`,
+          { method: 'POST', token },
+        );
+        expect(committed.status).toBe(200);
+        expect(committed.json.data.activation.status).toBe('activated');
+
+        // 5. Edit file inside real sandbox cwd & export-active with includeWorkspace: true
+        const sandboxCwd = receipt.cwd as string;
+        expect(readFileSync(join(sandboxCwd, 'index.js'), 'utf8')).toBe('export const version = 1;\n');
+        writeFileSync(join(sandboxCwd, 'index.js'), 'export const version = 2;\n', 'utf8');
+
+        const exported = await apiJson<any>(
+          server.baseUrl,
+          `/api/v1/spaces/${spaceId}/sessions/${cloudSessionId}/export-active`,
+          {
+            method: 'POST',
+            token,
+            body: { freezeOperationId: 'sw_ctrl_ws_back_1', includeWorkspace: true },
+          },
+        );
+        expect(exported.status).toBe(200);
+        const expData = exported.json.data;
+        // Original Portable Session Bundle SHA-256 remains intact
+        expect(expData.bundleSha256).toBe(computeBundleSha256(expData.manifest));
+        // Top-level workspaceSnapshot carries the cloud code edit
+        expect(expData.workspaceSnapshot).toBeDefined();
+        expect(expData.workspaceSnapshot.workspaceSlug).toBe('ctrl-proj-12345678');
+        const outGzip = Buffer.from(expData.workspaceSnapshot.archiveBase64, 'base64');
+        const outArchive = JSON.parse(gunzipSync(outGzip).toString('utf8')) as {
+          entries: Array<{ relPath: string; contentBase64: string }>;
+        };
+        expect(outArchive.entries.length).toBe(1);
+        expect(Buffer.from(outArchive.entries[0]!.contentBase64, 'base64').toString('utf8')).toBe(
+          'export const version = 2;\n',
+        );
+
+        // 6. Regression for #49: aborting a cloud-to-local switch keyed by logical resourceId
+        //    without passing unfreezeSessionId must release the sandbox freeze lock so retry succeeds.
+        const backOpConflict = 'sw_ctrl_ws_back_1';
+        const createBack = await apiJson<any>(server.baseUrl, `/api/v1/spaces/${spaceId}/switches`, {
+          method: 'POST',
+          token,
+          body: {
+            operationId: backOpConflict,
+            resourceKind: 'session',
+            resourceId: 'lses_ctrl_1',
+            sourceHost: { kind: 'cloud-sandbox', spaceId },
+            targetHost: { kind: 'local', hostId: 'dev_1' },
+          },
+        });
+        expect(createBack.status).toBe(201);
+        const abortBack = await apiJson<any>(
+          server.baseUrl,
+          `/api/v1/spaces/${spaceId}/switches/${backOpConflict}/abort`,
+          {
+            method: 'POST',
+            token,
+            body: { reason: 'WORKSPACE_LOCAL_CONFLICT', errorCode: 'WORKSPACE_LOCAL_CONFLICT' },
+          },
+        );
+        expect(abortBack.status).toBe(200);
+
+        const retryExport = await apiJson<any>(
+          server.baseUrl,
+          `/api/v1/spaces/${spaceId}/sessions/${cloudSessionId}/export-active`,
+          {
+            method: 'POST',
+            token,
+            body: { freezeOperationId: 'sw_ctrl_ws_back_2_retry', includeWorkspace: true },
+          },
+        );
+        expect(retryExport.status, JSON.stringify(retryExport.json)).toBe(200);
+        expect(retryExport.json.data.frozen).toBe(true);
+        expect(retryExport.json.data.freezeOperationId).toBe('sw_ctrl_ws_back_2_retry');
+      },
+    );
+  });
+
+  it('BUG-007: excludes the .env secret family (but allows .env.example/.sample/.template/.dist) on pack, stage-reject, and never exports a sandbox .env', async () => {
+    const pluginMod = await import(PLUGIN_URL);
+    for (const secret of ['.env', '.env.local', '.env.production', '.env.development.local']) {
+      expect(pluginMod.isSecretEnvFileName(secret), secret).toBe(true);
+    }
+    for (const safe of ['.env.example', '.env.sample', '.env.template', '.env.dist', 'env.txt', '.envrc', 'dotenv']) {
+      expect(pluginMod.isSecretEnvFileName(safe), safe).toBe(false);
+    }
+    expect(pluginMod.DEFAULT_WORKSPACE_EXCLUDED_RULES).toContain('.env');
+
+    const spaceId = 'spc_env_excl_1';
+    const internalToken = 'tok_env_excl_secret_001';
+    const plugin = await startRealSandboxPluginServer({ spaceId, internalToken });
+    const headers = {
+      'content-type': 'application/json',
+      [SANDBOX_INTERNAL_TOKEN_HEADER]: internalToken,
+      [SANDBOX_SPACE_ID_HEADER]: spaceId,
+    };
+    const buildSnapshot = (files: Array<{ relPath: string; content: string }>, slug: string) => {
+      const entries = files
+        .map((f) => {
+          const buf = Buffer.from(f.content, 'utf8');
+          return {
+            relPath: f.relPath,
+            sha256: sha256Hex(buf),
+            bytes: buf.byteLength,
+            mode: 0o644,
+            contentBase64: buf.toString('base64'),
+          };
+        })
+        .sort((a, b) => (a.relPath < b.relPath ? -1 : a.relPath > b.relPath ? 1 : 0));
+      const workspaceDigest = sha256Hex(
+        Buffer.from(
+          JSON.stringify(entries.map((e) => ({ relPath: e.relPath, sha256: e.sha256, bytes: e.bytes, mode: e.mode }))),
+          'utf8',
+        ),
+      );
+      const gz = gzipSync(Buffer.from(JSON.stringify({ entries }), 'utf8'));
+      return {
+        specVersion: 1 as const,
+        projectName: 'env-proj',
+        workspaceSlug: slug,
+        excludedRules: ['.git', 'node_modules', '.env', '.env.*'],
+        fileCount: entries.length,
+        totalBytes: entries.reduce((s, e) => s + e.bytes, 0),
+        workspaceDigest,
+        codec: 'gzip' as const,
+        archiveSha256: sha256Hex(gz),
+        archiveBase64: gz.toString('base64'),
+      };
+    };
+    const stage = async (opId: string, snap: ReturnType<typeof buildSnapshot>) =>
+      fetch(`${plugin.baseUrl}/_wisle/sessions/materialize`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          sessionId: `ses_${opId}`,
+          spaceId,
+          title: 'Env',
+          staging: true,
+          operationId: opId,
+          targetInstanceId: `sbx_${spaceId}`,
+          rootDigest: sha256Hex(opId),
+          events: [],
+          attachments: [],
+          blobs: {},
+          workspaceSnapshot: snap,
+        }),
+      });
+
+    try {
+      // 1. Snapshots carrying any secret .env file are rejected fail-closed (400) at every depth.
+      for (const [i, relPath] of ['.env', '.env.local', '.env.production', 'apps/web/.env'].entries()) {
+        const res = await stage(`op_env_rej_${i}`, buildSnapshot([{ relPath: 'a.txt', content: 'ok' }, { relPath, content: 'SECRET=1' }], 'env-rej-12345678'));
+        expect(res.status, relPath).toBe(400);
+      }
+      // 2. Template files are allowed.
+      const okSnap = buildSnapshot(
+        [
+          { relPath: '.env.example', content: 'SECRET=\n' },
+          { relPath: 'src/a.js', content: 'export {};\n' },
+        ],
+        'env-ok-12345678',
+      );
+      const okRes = await stage('op_env_ok', okSnap);
+      expect(okRes.status).toBe(200);
+      const activate = await fetch(`${plugin.baseUrl}/_wisle/sessions/activate`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          operationId: 'op_env_ok',
+          rootDigest: sha256Hex('op_env_ok'),
+          leaseEpoch: 1,
+          targetInstanceId: `sbx_${spaceId}`,
+        }),
+      });
+      expect(activate.status).toBe(200);
+      const projectDir = join(plugin.dshHome, 'workspace', 'projects', 'env-ok-12345678');
+      expect(existsSync(join(projectDir, '.env.example'))).toBe(true);
+
+      // 3. A secret .env created inside the sandbox (e.g. by the cloud agent) is never exported back or deleted by sync.
+      writeFileSync(join(projectDir, '.env'), 'CLOUD_SECRET=1\n');
+      writeFileSync(join(projectDir, '.env.local'), 'CLOUD_SECRET=2\n');
+      const exp = await fetch(`${plugin.baseUrl}/_wisle/sessions/export-active`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ sessionId: 'ses_op_env_ok', includeWorkspace: true }),
+      });
+      expect(exp.status).toBe(200);
+      const expBody = (await exp.json()) as any;
+      const archive = JSON.parse(gunzipSync(Buffer.from(expBody.workspaceSnapshot.archiveBase64, 'base64')).toString('utf8')) as {
+        entries: Array<{ relPath: string }>;
+      };
+      expect(archive.entries.map((e) => e.relPath)).toEqual(['.env.example', 'src/a.js']);
+      expect(existsSync(join(projectDir, '.env'))).toBe(true);
+    } finally {
+      await plugin.close();
+    }
+  });
+
+  it('BUG-011: strict base64 validation is linear-time (large files > ~3 MiB sync fine; oversize is 413 WORKSPACE_SYNC_TOO_LARGE, not a regex stack overflow 400)', async () => {
+    const { isStrictBase64 } = await import('../src/shared/base64.js');
+    expect(isStrictBase64('')).toBe(false);
+    expect(isStrictBase64('QUJD')).toBe(true);
+    expect(isStrictBase64('QUI=')).toBe(true);
+    expect(isStrictBase64('QQ==')).toBe(true);
+    expect(isStrictBase64('QQ=')).toBe(false);
+    expect(isStrictBase64('Q===')).toBe(false);
+    expect(isStrictBase64('QU=B')).toBe(false);
+    expect(isStrictBase64('QU Q')).toBe(false);
+    expect(isStrictBase64('QUJD'.repeat(20_000_000))).toBe(true); // 80M chars, no stack overflow
+
+    const spaceId = 'spc_b64_big_1';
+    const internalToken = 'tok_b64_big_secret_001';
+    const plugin = await startRealSandboxPluginServer({ spaceId, internalToken });
+    const headers = {
+      'content-type': 'application/json',
+      [SANDBOX_INTERNAL_TOKEN_HEADER]: internalToken,
+      [SANDBOX_SPACE_ID_HEADER]: spaceId,
+    };
+    const buildSnapshot = (content: Buffer, slug: string, claimedBytes?: number) => {
+      const entry = {
+        relPath: 'big.bin',
+        sha256: sha256Hex(content),
+        bytes: claimedBytes ?? content.byteLength,
+        mode: 0o644,
+        contentBase64: content.toString('base64'),
+      };
+      const workspaceDigest = sha256Hex(
+        Buffer.from(JSON.stringify([{ relPath: entry.relPath, sha256: entry.sha256, bytes: entry.bytes, mode: entry.mode }]), 'utf8'),
+      );
+      const gz = gzipSync(Buffer.from(JSON.stringify({ entries: [entry] }), 'utf8'));
+      return {
+        specVersion: 1 as const,
+        projectName: 'big',
+        workspaceSlug: slug,
+        excludedRules: ['.git'],
+        fileCount: 1,
+        totalBytes: entry.bytes,
+        workspaceDigest,
+        codec: 'gzip' as const,
+        archiveSha256: sha256Hex(gz),
+        archiveBase64: gz.toString('base64'),
+      };
+    };
+    const stage = (opId: string, snap: ReturnType<typeof buildSnapshot>) =>
+      fetch(`${plugin.baseUrl}/_wisle/sessions/materialize`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          sessionId: `ses_${opId}`,
+          spaceId,
+          title: 'Big',
+          staging: true,
+          operationId: opId,
+          targetInstanceId: `sbx_${spaceId}`,
+          rootDigest: sha256Hex(opId),
+          events: [],
+          attachments: [],
+          blobs: {},
+          workspaceSnapshot: snap,
+        }),
+      });
+    try {
+      // 6 MiB incompressible file => archiveBase64 ~8.4M chars and contentBase64 ~8.4M chars (both above the old ~4.2M regex limit).
+      const six = randomBytes(6 * 1024 * 1024);
+      const ok = await stage('op_b64_6mib', buildSnapshot(six, 'big-ok-12345678'));
+      expect(ok.status, await ok.clone().text()).toBe(200);
+      expect(((await ok.json()) as any).workspaceFileCount).toBe(1);
+
+      // Oversize single file (9 MiB > 8 MiB limit) is a deterministic 413 with the dedicated code.
+      const nine = randomBytes(9 * 1024 * 1024);
+      const tooBig = await stage('op_b64_9mib', buildSnapshot(nine, 'big-bad-12345678'));
+      expect(tooBig.status).toBe(413);
+      expect(((await tooBig.json()) as any).code).toBe('WORKSPACE_SYNC_TOO_LARGE');
+    } finally {
+      await plugin.close();
+    }
+  }, 60_000);
 });

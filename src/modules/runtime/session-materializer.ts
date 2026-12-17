@@ -13,6 +13,7 @@ import { AppError } from '../../shared/errors.js';
 import {
   VERIFIED_RECEIPT_REQUIRED_FIELDS,
   type VerifiedMaterializationReceipt,
+  type WorkspaceSnapshotV1,
 } from '../switches/contract.js';
 import {
   deriveSandboxInternalToken,
@@ -82,6 +83,7 @@ export interface SessionMaterializePayload {
   leaseEpoch?: number;
   expectedOwnerTag?: string;
   botHomeRel?: string;
+  workspaceSnapshot?: WorkspaceSnapshotV1;
 }
 
 export interface SessionMaterializeResult {
@@ -98,6 +100,9 @@ export interface SessionMaterializeResult {
   rootDigest?: string;
   targetInstanceId?: string;
   targetMode?: string;
+  workspaceSynced?: boolean;
+  workspaceDigest?: string;
+  workspaceFileCount?: number;
 }
 
 export interface ActiveUpstreamExportResult {
@@ -118,6 +123,7 @@ export interface ActiveUpstreamExportResult {
   events: SessionMaterializeEvent[];
   attachments: SessionMaterializeAttachment[];
   blobs: Record<string, string>;
+  workspaceSnapshot?: WorkspaceSnapshotV1;
 }
 
 export interface ActivateStagedSessionResult {
@@ -625,6 +631,13 @@ export function validateVerifiedReceipt(
     ...(typeof rec.eventCount === 'number' ? { eventCount: rec.eventCount } : {}),
     ...(typeof rec.attachmentCount === 'number' ? { attachmentCount: rec.attachmentCount } : {}),
     ...(typeof rec.staged === 'boolean' ? { staged: rec.staged } : {}),
+    ...(typeof rec.workspaceSynced === 'boolean' ? { workspaceSynced: rec.workspaceSynced } : {}),
+    ...(typeof rec.workspaceDigest === 'string' && rec.workspaceDigest.trim()
+      ? { workspaceDigest: rec.workspaceDigest.trim().toLowerCase() }
+      : {}),
+    ...(typeof rec.workspaceFileCount === 'number'
+      ? { workspaceFileCount: rec.workspaceFileCount }
+      : {}),
   };
 }
 
@@ -835,6 +848,34 @@ export async function materializeSessionIntoUpstream(input: {
       });
     }
 
+    const returnedWorkspaceSynced =
+      typeof parsed.workspaceSynced === 'boolean' ? parsed.workspaceSynced : undefined;
+    const returnedWorkspaceDigest =
+      typeof parsed.workspaceDigest === 'string' && parsed.workspaceDigest.trim()
+        ? parsed.workspaceDigest.trim().toLowerCase()
+        : undefined;
+    const returnedWorkspaceFileCount =
+      typeof parsed.workspaceFileCount === 'number' && Number.isInteger(parsed.workspaceFileCount)
+        ? parsed.workspaceFileCount
+        : undefined;
+    if (input.payload.workspaceSnapshot) {
+      if (returnedWorkspaceSynced !== true) {
+        throw new AppError({
+          code: 'VERIFICATION_FAILED',
+          status: 502,
+          message: 'Upstream sandbox did not confirm workspaceSynced: true for workspaceSnapshot',
+        });
+      }
+      const expectedWsDigest = input.payload.workspaceSnapshot.workspaceDigest.trim().toLowerCase();
+      if (!returnedWorkspaceDigest || !sha256EqualHex(returnedWorkspaceDigest, expectedWsDigest)) {
+        throw new AppError({
+          code: 'VERIFICATION_FAILED',
+          status: 502,
+          message: `Upstream workspaceDigest mismatch: expected ${expectedWsDigest}, got ${returnedWorkspaceDigest ?? '<missing>'}`,
+        });
+      }
+    }
+
     return {
       ok: true,
       via: 'http',
@@ -853,6 +894,11 @@ export async function materializeSessionIntoUpstream(input: {
       ...(returnedRootDigest ? { rootDigest: returnedRootDigest } : {}),
       ...(returnedTargetInstanceId ? { targetInstanceId: returnedTargetInstanceId } : {}),
       ...(returnedTargetMode ? { targetMode: returnedTargetMode } : {}),
+      ...(returnedWorkspaceSynced !== undefined ? { workspaceSynced: returnedWorkspaceSynced } : {}),
+      ...(returnedWorkspaceDigest ? { workspaceDigest: returnedWorkspaceDigest } : {}),
+      ...(returnedWorkspaceFileCount !== undefined
+        ? { workspaceFileCount: returnedWorkspaceFileCount }
+        : {}),
     };
   }
 
@@ -938,6 +984,7 @@ export async function exportActiveSessionFromSandbox(input: {
   internalToken?: string;
   upToSeq?: number;
   freezeOperationId?: string;
+  includeWorkspace?: boolean;
   fetchImpl?: typeof fetch;
   timeoutMs?: number;
 }): Promise<
@@ -966,6 +1013,7 @@ export async function exportActiveSessionFromSandbox(input: {
         sessionId: input.sessionId,
         ...(input.upToSeq !== undefined ? { upToSeq: input.upToSeq } : {}),
         ...(input.freezeOperationId ? { freezeOperationId: input.freezeOperationId } : {}),
+        ...(input.includeWorkspace === true ? { includeWorkspace: true } : {}),
       }),
       signal: controller.signal,
     });
@@ -1178,6 +1226,11 @@ export async function exportActiveSessionFromSandbox(input: {
       events,
       attachments,
       blobs,
+      ...(parsed.workspaceSnapshot &&
+      typeof parsed.workspaceSnapshot === 'object' &&
+      !Array.isArray(parsed.workspaceSnapshot)
+        ? { workspaceSnapshot: parsed.workspaceSnapshot as WorkspaceSnapshotV1 }
+        : {}),
     },
   };
 }
