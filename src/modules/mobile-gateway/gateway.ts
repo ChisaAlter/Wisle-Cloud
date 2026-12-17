@@ -146,6 +146,62 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+function readNonEmptyString(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+const PENDING_APPROVAL_RPC_ID_RE = /^cloud::[^:]+::pending::(.+)$/;
+
+type ApprovalRespondDecision = 'allowed-once' | 'rejected' | 'snooze';
+
+export function parseApprovalRespondPayload(payloadObj: Record<string, unknown>): {
+  approvalId: string;
+  decision: ApprovalRespondDecision;
+} {
+  const nestedValue = isPlainRecord(payloadObj.value) ? payloadObj.value : null;
+
+  let approvalId =
+    readNonEmptyString(nestedValue?.approvalId) ?? readNonEmptyString(payloadObj.approvalId);
+  if (!approvalId) {
+    const rpcId = readNonEmptyString(payloadObj.rpcId);
+    const pendingMatch = rpcId ? PENDING_APPROVAL_RPC_ID_RE.exec(rpcId) : null;
+    approvalId = readNonEmptyString(pendingMatch?.[1]);
+  }
+  if (!approvalId) {
+    throw new AppError({
+      code: 'VALIDATION_ERROR',
+      status: 400,
+      message: 'approvalId is required for approval respond',
+    });
+  }
+
+  const decisionRaw =
+    readNonEmptyString(nestedValue?.outcome) ??
+    readNonEmptyString(nestedValue?.decision) ??
+    readNonEmptyString(payloadObj.decision) ??
+    readNonEmptyString(payloadObj.outcome) ??
+    readNonEmptyString(payloadObj.value);
+
+  let decision: ApprovalRespondDecision;
+  if (decisionRaw === 'allowed-once' || decisionRaw === 'allow') {
+    decision = 'allowed-once';
+  } else if (decisionRaw === 'snooze') {
+    decision = 'snooze';
+  } else if (decisionRaw === 'rejected' || decisionRaw === 'reject' || decisionRaw === 'deny') {
+    decision = 'rejected';
+  } else {
+    throw new AppError({
+      code: 'VALIDATION_ERROR',
+      status: 400,
+      message: `Unsupported approval decision: ${decisionRaw ?? '<missing>'}`,
+    });
+  }
+
+  return { approvalId, decision };
+}
+
 const REQUEST_WRAPPED_MOBILE_METHODS = new Set([
   'session.create',
   'session.search',
@@ -1266,18 +1322,24 @@ export class MobileGatewayService {
         };
       } else if (ctx.method === 'respond') {
         // Pure control-plane approval response (never cold-starts sandbox).
-        const approvalId = String(payloadObj.approvalId || payloadObj.rpcId || '');
-        const decisionRaw = String(payloadObj.decision || payloadObj.value || 'rejected');
-        const decision =
-          decisionRaw === 'allowed-once' || decisionRaw === 'allow'
-            ? 'allowed-once'
-            : decisionRaw === 'snooze'
-              ? 'snooze'
-              : 'rejected';
-        value = this.deps.confirmationService.respond(ctx.actorUserId, ctx.spaceId, approvalId, {
-          decision,
-          via: 'mobile_gateway',
-        });
+        const { approvalId, decision } = parseApprovalRespondPayload(payloadObj);
+        const result = this.deps.confirmationService.respond(
+          ctx.actorUserId,
+          ctx.spaceId,
+          approvalId,
+          {
+            decision,
+            via: 'mobile_gateway',
+          },
+        );
+        if (result.status === 'not-pending') {
+          throw new AppError({
+            code: 'VALIDATION_ERROR',
+            status: 404,
+            message: `Approval request not found or not pending: ${approvalId}`,
+          });
+        }
+        value = result;
       } else if (ctx.method === 'host.describe') {
         // Control-plane space summary; only augments with running upstream after entitlement re-check.
         const currentRuntime = this.deps.runtimeService.getRuntimeStatus(

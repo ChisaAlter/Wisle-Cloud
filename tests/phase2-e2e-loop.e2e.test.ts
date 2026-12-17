@@ -605,7 +605,9 @@ describe('Wisle-Cloud Phase 2 Full End-to-End Closed Loop', () => {
     });
 
     try {
-      await withTempCloudServer({}, async ({ server }) => {
+      await withTempCloudServer(
+        { config: { oauthAllowPrivateEndpoints: true } },
+        async ({ server }) => {
         const reg = await apiJson(server.baseUrl, '/api/v1/auth/register', {
           method: 'POST',
           body: { username: 'mcpuser', email: 'mcp@example.com', password: 'password123' },
@@ -1342,7 +1344,7 @@ describe('Wisle-Cloud Phase 2 Full End-to-End Closed Loop', () => {
 
     try {
       await withTempCloudServer(
-        { config: { runnerIdleTimeoutMs: 0 } },
+        { config: { runnerIdleTimeoutMs: 0, oauthAllowPrivateEndpoints: true } },
         async ({ server }) => {
           // 1. Register user + PKCE /auth/authorize -> JWT
           await apiJson(server.baseUrl, '/api/v1/auth/register', {
