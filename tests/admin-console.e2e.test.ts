@@ -2622,14 +2622,21 @@ describe('Wisle-Cloud Admin Console E2E', () => {
     expect(second.applied).toEqual([]);
     expect(second.skipped).toEqual(PG_CORE_MIGRATIONS.map((m) => m.id));
 
-    const expectedNewMigrations = PG_CORE_MIGRATIONS.filter((m) =>
-      ['0008_admin_hardening', '0009_federation_oidc_provenance', '0010_auth_refresh_rotations'].includes(
-        m.id,
-      ),
-    ).map((m) => m.id);
     const presentPreApplied = FROZEN_HISTORICAL_CHECKSUMS.filter((item) =>
       PG_CORE_MIGRATIONS.some((m) => m.id === item.id),
     );
+    const expectedNewMigrations = PG_CORE_MIGRATIONS.filter(
+      (m) => !presentPreApplied.some((item) => item.id === m.id),
+    ).map((m) => m.id);
+    expect(expectedNewMigrations).toEqual([
+      '0008_admin_hardening',
+      '0009_federation_oidc_provenance',
+      '0010_auth_refresh_rotations',
+      '0011_execution_switches_and_placements',
+      '0012_bot_fencing_and_revisions',
+      '0013_phase2_resident',
+      '0014_phase3_failover_im_reconcile',
+    ]);
 
     // 2a. Upgrading DB that ran original 6-stmt 0006_admin_console
     const upgradeOrigMock = createMockPgPool();
