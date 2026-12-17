@@ -1,5 +1,11 @@
+# Cordis single-mount patch for Wisle cloud sandbox.
+# Invariant:
+# - wisle-sandbox-bridge handles cloud credential/tool bridging and trusted /_wisle/* endpoints only.
+# - dsh-whale MUST be mounted exactly once via this patch, never inside wisle-sandbox-plugin.
 - id: authentication-token
   disabled: true
 - insert:
     - id: wisle-sandbox-bridge
       name: file:///opt/wisle/harness/node_modules/wisle-sandbox-plugin/index.mjs
+    - id: dsh-whale
+      name: dsh-whale

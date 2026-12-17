@@ -1,12 +1,100 @@
 import { execFile } from 'node:child_process';
-import { existsSync, mkdirSync, realpathSync } from 'node:fs';
+import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
+import {
+  copyFileSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
 import { createRequire } from 'node:module';
-import { join, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 
 const execFileAsync = promisify(execFile);
 const MAX_BODY_BYTES = 256 * 1024;
+const MAX_MATERIALIZE_BODY_BYTES = 64 * 1024 * 1024;
+const MAX_ATTACHMENT_COUNT = 128;
+const MAX_SINGLE_ATTACHMENT_BYTES = 16 * 1024 * 1024;
+const MAX_TOTAL_ATTACHMENT_BYTES = 64 * 1024 * 1024;
+const SAFE_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
+const ATTACHMENT_ID_SHA_RE = /^sha256:([a-f0-9]{64})$/i;
+const DIGEST_INPUT_RE = /^(?:sha256:)?([0-9a-fA-F]{64})$/;
+
+const STAGING_ROOT_DIR = '.wisle-staging';
+const RECEIPTS_ROOT_DIR = '.wisle-receipts';
+const FROZEN_ROOT_DIR = '.wisle-frozen';
+const ACTIVE_ROOT_DIR = '.wisle-active';
+const BOT_STAGING_ROOT_DIR = '.wisle-bot-staging';
+const BOT_RECEIPTS_ROOT_DIR = '.wisle-bot-receipts';
+const BOT_FENCES_ROOT_DIR = '.wisle-bot-fences';
+const WAKE_CLAIMS_ROOT_DIR = '.wisle-wake-claims';
+
+const FORBIDDEN_BOT_FILE_BASENAMES = new Set(['bot.json', 'AGENTS.md', 'CLAUDE.md']);
+const ALLOWED_TOP_LEVEL_BOT_FILES = new Set([
+  'SOUL.md',
+  'NOTES.md',
+  'CREW.md',
+  'plan.md',
+  'avatar.png',
+]);
+
+function isAllowedWhaleExportRelPath(relPath) {
+  const parts = relPath.split('/').filter(Boolean);
+  if (parts.length === 0 || parts.some((seg) => seg === '.' || seg === '..' || seg.startsWith('.'))) {
+    return false;
+  }
+  const leaf = parts[parts.length - 1];
+  if (
+    parts[0] === 'bot-credentials' ||
+    FORBIDDEN_BOT_FILE_BASENAMES.has(leaf) ||
+    leaf.endsWith('.db') ||
+    leaf.endsWith('.db-wal') ||
+    leaf.endsWith('.db-shm') ||
+    leaf.includes('.tmp.')
+  ) {
+    return false;
+  }
+  if (parts.length === 1) {
+    return ALLOWED_TOP_LEVEL_BOT_FILES.has(parts[0]);
+  }
+  if (parts[0] === 'skills') {
+    return parts.length === 3 && parts[2] === 'SKILL.md';
+  }
+  if (parts[0] === 'memory') {
+    if (parts.length === 2) return parts[1].endsWith('.md');
+    if (parts.length === 3 && parts[1] === 'journal') return parts[2].endsWith('.md');
+    return false;
+  }
+  if (parts[0] === 'reports') {
+    return parts.length >= 2;
+  }
+  if (parts[0] === 'decisions') {
+    return parts.length === 2 && parts[1].endsWith('.tsv');
+  }
+  return false;
+}
+
+export const SANDBOX_INTERNAL_TOKEN_HEADER = 'x-wisle-internal-token';
+export const SANDBOX_SPACE_ID_HEADER = 'x-wisle-space-id';
+
+class SandboxPluginError extends Error {
+  constructor(status, code, message, extra = {}) {
+    super(message);
+    this.name = 'SandboxPluginError';
+    this.status = status;
+    this.code = code;
+    this.extra = extra;
+  }
+}
 
 function readVendorModule(vendorDir, relPath) {
   return pathToFileURL(join(vendorDir, relPath)).href;
@@ -28,12 +116,81 @@ async function readNodeRequestJson(req, maxBytes = MAX_BODY_BYTES) {
     const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
     total += buf.length;
     if (total > maxBytes) {
-      throw new Error('Request body too large');
+      throw new SandboxPluginError(413, 'PAYLOAD_TOO_LARGE', 'Request body too large');
     }
     chunks.push(buf);
   }
   const text = Buffer.concat(chunks).toString('utf8').trim();
-  return text ? JSON.parse(text) : {};
+  if (!text) return {};
+  try {
+    return JSON.parse(text);
+  } catch {
+    throw new SandboxPluginError(400, 'INVALID_JSON', 'Invalid JSON body');
+  }
+}
+
+function timingSafeEqualString(a, b) {
+  const strA = typeof a === 'string' ? a : '';
+  const strB = typeof b === 'string' ? b : '';
+  const bufA = Buffer.from(strA, 'utf8');
+  const bufB = Buffer.from(strB, 'utf8');
+  if (bufA.length === 0 || bufA.length !== bufB.length) {
+    return false;
+  }
+  return timingSafeEqual(bufA, bufB);
+}
+
+/**
+ * Enforce trusted internal authentication on all `/_wisle/*` management routes.
+ * Default fail-closed: rejects unless `WISLE_SANDBOX_INTERNAL_TOKEN` is configured
+ * and matches `x-wisle-internal-token` via `timingSafeEqual` (or explicit opt-out
+ * `WISLE_ALLOW_INSECURE_INTERNAL_AUTH=1` for legacy local development only).
+ */
+export function verifySandboxInternalAuth(req, options = {}) {
+  const configuredToken = String(options.internalToken ?? '').trim();
+  const configuredSpaceId = String(options.spaceId ?? '').trim();
+  const allowInsecure = Boolean(options.allowInsecure);
+
+  if (!configuredToken) {
+    if (!allowInsecure) {
+      return {
+        ok: false,
+        status: 401,
+        code: 'INTERNAL_AUTH_REQUIRED',
+        error: 'Sandbox internal authentication token is not configured (fail closed)',
+      };
+    }
+  } else {
+    const rawHeader = req.headers?.[SANDBOX_INTERNAL_TOKEN_HEADER];
+    const providedToken = Array.isArray(rawHeader)
+      ? String(rawHeader[0] || '').trim()
+      : String(rawHeader || '').trim();
+    if (!providedToken || !timingSafeEqualString(providedToken, configuredToken)) {
+      return {
+        ok: false,
+        status: 401,
+        code: 'INTERNAL_AUTH_REQUIRED',
+        error: 'Missing or invalid x-wisle-internal-token',
+      };
+    }
+  }
+
+  const rawSpaceHeader = req.headers?.[SANDBOX_SPACE_ID_HEADER];
+  const headerSpaceId = Array.isArray(rawSpaceHeader)
+    ? String(rawSpaceHeader[0] || '').trim()
+    : String(rawSpaceHeader || '').trim();
+  if (configuredSpaceId) {
+    if (!headerSpaceId || !timingSafeEqualString(headerSpaceId, configuredSpaceId)) {
+      return {
+        ok: false,
+        status: 403,
+        code: 'SPACE_ID_MISMATCH',
+        error: 'Missing or mismatched x-wisle-space-id',
+      };
+    }
+  }
+
+  return { ok: true, headerSpaceId };
 }
 
 function containWorkspaceCwd(workspaceRoot, rawCwd) {
@@ -43,11 +200,2410 @@ function containWorkspaceCwd(workspaceRoot, rawCwd) {
     ? resolve(rootReal, rawCwd.trim())
     : rootReal;
   const targetPath = existsSync(candidate) ? realpathSync(candidate) : candidate;
-  const prefix = rootReal.endsWith('/') ? rootReal : `${rootReal}/`;
+  const prefix = rootReal.endsWith(sep) ? rootReal : `${rootReal}${sep}`;
   if (targetPath !== rootReal && !targetPath.startsWith(prefix)) {
     throw new Error('Git cwd escapes Space workspace');
   }
   return targetPath;
+}
+
+export function encodeSegment(raw) {
+  if (typeof raw !== 'string' || raw.length === 0) {
+    throw new Error('Session path segment must be non-empty');
+  }
+  if (raw === '.') return '~002E';
+  if (raw === '..') return '~002E~002E';
+  let out = '';
+  for (let i = 0; i < raw.length; i += 1) {
+    const code = raw.charCodeAt(i);
+    const ch = String.fromCharCode(code);
+    out += (ch !== '~' && /^[A-Za-z0-9._-]$/.test(ch))
+      ? ch
+      : `~${code.toString(16).toUpperCase().padStart(4, '0')}`;
+  }
+  return out;
+}
+
+export function projectKey(cwd) {
+  if (typeof cwd !== 'string' || cwd.length === 0) {
+    throw new Error('Project cwd must be non-empty');
+  }
+  let readable = '';
+  let sepRun = false;
+  for (let i = 0; i < cwd.length; i += 1) {
+    const code = cwd.charCodeAt(i);
+    const ch = String.fromCharCode(code);
+    if (ch === '/' || ch === '\\' || ch === ':') {
+      if (!sepRun) readable += '-';
+      sepRun = true;
+    } else if (ch !== '~' && /^[A-Za-z0-9._-]$/.test(ch)) {
+      readable += ch;
+      sepRun = false;
+    } else {
+      readable += `~${code.toString(16).toUpperCase().padStart(4, '0')}`;
+      sepRun = false;
+    }
+  }
+  const slug = readable.replace(/^-+/, '') || 'root';
+  return `--${slug.slice(0, 251)}--`;
+}
+
+function isRelativeInside(rootDir, targetPath) {
+  const rel = relative(resolve(rootDir), resolve(targetPath));
+  return rel === '' || (rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
+}
+
+function lstatIfExists(targetPath) {
+  try {
+    return lstatSync(targetPath);
+  } catch (err) {
+    if (err && typeof err === 'object' && err.code === 'ENOENT') return null;
+    throw err;
+  }
+}
+
+function assertNoSymlinkUnder(rootDir, targetPath) {
+  const absRoot = resolve(rootDir);
+  const absTarget = resolve(targetPath);
+  if (!isRelativeInside(absRoot, absTarget)) {
+    throw new SandboxPluginError(400, 'VALIDATION_ERROR', `Materialization path escapes dshHome: ${targetPath}`);
+  }
+  const rootStat = lstatIfExists(absRoot);
+  if (rootStat?.isSymbolicLink()) {
+    throw new SandboxPluginError(400, 'VALIDATION_ERROR', `Symlink forbidden at dshHome root: ${absRoot}`);
+  }
+  const rootReal = rootStat ? realpathSync(absRoot) : null;
+  const segments = relative(absRoot, absTarget).split(sep).filter(Boolean);
+  let cursor = absRoot;
+  for (const segment of segments) {
+    cursor = join(cursor, segment);
+    const st = lstatIfExists(cursor);
+    if (!st) break;
+    if (st.isSymbolicLink()) {
+      throw new SandboxPluginError(400, 'VALIDATION_ERROR', `Symlink forbidden at path segment: ${cursor}`);
+    }
+    if (rootReal && !isRelativeInside(rootReal, realpathSync(cursor))) {
+      throw new SandboxPluginError(400, 'VALIDATION_ERROR', `Realpath escapes dshHome: ${cursor}`);
+    }
+  }
+  return absTarget;
+}
+
+function atomicWriteFile(filePath, data) {
+  mkdirSync(dirname(filePath), { recursive: true });
+  const tmpPath = `${filePath}.tmp.${process.pid}.${randomUUID()}`;
+  try {
+    writeFileSync(tmpPath, data);
+    renameSync(tmpPath, filePath);
+  } catch (err) {
+    try {
+      rmSync(tmpPath, { force: true });
+    } catch {
+      // Ignore temp cleanup failure
+    }
+    throw err;
+  }
+}
+
+function atomicMoveFile(srcPath, destPath) {
+  mkdirSync(dirname(destPath), { recursive: true });
+  try {
+    renameSync(srcPath, destPath);
+  } catch (err) {
+    if (err && typeof err === 'object' && err.code === 'EXDEV') {
+      const tmpPath = `${destPath}.tmp.${process.pid}.${randomUUID()}`;
+      try {
+        copyFileSync(srcPath, tmpPath);
+        renameSync(tmpPath, destPath);
+        rmSync(srcPath, { force: true });
+      } catch (copyErr) {
+        try {
+          rmSync(tmpPath, { force: true });
+        } catch {
+          // Ignore temp cleanup
+        }
+        throw copyErr;
+      }
+      return;
+    }
+    throw err;
+  }
+}
+
+function sha256Hex(buf) {
+  return createHash('sha256').update(buf).digest('hex');
+}
+
+function sha256EqualHex(a, b) {
+  const normA = String(a || '').trim().toLowerCase();
+  const normB = String(b || '').trim().toLowerCase();
+  if (!SHA256_HEX_RE.test(normA) || !SHA256_HEX_RE.test(normB)) return false;
+  return timingSafeEqual(Buffer.from(normA, 'utf8'), Buffer.from(normB, 'utf8'));
+}
+
+function normalizeDigest(raw, label = 'rootDigest') {
+  if (raw === undefined || raw === null || raw === '') return '';
+  if (typeof raw !== 'string') {
+    throw new SandboxPluginError(400, 'VALIDATION_ERROR', `${label} must be a string`);
+  }
+  const trimmed = raw.trim();
+  const match = DIGEST_INPUT_RE.exec(trimmed);
+  if (!match) {
+    throw new SandboxPluginError(400, 'VALIDATION_ERROR', `Invalid ${label}: expected 64-char sha256 hex`);
+  }
+  return match[1].toLowerCase();
+}
+
+function assertSafeId(raw, label) {
+  const value = typeof raw === 'string' ? raw.trim() : '';
+  if (!SAFE_ID_RE.test(value)) {
+    throw new SandboxPluginError(400, 'VALIDATION_ERROR', `Valid ${label} is required`);
+  }
+  return value;
+}
+
+function readJsonFileIfExists(filePath) {
+  if (!existsSync(filePath)) return null;
+  try {
+    return JSON.parse(readFileSync(filePath, 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
+function validateSafeBotHomeRel(dshHome, botHomeRel, { createDir = true } = {}) {
+  const raw = String(botHomeRel || '').trim();
+  if (!raw || raw.includes('\0') || isAbsolute(raw) || /^[A-Za-z]:[\\/]/.test(raw)) {
+    throw new SandboxPluginError(400, 'VALIDATION_ERROR', 'botHomeRel must be a safe relative path under data/bots/');
+  }
+  const normalizedParts = raw.replace(/\\/g, '/').split('/').filter(Boolean);
+  if (
+    normalizedParts.length < 3 ||
+    normalizedParts[0] !== 'data' ||
+    normalizedParts[1] !== 'bots' ||
+    normalizedParts.some((seg) => seg === '.' || seg === '..')
+  ) {
+    throw new SandboxPluginError(400, 'VALIDATION_ERROR', 'botHomeRel must stay within data/bots/<folder>');
+  }
+  const botsRoot = assertNoSymlinkUnder(dshHome, join(dshHome, 'data', 'bots'));
+  const target = assertNoSymlinkUnder(dshHome, join(dshHome, ...normalizedParts));
+  if (!isRelativeInside(botsRoot, target) || resolve(target) === resolve(botsRoot)) {
+    throw new SandboxPluginError(400, 'VALIDATION_ERROR', 'botHomeRel escapes data/bots/');
+  }
+  if (createDir) {
+    mkdirSync(target, { recursive: true });
+  }
+  return {
+    normalizedRel: normalizedParts.join('/'),
+    targetDir: target,
+  };
+}
+
+function resolveSafeBotHome(dshHome, botHomeRel) {
+  return validateSafeBotHomeRel(dshHome, botHomeRel, { createDir: true }).targetDir;
+}
+
+function resolveSessionCwd(dshHome, workspaceRoot, body) {
+  if (typeof body?.botHomeRel === 'string' && body.botHomeRel.trim()) {
+    return resolveSafeBotHome(dshHome, body.botHomeRel);
+  }
+  let resolvedCwd = resolve(workspaceRoot);
+  if (typeof body?.cwd === 'string' && body.cwd.trim()) {
+    const rawCwd = body.cwd.trim();
+    const isForeignWindowsPathOnPosix =
+      sep === '/' && (/^[A-Za-z]:[\\/]/.test(rawCwd) || rawCwd.includes('\\'));
+    if (!rawCwd.includes('\0') && !isForeignWindowsPathOnPosix) {
+      const candidate = isAbsolute(rawCwd) ? resolve(rawCwd) : resolve(workspaceRoot, rawCwd);
+      if (isRelativeInside(dshHome, candidate)) {
+        resolvedCwd = assertNoSymlinkUnder(dshHome, candidate);
+        mkdirSync(resolvedCwd, { recursive: true });
+      }
+    }
+  }
+  return resolvedCwd;
+}
+
+function computeContentDigest(sessionId, jsonlBytes, attachmentEntries) {
+  const jsonlSha = sha256Hex(jsonlBytes);
+  const sortedAtts = [...attachmentEntries]
+    .map((item) => ({
+      sha256: String(item.sha256).toLowerCase(),
+      kind: item.kind === 'file' ? 'file' : 'image',
+      bytes: Number(item.bytes ?? 0),
+    }))
+    .sort((a, b) => a.sha256.localeCompare(b.sha256) || a.kind.localeCompare(b.kind));
+
+  const canonical = JSON.stringify({
+    specVersion: 1,
+    sessionId,
+    jsonlSha256: jsonlSha,
+    attachments: sortedAtts,
+  });
+  return {
+    contentDigest: sha256Hex(Buffer.from(canonical, 'utf8')),
+    jsonlSha256: jsonlSha,
+  };
+}
+
+/**
+ * Strictly parse and verify Harness v4 JSONL bytes from disk:
+ * - line 0 must be valid JSON header `{ type: 'session', version: 4, id, cwd }`
+ * - every subsequent line must be valid JSON object with `type` and integer `seq >= 0`
+ * - `seq` must be strictly contiguous (`prev + 1`, no duplicates, no gaps, no out-of-order)
+ */
+export function parseAndVerifySessionJsonl(rawBytes, options = {}) {
+  const text = Buffer.isBuffer(rawBytes) ? rawBytes.toString('utf8') : String(rawBytes || '');
+  const lines = text
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+  if (lines.length === 0) {
+    throw new SandboxPluginError(422, 'VERIFICATION_FAILED', 'Session JSONL file is empty');
+  }
+
+  let header;
+  try {
+    header = JSON.parse(lines[0]);
+  } catch {
+    throw new SandboxPluginError(422, 'VERIFICATION_FAILED', 'Session JSONL header is not valid JSON');
+  }
+  if (!header || typeof header !== 'object' || Array.isArray(header)) {
+    throw new SandboxPluginError(422, 'VERIFICATION_FAILED', 'Session JSONL header must be an object');
+  }
+  if (header.type !== 'session') {
+    throw new SandboxPluginError(422, 'VERIFICATION_FAILED', `Invalid session header type: ${String(header.type)}`);
+  }
+  if (header.version !== 4) {
+    throw new SandboxPluginError(422, 'VERIFICATION_FAILED', `Unsupported session header version: ${String(header.version)}`);
+  }
+  if (typeof header.id !== 'string' || !SAFE_ID_RE.test(header.id.trim())) {
+    throw new SandboxPluginError(422, 'VERIFICATION_FAILED', 'Session header id is missing or invalid');
+  }
+  if (options.expectedSessionId && header.id !== options.expectedSessionId) {
+    throw new SandboxPluginError(
+      422,
+      'VERIFICATION_FAILED',
+      `Session header id mismatch: expected ${options.expectedSessionId}, got ${header.id}`,
+    );
+  }
+  if (typeof header.cwd !== 'string' || header.cwd.trim().length === 0) {
+    throw new SandboxPluginError(422, 'VERIFICATION_FAILED', 'Session header cwd is missing or empty');
+  }
+  if (options.expectedCwd && resolve(header.cwd) !== resolve(options.expectedCwd)) {
+    throw new SandboxPluginError(
+      422,
+      'VERIFICATION_FAILED',
+      `Session header cwd mismatch: expected ${options.expectedCwd}, got ${header.cwd}`,
+    );
+  }
+
+  const events = [];
+  let prevSeq = null;
+  for (let i = 1; i < lines.length; i += 1) {
+    let evt;
+    try {
+      evt = JSON.parse(lines[i]);
+    } catch {
+      throw new SandboxPluginError(
+        422,
+        'VERIFICATION_FAILED',
+        `Corrupt JSON at JSONL line ${i + 1}`,
+      );
+    }
+    if (!evt || typeof evt !== 'object' || Array.isArray(evt)) {
+      throw new SandboxPluginError(
+        422,
+        'VERIFICATION_FAILED',
+        `Event at JSONL line ${i + 1} must be an object`,
+      );
+    }
+    if (typeof evt.type !== 'string' || evt.type.trim().length === 0) {
+      throw new SandboxPluginError(
+        422,
+        'VERIFICATION_FAILED',
+        `Event at JSONL line ${i + 1} is missing type`,
+      );
+    }
+    if (typeof evt.seq !== 'number' || !Number.isInteger(evt.seq) || evt.seq < 0) {
+      throw new SandboxPluginError(
+        422,
+        'VERIFICATION_FAILED',
+        `Event at JSONL line ${i + 1} has invalid seq: ${String(evt.seq)}`,
+      );
+    }
+    if (prevSeq !== null && evt.seq !== prevSeq + 1) {
+      throw new SandboxPluginError(
+        422,
+        'VERIFICATION_FAILED',
+        `Non-contiguous event seq at JSONL line ${i + 1}: expected ${prevSeq + 1}, got ${evt.seq}`,
+      );
+    }
+    prevSeq = evt.seq;
+    events.push(evt);
+  }
+
+  const tailSeq = events.length > 0 ? events[events.length - 1].seq : -1;
+  return { header, events, tailSeq };
+}
+
+/**
+ * Re-read written JSONL and every attachment file from disk and strictly verify:
+ * header, line-by-line JSONL parse, contiguous seq, attachment SHA-256, and contentDigest.
+ */
+function verifySessionDiskArtifacts({
+  sessionPath,
+  expectedSessionId,
+  expectedCwd,
+  attachmentChecks,
+}) {
+  if (!existsSync(sessionPath)) {
+    throw new SandboxPluginError(422, 'VERIFICATION_FAILED', `Session JSONL missing at ${sessionPath}`);
+  }
+  const jsonlBytes = readFileSync(sessionPath);
+  const parsed = parseAndVerifySessionJsonl(jsonlBytes, {
+    expectedSessionId,
+    expectedCwd,
+  });
+
+  const verifiedAttachments = [];
+  for (const att of attachmentChecks) {
+    const expectedSha = String(att.sha256 || '').trim().toLowerCase();
+    if (!SHA256_HEX_RE.test(expectedSha)) {
+      throw new SandboxPluginError(422, 'VERIFICATION_FAILED', `Invalid attachment sha256: ${att.sha256}`);
+    }
+    if (!existsSync(att.filePath)) {
+      throw new SandboxPluginError(
+        422,
+        'VERIFICATION_FAILED',
+        `Expected attachment missing on disk: ${expectedSha}`,
+      );
+    }
+    const bytes = readFileSync(att.filePath);
+    const actualSha = sha256Hex(bytes);
+    if (!sha256EqualHex(actualSha, expectedSha)) {
+      throw new SandboxPluginError(
+        422,
+        'VERIFICATION_FAILED',
+        `Attachment ${expectedSha} failed disk readback SHA-256 verification (actual ${actualSha})`,
+      );
+    }
+    verifiedAttachments.push({
+      sha256: expectedSha,
+      kind: att.kind === 'file' ? 'file' : 'image',
+      bytes: bytes.byteLength,
+    });
+  }
+
+  const { contentDigest, jsonlSha256 } = computeContentDigest(
+    parsed.header.id,
+    jsonlBytes,
+    verifiedAttachments,
+  );
+
+  return {
+    verified: true,
+    header: parsed.header,
+    events: parsed.events,
+    tailSeq: parsed.tailSeq,
+    eventCount: parsed.events.length,
+    attachmentCount: verifiedAttachments.length,
+    contentDigest,
+    jsonlSha256,
+  };
+}
+
+function positiveIntOr(v, prev) {
+  return Number.isInteger(v) && Number(v) > 0 ? Number(v) : prev;
+}
+
+function attachmentShaFromObj(obj) {
+  const refStr = typeof obj.attachmentId === 'string'
+    ? obj.attachmentId
+    : (typeof obj.sha256 === 'string' ? obj.sha256 : '');
+  const idMatch =
+    ATTACHMENT_ID_SHA_RE.exec(refStr) ||
+    (SHA256_HEX_RE.test(refStr.toLowerCase()) ? [refStr, refStr] : null);
+  return idMatch ? idMatch[1].toLowerCase() : '';
+}
+
+function recordAttachmentMetadata(obj, found) {
+  const sha = attachmentShaFromObj(obj);
+  if (!sha) return;
+  const kind = obj.kind === 'file' || obj.type === 'file' ? 'file' : 'image';
+  const prev = found.get(sha);
+  const originalName = typeof obj.originalName === 'string'
+    ? obj.originalName
+    : (typeof obj.filename === 'string' ? obj.filename : prev?.originalName);
+  found.set(sha, {
+    sha256: sha,
+    kind: prev?.kind === 'file' ? 'file' : kind,
+    mediaType: typeof obj.mediaType === 'string' ? obj.mediaType : prev?.mediaType,
+    originalName,
+    width: positiveIntOr(obj.width, prev?.width),
+    height: positiveIntOr(obj.height, prev?.height),
+  });
+}
+
+function collectAttachmentRefs(value, found) {
+  if (typeof value === 'string') {
+    const m = ATTACHMENT_ID_SHA_RE.exec(value);
+    if (m && !found.has(m[1].toLowerCase())) {
+      found.set(m[1].toLowerCase(), { sha256: m[1].toLowerCase(), kind: 'image' });
+    }
+    return;
+  }
+  if (!value || typeof value !== 'object') return;
+  if (Array.isArray(value)) {
+    for (const item of value) collectAttachmentRefs(item, found);
+    return;
+  }
+  recordAttachmentMetadata(value, found);
+  for (const child of Object.values(value)) {
+    collectAttachmentRefs(child, found);
+  }
+}
+
+function extractTitleFromEvents(events) {
+  let explicitTitle = '';
+  let presentationTitle = '';
+  for (const evt of events) {
+    if (!evt || typeof evt !== 'object') continue;
+    const data = evt.data && typeof evt.data === 'object' ? evt.data : null;
+    if (evt.type === 'session/title' && typeof data?.title === 'string' && data.title.trim()) {
+      explicitTitle = data.title.trim();
+    } else if (
+      evt.type === 'session/presentation' &&
+      typeof data?.title === 'string' &&
+      data.title.trim()
+    ) {
+      presentationTitle = data.title.trim();
+    }
+  }
+  return explicitTitle || presentationTitle || '';
+}
+
+function buildJsonlPayloadBuffer(sessionId, resolvedCwd, body) {
+  if (typeof body?.rawJsonl === 'string') {
+    const rawBuf = Buffer.from(body.rawJsonl, 'utf8');
+    // Validate strictly before writing so corrupted payloads are rejected immediately
+    parseAndVerifySessionJsonl(rawBuf, { expectedSessionId: sessionId });
+    return rawBuf;
+  }
+
+  const lineage = body?.lineage && typeof body.lineage === 'object' ? body.lineage : {};
+  const createdAt =
+    typeof body?.createdAtMs === 'number' && Number.isFinite(body.createdAtMs) && body.createdAtMs > 0
+      ? Math.trunc(body.createdAtMs)
+      : Date.now();
+  const updatedAt =
+    typeof body?.updatedAtMs === 'number' && Number.isFinite(body.updatedAtMs) && body.updatedAtMs > 0
+      ? Math.trunc(body.updatedAtMs)
+      : createdAt;
+
+  const header = {
+    type: 'session',
+    version: 4,
+    id: sessionId,
+    createdAt,
+    cwd: resolvedCwd,
+    isSeeded: Boolean(lineage.isSeeded),
+    delegationDepth:
+      typeof lineage.delegationDepth === 'number' && Number.isFinite(lineage.delegationDepth)
+        ? Math.max(0, Math.min(64, Math.floor(lineage.delegationDepth)))
+        : 0,
+  };
+  if (typeof lineage.parentSessionId === 'string' && lineage.parentSessionId.trim()) {
+    header.parentSession = lineage.parentSessionId.trim();
+  }
+  if (typeof lineage.agentPreset === 'string' && lineage.agentPreset.trim()) {
+    header.agentPreset = lineage.agentPreset.trim();
+  }
+
+  const rawEvents = Array.isArray(body?.events) ? body.events : [];
+  const normalizedEvents = [];
+  for (let idx = 0; idx < rawEvents.length; idx += 1) {
+    const e = rawEvents[idx];
+    if (!e || typeof e !== 'object' || Array.isArray(e) || typeof e.type !== 'string' || !e.type.trim()) {
+      throw new SandboxPluginError(400, 'VERIFICATION_FAILED', `Invalid event at index ${idx}`);
+    }
+    let seq;
+    if (e.seq === undefined) {
+      seq = idx;
+    } else if (typeof e.seq === 'number' && Number.isInteger(e.seq) && e.seq >= 0) {
+      seq = e.seq;
+    } else {
+      throw new SandboxPluginError(
+        400,
+        'VERIFICATION_FAILED',
+        `Event at index ${idx} has invalid seq: ${String(e.seq)}`,
+      );
+    }
+    normalizedEvents.push({
+      seq,
+      type: e.type,
+      time: typeof e.time === 'number' && Number.isFinite(e.time) ? Math.trunc(e.time) : createdAt,
+      data: e.data ?? {},
+      ...(e.surfaceOp !== undefined ? { surfaceOp: e.surfaceOp } : {}),
+      ...(e.ignorable !== undefined ? { ignorable: Boolean(e.ignorable) } : {}),
+    });
+  }
+  normalizedEvents.sort((a, b) => a.seq - b.seq);
+  for (let i = 1; i < normalizedEvents.length; i += 1) {
+    if (normalizedEvents[i].seq !== normalizedEvents[i - 1].seq + 1) {
+      throw new SandboxPluginError(
+        422,
+        'VERIFICATION_FAILED',
+        `Non-contiguous event sequence between ${normalizedEvents[i - 1].seq} and ${normalizedEvents[i].seq}`,
+      );
+    }
+  }
+
+  const title = typeof body?.title === 'string' ? body.title.trim() : '';
+  const hasTitleEvent = normalizedEvents.some(
+    (evt) =>
+      evt.type === 'session/title' ||
+      (evt.type === 'session/presentation' &&
+        evt.data &&
+        typeof evt.data === 'object' &&
+        typeof evt.data.title === 'string' &&
+        evt.data.title.trim().length > 0),
+  );
+  if (!hasTitleEvent && title) {
+    const nextSeq = normalizedEvents.length > 0 ? normalizedEvents[normalizedEvents.length - 1].seq + 1 : 0;
+    normalizedEvents.push({
+      seq: nextSeq,
+      type: 'session/title',
+      time: updatedAt,
+      data: { title },
+    });
+  }
+
+  const lines = [JSON.stringify(header), ...normalizedEvents.map((e) => JSON.stringify(e))];
+  return Buffer.from(`${lines.join('\n')}\n`, 'utf8');
+}
+
+function prepareAndVerifyInputAttachments(body) {
+  const attachments = Array.isArray(body?.attachments) ? body.attachments : [];
+  if (attachments.length > MAX_ATTACHMENT_COUNT) {
+    throw new SandboxPluginError(400, 'VALIDATION_ERROR', `Too many attachments (${attachments.length} > ${MAX_ATTACHMENT_COUNT})`);
+  }
+  const blobs = body?.blobs && typeof body.blobs === 'object' && !Array.isArray(body.blobs) ? body.blobs : {};
+  const prepared = [];
+  const seen = new Set();
+  let totalBytes = 0;
+
+  for (const att of attachments) {
+    const sha = typeof att?.sha256 === 'string' ? att.sha256.trim().toLowerCase() : '';
+    if (!SHA256_HEX_RE.test(sha)) {
+      throw new SandboxPluginError(422, 'VERIFICATION_FAILED', `Invalid attachment sha256: ${String(att?.sha256 || '')}`);
+    }
+    const kind = att?.kind === 'file' ? 'file' : 'image';
+    const subdir = kind === 'file' ? 'file-objects' : 'objects';
+    const dedupKey = `${subdir}:${sha}`;
+    if (seen.has(dedupKey)) continue;
+    seen.add(dedupKey);
+
+    const b64 = blobs[sha] ?? blobs[att.sha256];
+    if (typeof b64 !== 'string') {
+      throw new SandboxPluginError(422, 'VERIFICATION_FAILED', `Missing attachment blob for ${sha}`);
+    }
+    const bytes = Buffer.from(b64, 'base64');
+    if (bytes.byteLength > MAX_SINGLE_ATTACHMENT_BYTES) {
+      throw new SandboxPluginError(400, 'VALIDATION_ERROR', `Attachment ${sha} exceeds single-file limit`);
+    }
+    totalBytes += bytes.byteLength;
+    if (totalBytes > MAX_TOTAL_ATTACHMENT_BYTES) {
+      throw new SandboxPluginError(400, 'VALIDATION_ERROR', 'Total attachment size exceeds limit');
+    }
+    const actualSha = sha256Hex(bytes);
+    if (!sha256EqualHex(actualSha, sha)) {
+      throw new SandboxPluginError(
+        422,
+        'VERIFICATION_FAILED',
+        `Attachment blob ${sha} failed SHA-256 verification`,
+      );
+    }
+    prepared.push({
+      sha256: sha,
+      kind,
+      subdir,
+      bytes,
+      sizeBytes: bytes.byteLength,
+    });
+  }
+  return prepared;
+}
+
+async function observeSessionStrict(sessionQuery, sessionId) {
+  if (!sessionQuery || typeof sessionQuery.observeSession !== 'function') {
+    return { checked: false };
+  }
+  let observation = null;
+  try {
+    observation = await sessionQuery.observeSession(sessionId);
+    if (!observation) {
+      throw new SandboxPluginError(
+        500,
+        'VERIFICATION_FAILED',
+        `Session ${sessionId} written to disk but sessionQuery.observeSession returned null`,
+      );
+    }
+    return { checked: true };
+  } catch (err) {
+    if (err instanceof SandboxPluginError) throw err;
+    throw new SandboxPluginError(
+      500,
+      'VERIFICATION_FAILED',
+      `Session ${sessionId} failed sessionQuery verification: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  } finally {
+    try {
+      if (typeof observation?.[Symbol.dispose] === 'function') {
+        observation[Symbol.dispose]();
+      } else if (typeof observation?.dispose === 'function') {
+        await observation.dispose();
+      }
+    } catch {
+      // Ignore dispose error
+    }
+  }
+}
+
+function getReceiptPath(dshHome, operationId) {
+  return assertNoSymlinkUnder(dshHome, join(dshHome, RECEIPTS_ROOT_DIR, `${operationId}.json`));
+}
+
+function getStagingDir(dshHome, operationId) {
+  return assertNoSymlinkUnder(dshHome, join(dshHome, STAGING_ROOT_DIR, operationId));
+}
+
+function getFreezePath(dshHome, sessionId) {
+  return assertNoSymlinkUnder(dshHome, join(dshHome, FROZEN_ROOT_DIR, `${sessionId}.json`));
+}
+
+function getActiveMetaPath(dshHome, sessionId) {
+  return assertNoSymlinkUnder(dshHome, join(dshHome, ACTIVE_ROOT_DIR, `${sessionId}.json`));
+}
+
+function findActiveSessionFileOnDisk(dshHome, sessionId, preferredCwd = '') {
+  const sessionsRoot = assertNoSymlinkUnder(dshHome, join(dshHome, 'sessions'));
+  if (!existsSync(sessionsRoot)) return null;
+
+  const encodedSession = encodeSegment(sessionId);
+  if (preferredCwd) {
+    const preferredPath = assertNoSymlinkUnder(
+      dshHome,
+      join(sessionsRoot, projectKey(preferredCwd), encodedSession, 'session.v4.jsonl'),
+    );
+    if (existsSync(preferredPath)) {
+      return preferredPath;
+    }
+  }
+
+  let bestMatch = null;
+  let bestMtime = -1;
+  const projectEntries = readdirSync(sessionsRoot, { withFileTypes: true });
+  for (const entry of projectEntries) {
+    if (entry.name.startsWith('.') || entry.isSymbolicLink() || !entry.isDirectory()) continue;
+    const candidate = assertNoSymlinkUnder(
+      dshHome,
+      join(sessionsRoot, entry.name, encodedSession, 'session.v4.jsonl'),
+    );
+    if (!existsSync(candidate)) continue;
+    const st = statSync(candidate);
+    if (st.isFile() && st.mtimeMs >= bestMtime) {
+      bestMtime = st.mtimeMs;
+      bestMatch = candidate;
+    }
+  }
+  return bestMatch;
+}
+
+/**
+ * Upgradeable, idempotent, strictly-verified materialization handler
+ * supporting both isolated staging (`staging: true`) and direct active writes.
+ */
+export async function handleMaterializeSession({
+  dshHome,
+  workspaceRoot,
+  configuredSpaceId = '',
+  sessionQuery = null,
+  body,
+}) {
+  const rawSessionId = assertSafeId(body?.rawSessionId ?? body?.sessionId, 'sessionId');
+  const staging = body?.staging === true;
+  const rawOperationId = typeof body?.operationId === 'string' ? body.operationId.trim() : '';
+  if (staging && !rawOperationId) {
+    throw new SandboxPluginError(400, 'VALIDATION_ERROR', 'operationId is required when staging is true');
+  }
+  const operationId = rawOperationId ? assertSafeId(rawOperationId, 'operationId') : '';
+  const requestedRootDigest = normalizeDigest(body?.rootDigest, 'rootDigest');
+  const expectedContentDigest = normalizeDigest(body?.expectedContentDigest, 'expectedContentDigest');
+  const targetInstanceId =
+    (typeof body?.targetInstanceId === 'string' && body.targetInstanceId.trim()) ||
+    (process.env.WISLE_RUNNER_ID || '').trim() ||
+    configuredSpaceId ||
+    'sandbox';
+  const targetMode =
+    (typeof body?.targetMode === 'string' && body.targetMode.trim()) || 'cloud-sandbox';
+  const leaseEpoch =
+    body?.leaseEpoch === undefined || body?.leaseEpoch === null
+      ? undefined
+      : Number(body.leaseEpoch);
+  if (leaseEpoch !== undefined && (!Number.isInteger(leaseEpoch) || leaseEpoch < 0)) {
+    throw new SandboxPluginError(400, 'VALIDATION_ERROR', 'leaseEpoch must be a non-negative integer');
+  }
+  const expectedOwnerTag =
+    typeof body?.expectedOwnerTag === 'string' && body.expectedOwnerTag.trim()
+      ? body.expectedOwnerTag.trim()
+      : undefined;
+  const botHomeRel =
+    typeof body?.botHomeRel === 'string' && body.botHomeRel.trim()
+      ? body.botHomeRel.trim()
+      : undefined;
+
+  mkdirSync(dshHome, { recursive: true });
+  mkdirSync(workspaceRoot, { recursive: true });
+
+  const resolvedCwd = resolveSessionCwd(dshHome, workspaceRoot, body);
+  const preparedAttachments = prepareAndVerifyInputAttachments(body);
+  const jsonlBuffer = buildJsonlPayloadBuffer(rawSessionId, resolvedCwd, body);
+  const preComputed = computeContentDigest(
+    rawSessionId,
+    jsonlBuffer,
+    preparedAttachments.map((a) => ({ sha256: a.sha256, kind: a.kind, bytes: a.sizeBytes })),
+  );
+  if (expectedContentDigest && !sha256EqualHex(preComputed.contentDigest, expectedContentDigest)) {
+    throw new SandboxPluginError(
+      422,
+      'VERIFICATION_FAILED',
+      `Content digest mismatch: expected ${expectedContentDigest}, computed ${preComputed.contentDigest}`,
+    );
+  }
+  const effectiveRootDigest = requestedRootDigest || preComputed.contentDigest;
+
+  // Idempotency check keyed by (operationId, rootDigest, targetInstanceId)
+  if (operationId) {
+    const receiptPath = getReceiptPath(dshHome, operationId);
+    const existingReceipt = readJsonFileIfExists(receiptPath);
+    if (existingReceipt && existingReceipt.operationId === operationId) {
+      if (!sha256EqualHex(existingReceipt.rootDigest, effectiveRootDigest)) {
+        throw new SandboxPluginError(
+          409,
+          'IDEMPOTENCY_DIGEST_MISMATCH',
+          `operationId ${operationId} already recorded with a different rootDigest`,
+        );
+      }
+      if (existingReceipt.targetInstanceId !== targetInstanceId) {
+        throw new SandboxPluginError(
+          409,
+          'IDEMPOTENCY_DIGEST_MISMATCH',
+          `operationId ${operationId} already recorded for targetInstanceId ${existingReceipt.targetInstanceId}`,
+        );
+      }
+      if (existingReceipt.staged && !existingReceipt.activated && !existingReceipt.discarded) {
+        const stagingDir = getStagingDir(dshHome, operationId);
+        const manifest = readJsonFileIfExists(join(stagingDir, 'manifest.json'));
+        if (manifest) {
+          const recheck = verifySessionDiskArtifacts({
+            sessionPath: assertNoSymlinkUnder(dshHome, join(stagingDir, manifest.jsonlRelPath)),
+            expectedSessionId: manifest.rawSessionId,
+            expectedCwd: manifest.cwd,
+            attachmentChecks: (manifest.attachments || []).map((a) => ({
+              sha256: a.sha256,
+              kind: a.kind,
+              filePath: assertNoSymlinkUnder(dshHome, join(stagingDir, a.stagedRelPath)),
+            })),
+          });
+          if (!sha256EqualHex(recheck.contentDigest, manifest.contentDigest)) {
+            throw new SandboxPluginError(
+              422,
+              'VERIFICATION_FAILED',
+              `Staged files for operationId ${operationId} failed integrity recheck`,
+            );
+          }
+        }
+      }
+      return {
+        ...existingReceipt.receipt,
+        idempotentReplay: true,
+      };
+    }
+  }
+
+  // Reject direct active writes when the session is durably frozen under another operation
+  if (!staging) {
+    const freezeRecord = readJsonFileIfExists(getFreezePath(dshHome, rawSessionId));
+    if (freezeRecord && freezeRecord.freezeOperationId !== operationId) {
+      throw new SandboxPluginError(
+        409,
+        'SESSION_FROZEN',
+        `Session ${rawSessionId} is durably frozen by operation ${freezeRecord.freezeOperationId}`,
+      );
+    }
+  }
+
+  const finalSessionRelPath = join('sessions', projectKey(resolvedCwd), encodeSegment(rawSessionId), 'session.v4.jsonl');
+
+  if (staging) {
+    const stagingDir = getStagingDir(dshHome, operationId);
+    try {
+      mkdirSync(stagingDir, { recursive: true });
+      const stagedAttachments = [];
+      for (const att of preparedAttachments) {
+        const stagedRelPath = join('attachments', att.subdir, att.sha256.slice(0, 2), att.sha256);
+        const stagedPath = assertNoSymlinkUnder(dshHome, join(stagingDir, stagedRelPath));
+        atomicWriteFile(stagedPath, att.bytes);
+        stagedAttachments.push({
+          sha256: att.sha256,
+          kind: att.kind,
+          subdir: att.subdir,
+          sizeBytes: att.sizeBytes,
+          stagedRelPath,
+          finalRelPath: join('attachments', 'v1', att.subdir, att.sha256.slice(0, 2), att.sha256),
+          filePath: stagedPath,
+        });
+      }
+
+      const jsonlRelPath = 'session.v4.jsonl';
+      const stagedSessionPath = assertNoSymlinkUnder(dshHome, join(stagingDir, jsonlRelPath));
+      atomicWriteFile(stagedSessionPath, jsonlBuffer);
+
+      const verified = verifySessionDiskArtifacts({
+        sessionPath: stagedSessionPath,
+        expectedSessionId: rawSessionId,
+        expectedCwd: resolvedCwd,
+        attachmentChecks: stagedAttachments.map((a) => ({
+          sha256: a.sha256,
+          kind: a.kind,
+          filePath: a.filePath,
+        })),
+      });
+
+      const receipt = {
+        ok: true,
+        verified: true,
+        operationId,
+        rawSessionId,
+        sessionId: rawSessionId,
+        rootDigest: effectiveRootDigest,
+        contentDigest: verified.contentDigest,
+        targetMode,
+        targetInstanceId,
+        cwd: resolvedCwd,
+        eventCount: verified.eventCount,
+        attachmentCount: verified.attachmentCount,
+        staged: true,
+      };
+
+      const manifest = {
+        specVersion: 1,
+        operationId,
+        rawSessionId,
+        sessionId: rawSessionId,
+        rootDigest: effectiveRootDigest,
+        contentDigest: verified.contentDigest,
+        jsonlSha256: verified.jsonlSha256,
+        targetMode,
+        targetInstanceId,
+        ...(leaseEpoch !== undefined ? { leaseEpoch } : {}),
+        ...(expectedOwnerTag ? { expectedOwnerTag } : {}),
+        ...(botHomeRel ? { botHomeRel } : {}),
+        cwd: resolvedCwd,
+        eventCount: verified.eventCount,
+        attachmentCount: verified.attachmentCount,
+        tailSeq: verified.tailSeq,
+        jsonlRelPath,
+        finalSessionRelPath,
+        attachments: stagedAttachments.map(({ filePath: _omit, ...rest }) => rest),
+        createdAtMs: Date.now(),
+      };
+      atomicWriteFile(
+        assertNoSymlinkUnder(dshHome, join(stagingDir, 'manifest.json')),
+        JSON.stringify(manifest, null, 2),
+      );
+      atomicWriteFile(
+        getReceiptPath(dshHome, operationId),
+        JSON.stringify(
+          {
+            operationId,
+            rootDigest: effectiveRootDigest,
+            contentDigest: verified.contentDigest,
+            targetInstanceId,
+            targetMode,
+            rawSessionId,
+            staged: true,
+            activated: false,
+            discarded: false,
+            receipt,
+            updatedAtMs: Date.now(),
+          },
+          null,
+          2,
+        ),
+      );
+
+      return receipt;
+    } catch (err) {
+      try {
+        rmSync(stagingDir, { recursive: true, force: true });
+      } catch {
+        // Best-effort cleanup of failed staging dir
+      }
+      throw err;
+    }
+  }
+
+  // Non-staging direct materialization to active sessions/ (strictly verified)
+  const writtenAttachments = [];
+  let writtenSessionPath = null;
+  try {
+    const attachmentChecks = [];
+    for (const att of preparedAttachments) {
+      const targetPath = assertNoSymlinkUnder(
+        dshHome,
+        join(dshHome, 'attachments', 'v1', att.subdir, att.sha256.slice(0, 2), att.sha256),
+      );
+      if (!existsSync(targetPath)) {
+        atomicWriteFile(targetPath, att.bytes);
+        writtenAttachments.push(targetPath);
+      }
+      attachmentChecks.push({
+        sha256: att.sha256,
+        kind: att.kind,
+        filePath: targetPath,
+      });
+    }
+
+    const sessionPath = assertNoSymlinkUnder(dshHome, join(dshHome, finalSessionRelPath));
+    atomicWriteFile(sessionPath, jsonlBuffer);
+    writtenSessionPath = sessionPath;
+
+    const verified = verifySessionDiskArtifacts({
+      sessionPath,
+      expectedSessionId: rawSessionId,
+      expectedCwd: resolvedCwd,
+      attachmentChecks,
+    });
+
+    await observeSessionStrict(sessionQuery, rawSessionId);
+
+    const receipt = {
+      ok: true,
+      verified: true,
+      ...(operationId ? { operationId } : {}),
+      rawSessionId,
+      sessionId: rawSessionId,
+      rootDigest: effectiveRootDigest,
+      contentDigest: verified.contentDigest,
+      targetMode,
+      targetInstanceId,
+      cwd: resolvedCwd,
+      eventCount: verified.eventCount,
+      attachmentCount: verified.attachmentCount,
+      staged: false,
+    };
+
+    if (operationId) {
+      atomicWriteFile(
+        getReceiptPath(dshHome, operationId),
+        JSON.stringify(
+          {
+            operationId,
+            rootDigest: effectiveRootDigest,
+            contentDigest: verified.contentDigest,
+            targetInstanceId,
+            targetMode,
+            rawSessionId,
+            staged: false,
+            activated: true,
+            discarded: false,
+            receipt,
+            updatedAtMs: Date.now(),
+          },
+          null,
+          2,
+        ),
+      );
+    }
+
+    return receipt;
+  } catch (err) {
+    if (writtenSessionPath) {
+      try {
+        rmSync(writtenSessionPath, { force: true });
+      } catch {
+        // Best-effort cleanup
+      }
+    }
+    for (const p of writtenAttachments) {
+      try {
+        rmSync(p, { force: true });
+      } catch {
+        // Best-effort cleanup
+      }
+    }
+    throw err;
+  }
+}
+
+/**
+ * Export the live Harness session directly from `<dshHome>/sessions/` + verified
+ * `<dshHome>/attachments/v1/` blobs, optionally installing a durable freeze marker.
+ */
+export async function handleExportActiveSession({
+  dshHome,
+  sessionQuery = null,
+  body,
+}) {
+  const sessionId = assertSafeId(body?.sessionId ?? body?.rawSessionId, 'sessionId');
+  const upToSeq =
+    body?.upToSeq === undefined || body?.upToSeq === null ? undefined : Number(body.upToSeq);
+  if (upToSeq !== undefined && (!Number.isInteger(upToSeq) || upToSeq < 0)) {
+    throw new SandboxPluginError(400, 'VALIDATION_ERROR', 'upToSeq must be a non-negative integer');
+  }
+  const freezeOperationId =
+    typeof body?.freezeOperationId === 'string' && body.freezeOperationId.trim()
+      ? assertSafeId(body.freezeOperationId, 'freezeOperationId')
+      : '';
+
+  // Optional hint from live sessionQuery without failing if sessionQuery is absent
+  let preferredCwd = '';
+  if (sessionQuery && typeof sessionQuery.observeSession === 'function') {
+    let obs = null;
+    try {
+      obs = await sessionQuery.observeSession(sessionId);
+      if (obs && typeof obs.cwd === 'string') {
+        preferredCwd = obs.cwd;
+      } else if (obs && typeof obs.session?.cwd === 'string') {
+        preferredCwd = obs.session.cwd;
+      }
+    } catch {
+      // Fall back to direct disk scan under <dshHome>/sessions/
+    } finally {
+      try {
+        if (typeof obs?.[Symbol.dispose] === 'function') obs[Symbol.dispose]();
+        else if (typeof obs?.dispose === 'function') await obs.dispose();
+      } catch {
+        // Ignore dispose failure
+      }
+    }
+  }
+
+  const sessionPath = findActiveSessionFileOnDisk(dshHome, sessionId, preferredCwd);
+  if (!sessionPath) {
+    throw new SandboxPluginError(404, 'SESSION_NOT_FOUND', `Active session ${sessionId} not found on disk`);
+  }
+
+  // Enforce exclusive durable freeze per operationId
+  const freezePath = getFreezePath(dshHome, sessionId);
+  const existingFreeze = readJsonFileIfExists(freezePath);
+  if (freezeOperationId && existingFreeze && existingFreeze.freezeOperationId !== freezeOperationId) {
+    throw new SandboxPluginError(
+      409,
+      'SESSION_ALREADY_FROZEN',
+      `Session ${sessionId} is already frozen by operation ${existingFreeze.freezeOperationId}`,
+    );
+  }
+
+  const rawBytes = readFileSync(sessionPath);
+  const parsed = parseAndVerifySessionJsonl(rawBytes, { expectedSessionId: sessionId });
+  const exportedEvents =
+    upToSeq === undefined
+      ? parsed.events
+      : parsed.events.filter((evt) => evt.seq <= upToSeq);
+
+  // Collect and SHA-256-verify referenced attachments from <dshHome>/attachments/v1/
+  const attRefs = new Map();
+  for (const evt of exportedEvents) {
+    collectAttachmentRefs(evt, attRefs);
+  }
+  if (attRefs.size > MAX_ATTACHMENT_COUNT) {
+    throw new SandboxPluginError(400, 'VALIDATION_ERROR', `Referenced attachment count ${attRefs.size} exceeds limit`);
+  }
+
+  const attRoot = assertNoSymlinkUnder(dshHome, join(dshHome, 'attachments', 'v1'));
+  const attachments = [];
+  const blobs = {};
+  let totalAttachmentBytes = 0;
+
+  for (const ref of attRefs.values()) {
+    const primarySubdir = ref.kind === 'file' ? 'file-objects' : 'objects';
+    const secondarySubdir = ref.kind === 'file' ? 'objects' : 'file-objects';
+    const primaryPath = assertNoSymlinkUnder(
+      dshHome,
+      join(attRoot, primarySubdir, ref.sha256.slice(0, 2), ref.sha256),
+    );
+    const secondaryPath = assertNoSymlinkUnder(
+      dshHome,
+      join(attRoot, secondarySubdir, ref.sha256.slice(0, 2), ref.sha256),
+    );
+    const chosenPath = existsSync(primaryPath)
+      ? primaryPath
+      : (existsSync(secondaryPath) ? secondaryPath : null);
+    if (!chosenPath) continue;
+
+    const bytes = readFileSync(chosenPath);
+    if (bytes.byteLength > MAX_SINGLE_ATTACHMENT_BYTES) {
+      throw new SandboxPluginError(400, 'VALIDATION_ERROR', `Attachment ${ref.sha256} exceeds single-file limit`);
+    }
+    totalAttachmentBytes += bytes.byteLength;
+    if (totalAttachmentBytes > MAX_TOTAL_ATTACHMENT_BYTES) {
+      throw new SandboxPluginError(400, 'VALIDATION_ERROR', 'Total exported attachment bytes exceed limit');
+    }
+    const actualSha = sha256Hex(bytes);
+    if (!sha256EqualHex(actualSha, ref.sha256)) {
+      throw new SandboxPluginError(
+        422,
+        'VERIFICATION_FAILED',
+        `Attachment ${ref.sha256} on disk failed SHA-256 integrity check`,
+      );
+    }
+
+    blobs[ref.sha256] = bytes.toString('base64');
+    attachments.push({
+      attachmentId: `att_${ref.sha256.slice(0, 24)}`,
+      sha256: ref.sha256,
+      kind: ref.kind,
+      mediaType: ref.mediaType || (ref.kind === 'image' ? 'image/png' : 'application/octet-stream'),
+      bytes: bytes.byteLength,
+      ...(ref.width ? { width: ref.width } : {}),
+      ...(ref.height ? { height: ref.height } : {}),
+      ...(ref.originalName ? { originalName: basename(ref.originalName.replace(/\\/g, '/')) || 'file' } : {}),
+      storageMode: 'bundled',
+    });
+  }
+
+  const canonicalLines = [JSON.stringify(parsed.header), ...exportedEvents.map((e) => JSON.stringify(e))];
+  const canonicalBuf = Buffer.from(`${canonicalLines.join('\n')}\n`, 'utf8');
+  const { contentDigest: rootDigest } = computeContentDigest(
+    sessionId,
+    canonicalBuf,
+    attachments.map((a) => ({ sha256: a.sha256, kind: a.kind, bytes: a.bytes })),
+  );
+
+  const createdAtMs =
+    typeof parsed.header.createdAt === 'number' && Number.isFinite(parsed.header.createdAt)
+      ? Math.trunc(parsed.header.createdAt)
+      : Date.now();
+  const lastEventTime =
+    exportedEvents.length > 0 &&
+    typeof exportedEvents[exportedEvents.length - 1].time === 'number' &&
+    Number.isFinite(exportedEvents[exportedEvents.length - 1].time)
+      ? Math.trunc(exportedEvents[exportedEvents.length - 1].time)
+      : createdAtMs;
+  const tailSeq = exportedEvents.length > 0 ? exportedEvents[exportedEvents.length - 1].seq : -1;
+  const title = extractTitleFromEvents(exportedEvents);
+
+  const lineage = {
+    isSeeded: Boolean(parsed.header.isSeeded),
+    delegationDepth:
+      typeof parsed.header.delegationDepth === 'number' && Number.isFinite(parsed.header.delegationDepth)
+        ? Math.trunc(parsed.header.delegationDepth)
+        : 0,
+    ...(typeof parsed.header.parentSession === 'string' && parsed.header.parentSession
+      ? { parentSessionId: parsed.header.parentSession }
+      : {}),
+    ...(typeof parsed.header.agentPreset === 'string' && parsed.header.agentPreset
+      ? { agentPreset: parsed.header.agentPreset }
+      : {}),
+  };
+
+  let frozen = Boolean(existingFreeze);
+  let activeFreezeOp = existingFreeze?.freezeOperationId || null;
+  if (freezeOperationId) {
+    atomicWriteFile(
+      freezePath,
+      JSON.stringify(
+        {
+          sessionId,
+          freezeOperationId,
+          frozenAtMs: existingFreeze?.frozenAtMs ?? Date.now(),
+          tailSeq,
+          rootDigest,
+          cwd: parsed.header.cwd,
+        },
+        null,
+        2,
+      ),
+    );
+    frozen = true;
+    activeFreezeOp = freezeOperationId;
+  }
+
+  return {
+    ok: true,
+    sessionId,
+    rawSessionId: sessionId,
+    cwd: parsed.header.cwd,
+    title,
+    createdAtMs,
+    updatedAtMs: Math.max(createdAtMs, lastEventTime),
+    lineage,
+    tailSeq,
+    eventCount: exportedEvents.length,
+    attachmentCount: attachments.length,
+    rootDigest,
+    frozen,
+    ...(activeFreezeOp ? { freezeOperationId: activeFreezeOp } : {}),
+    events: exportedEvents,
+    attachments,
+    blobs,
+  };
+}
+
+/**
+ * Atomically promote a verified staged session into `<dshHome>/sessions/` +
+ * `<dshHome>/attachments/v1/`, re-verify via `sessionQuery.observeSession`,
+ * record active `leaseEpoch` & `rootDigest`, and clean up staging.
+ */
+export async function handleActivateSession({
+  dshHome,
+  sessionQuery = null,
+  body,
+}) {
+  const operationId = assertSafeId(body?.operationId, 'operationId');
+  const rootDigest = normalizeDigest(body?.rootDigest, 'rootDigest');
+  if (!rootDigest) {
+    throw new SandboxPluginError(400, 'VALIDATION_ERROR', 'rootDigest is required');
+  }
+  const leaseEpoch =
+    body?.leaseEpoch === undefined || body?.leaseEpoch === null ? 0 : Number(body.leaseEpoch);
+  if (!Number.isInteger(leaseEpoch) || leaseEpoch < 0) {
+    throw new SandboxPluginError(400, 'VALIDATION_ERROR', 'leaseEpoch must be a non-negative integer');
+  }
+  const targetInstanceId =
+    typeof body?.targetInstanceId === 'string' && body.targetInstanceId.trim()
+      ? body.targetInstanceId.trim()
+      : '';
+
+  const receiptPath = getReceiptPath(dshHome, operationId);
+  const existingReceipt = readJsonFileIfExists(receiptPath);
+  if (existingReceipt && existingReceipt.activated && existingReceipt.activationReceipt) {
+    if (!sha256EqualHex(existingReceipt.rootDigest, rootDigest)) {
+      throw new SandboxPluginError(
+        409,
+        'IDEMPOTENCY_DIGEST_MISMATCH',
+        `operationId ${operationId} was already activated with a different rootDigest`,
+      );
+    }
+    if (targetInstanceId && existingReceipt.targetInstanceId !== targetInstanceId) {
+      throw new SandboxPluginError(
+        409,
+        'IDEMPOTENCY_DIGEST_MISMATCH',
+        `operationId ${operationId} was activated for targetInstanceId ${existingReceipt.targetInstanceId}`,
+      );
+    }
+    if (existingReceipt.leaseEpoch !== undefined && existingReceipt.leaseEpoch !== leaseEpoch) {
+      throw new SandboxPluginError(
+        409,
+        'STALE_LEASE_EPOCH',
+        `operationId ${operationId} was activated with leaseEpoch ${existingReceipt.leaseEpoch}`,
+      );
+    }
+    return {
+      ...existingReceipt.activationReceipt,
+      idempotentReplay: true,
+    };
+  }
+
+  const stagingDir = getStagingDir(dshHome, operationId);
+  const manifestPath = assertNoSymlinkUnder(dshHome, join(stagingDir, 'manifest.json'));
+  const manifest = readJsonFileIfExists(manifestPath);
+  if (!manifest) {
+    throw new SandboxPluginError(404, 'STAGING_NOT_FOUND', `No staging payload found for operationId ${operationId}`);
+  }
+  if (!sha256EqualHex(manifest.rootDigest, rootDigest)) {
+    throw new SandboxPluginError(
+      409,
+      'IDEMPOTENCY_DIGEST_MISMATCH',
+      `Staging rootDigest mismatch for operationId ${operationId}`,
+    );
+  }
+  if (targetInstanceId && manifest.targetInstanceId && manifest.targetInstanceId !== targetInstanceId) {
+    throw new SandboxPluginError(
+      409,
+      'IDEMPOTENCY_DIGEST_MISMATCH',
+      `Staging targetInstanceId mismatch for operationId ${operationId}`,
+    );
+  }
+
+  // Enforce monotonic leaseEpoch per active session
+  const activeMetaPath = getActiveMetaPath(dshHome, manifest.rawSessionId);
+  const prevActive = readJsonFileIfExists(activeMetaPath);
+  if (prevActive && typeof prevActive.leaseEpoch === 'number' && leaseEpoch < prevActive.leaseEpoch) {
+    throw new SandboxPluginError(
+      409,
+      'STALE_LEASE_EPOCH',
+      `Incoming leaseEpoch ${leaseEpoch} is older than active leaseEpoch ${prevActive.leaseEpoch}`,
+    );
+  }
+
+  // Re-verify staging artifacts from disk before atomic promotion
+  const stagedSessionPath = assertNoSymlinkUnder(dshHome, join(stagingDir, manifest.jsonlRelPath));
+  const stagingAttachments = Array.isArray(manifest.attachments) ? manifest.attachments : [];
+  const prePromoteCheck = verifySessionDiskArtifacts({
+    sessionPath: stagedSessionPath,
+    expectedSessionId: manifest.rawSessionId,
+    expectedCwd: manifest.cwd,
+    attachmentChecks: stagingAttachments.map((att) => ({
+      sha256: att.sha256,
+      kind: att.kind,
+      filePath: assertNoSymlinkUnder(dshHome, join(stagingDir, att.stagedRelPath)),
+    })),
+  });
+  if (!sha256EqualHex(prePromoteCheck.contentDigest, manifest.contentDigest)) {
+    throw new SandboxPluginError(
+      422,
+      'VERIFICATION_FAILED',
+      `Staging artifacts for operationId ${operationId} were modified or corrupted`,
+    );
+  }
+
+  if (manifest.botHomeRel) {
+    resolveSafeBotHome(dshHome, manifest.botHomeRel);
+  } else {
+    mkdirSync(assertNoSymlinkUnder(dshHome, manifest.cwd), { recursive: true });
+  }
+
+  const finalSessionPath = assertNoSymlinkUnder(dshHome, join(dshHome, manifest.finalSessionRelPath));
+  const promotedAttachmentChecks = [];
+  const newlyPlacedAttachments = [];
+  let sessionBackupPath = null;
+
+  try {
+    // Move staged attachments into official <dshHome>/attachments/v1/
+    for (const att of stagingAttachments) {
+      const srcPath = assertNoSymlinkUnder(dshHome, join(stagingDir, att.stagedRelPath));
+      const destPath = assertNoSymlinkUnder(dshHome, join(dshHome, att.finalRelPath));
+      if (existsSync(destPath)) {
+        const existingBytes = readFileSync(destPath);
+        if (!sha256EqualHex(sha256Hex(existingBytes), att.sha256)) {
+          atomicMoveFile(srcPath, destPath);
+          newlyPlacedAttachments.push(destPath);
+        }
+      } else {
+        atomicMoveFile(srcPath, destPath);
+        newlyPlacedAttachments.push(destPath);
+      }
+      promotedAttachmentChecks.push({
+        sha256: att.sha256,
+        kind: att.kind,
+        filePath: destPath,
+      });
+    }
+
+    // Back up any pre-existing active session file in case observeSession fails
+    if (existsSync(finalSessionPath)) {
+      sessionBackupPath = `${finalSessionPath}.bak.${process.pid}.${randomUUID()}`;
+      copyFileSync(finalSessionPath, sessionBackupPath);
+    }
+    atomicMoveFile(stagedSessionPath, finalSessionPath);
+
+    const postPromoteCheck = verifySessionDiskArtifacts({
+      sessionPath: finalSessionPath,
+      expectedSessionId: manifest.rawSessionId,
+      expectedCwd: manifest.cwd,
+      attachmentChecks: promotedAttachmentChecks,
+    });
+    if (!sha256EqualHex(postPromoteCheck.contentDigest, manifest.contentDigest)) {
+      throw new SandboxPluginError(
+        500,
+        'VERIFICATION_FAILED',
+        'Activated session contentDigest mismatch after promotion',
+      );
+    }
+
+    await observeSessionStrict(sessionQuery, manifest.rawSessionId);
+
+    if (sessionBackupPath) {
+      try {
+        rmSync(sessionBackupPath, { force: true });
+      } catch {
+        // Ignore backup cleanup error
+      }
+      sessionBackupPath = null;
+    }
+
+    // Record active generation metadata & clear any prior freeze marker for this session
+    atomicWriteFile(
+      activeMetaPath,
+      JSON.stringify(
+        {
+          rawSessionId: manifest.rawSessionId,
+          operationId,
+          leaseEpoch,
+          rootDigest,
+          contentDigest: manifest.contentDigest,
+          cwd: manifest.cwd,
+          targetInstanceId: targetInstanceId || manifest.targetInstanceId,
+          activatedAtMs: Date.now(),
+        },
+        null,
+        2,
+      ),
+    );
+    const freezePath = getFreezePath(dshHome, manifest.rawSessionId);
+    if (existsSync(freezePath)) {
+      rmSync(freezePath, { force: true });
+    }
+
+    // Remove staging directory once active promotion is verified
+    rmSync(stagingDir, { recursive: true, force: true });
+
+    const activationReceipt = {
+      ok: true,
+      verified: true,
+      activated: true,
+      operationId,
+      rawSessionId: manifest.rawSessionId,
+      sessionId: manifest.rawSessionId,
+      cwd: manifest.cwd,
+      leaseEpoch,
+      rootDigest,
+    };
+
+    atomicWriteFile(
+      receiptPath,
+      JSON.stringify(
+        {
+          ...(existingReceipt || {}),
+          operationId,
+          rootDigest,
+          contentDigest: manifest.contentDigest,
+          targetInstanceId: targetInstanceId || manifest.targetInstanceId,
+          targetMode: manifest.targetMode || 'cloud-sandbox',
+          rawSessionId: manifest.rawSessionId,
+          staged: false,
+          activated: true,
+          discarded: false,
+          leaseEpoch,
+          receipt: existingReceipt?.receipt ?? {
+            ok: true,
+            verified: true,
+            operationId,
+            rawSessionId: manifest.rawSessionId,
+            sessionId: manifest.rawSessionId,
+            rootDigest,
+            targetMode: manifest.targetMode || 'cloud-sandbox',
+            targetInstanceId: targetInstanceId || manifest.targetInstanceId,
+            cwd: manifest.cwd,
+            eventCount: manifest.eventCount,
+            attachmentCount: manifest.attachmentCount,
+            staged: false,
+          },
+          activationReceipt,
+          updatedAtMs: Date.now(),
+        },
+        null,
+        2,
+      ),
+    );
+
+    return activationReceipt;
+  } catch (err) {
+    if (sessionBackupPath && existsSync(sessionBackupPath)) {
+      try {
+        renameSync(sessionBackupPath, finalSessionPath);
+      } catch {
+        // Ignore rollback failure
+      }
+    } else if (existsSync(finalSessionPath) && !existsSync(stagedSessionPath)) {
+      try {
+        rmSync(finalSessionPath, { force: true });
+      } catch {
+        // Ignore rollback failure
+      }
+    }
+    for (const p of newlyPlacedAttachments) {
+      try {
+        rmSync(p, { force: true });
+      } catch {
+        // Ignore rollback failure
+      }
+    }
+    throw err;
+  }
+}
+
+/**
+ * Clean up terminated staging directory `<dshHome>/.wisle-staging/<operationId>/`
+ * without ever touching committed files under `<dshHome>/sessions/`, and optionally
+ * remove a matching durable freeze marker.
+ */
+export function handleDiscardStaging({ dshHome, body }) {
+  const rawOperationId = typeof body?.operationId === 'string' ? body.operationId.trim() : '';
+  const rawUnfreezeId =
+    typeof body?.unfreezeSessionId === 'string' ? body.unfreezeSessionId.trim() : '';
+  const expectedFreezeOpId =
+    typeof body?.expectedFreezeOperationId === 'string'
+      ? body.expectedFreezeOperationId.trim()
+      : '';
+
+  if (!rawOperationId && !rawUnfreezeId) {
+    throw new SandboxPluginError(
+      400,
+      'VALIDATION_ERROR',
+      'At least one of operationId or unfreezeSessionId is required',
+    );
+  }
+
+  let operationId = '';
+  let stagingRemoved = false;
+  let alreadyActivated = false;
+
+  if (rawOperationId) {
+    operationId = assertSafeId(rawOperationId, 'operationId');
+    const receiptPath = getReceiptPath(dshHome, operationId);
+    const existingReceipt = readJsonFileIfExists(receiptPath);
+    alreadyActivated = Boolean(existingReceipt?.activated);
+
+    const stagingDir = getStagingDir(dshHome, operationId);
+    if (existsSync(stagingDir)) {
+      rmSync(stagingDir, { recursive: true, force: true });
+      stagingRemoved = true;
+    }
+
+    if (existingReceipt && !alreadyActivated) {
+      atomicWriteFile(
+        receiptPath,
+        JSON.stringify(
+          {
+            ...existingReceipt,
+            staged: false,
+            discarded: true,
+            discardedAtMs: Date.now(),
+            updatedAtMs: Date.now(),
+          },
+          null,
+          2,
+        ),
+      );
+    }
+  }
+
+  let unfrozen = false;
+  let unfreezeSessionId = '';
+  if (rawUnfreezeId) {
+    unfreezeSessionId = assertSafeId(rawUnfreezeId, 'unfreezeSessionId');
+    const freezePath = getFreezePath(dshHome, unfreezeSessionId);
+    const existingFreeze = readJsonFileIfExists(freezePath);
+    if (existingFreeze) {
+      if (
+        expectedFreezeOpId &&
+        existingFreeze.freezeOperationId !== expectedFreezeOpId
+      ) {
+        throw new SandboxPluginError(
+          409,
+          'FREEZE_OPERATION_MISMATCH',
+          `Session ${unfreezeSessionId} is frozen by ${existingFreeze.freezeOperationId}, not ${expectedFreezeOpId}`,
+        );
+      }
+      rmSync(freezePath, { force: true });
+      unfrozen = true;
+    }
+  }
+
+  return {
+    ok: true,
+    discarded: true,
+    ...(operationId ? { operationId } : {}),
+    stagingRemoved,
+    alreadyActivated,
+    unfrozen,
+    ...(unfreezeSessionId ? { unfreezeSessionId } : {}),
+  };
+}
+
+function getBotFencePath(dshHome, botId) {
+  return assertNoSymlinkUnder(dshHome, join(dshHome, BOT_FENCES_ROOT_DIR, `${botId}.json`));
+}
+
+function getBotStagingDir(dshHome, operationId) {
+  return assertNoSymlinkUnder(dshHome, join(dshHome, BOT_STAGING_ROOT_DIR, operationId));
+}
+
+function getBotReceiptPath(dshHome, operationId) {
+  return assertNoSymlinkUnder(dshHome, join(dshHome, BOT_RECEIPTS_ROOT_DIR, `${operationId}.json`));
+}
+
+function getWakeClaimPath(dshHome, botId, automationId, slotAt) {
+  const claimHash = sha256Hex(Buffer.from(`${botId}\0${automationId}\0${slotAt}`, 'utf8'));
+  return assertNoSymlinkUnder(dshHome, join(dshHome, WAKE_CLAIMS_ROOT_DIR, `${claimHash}.json`));
+}
+
+function normalizeSafeBotFileRelPath(rawRel) {
+  if (typeof rawRel !== 'string') {
+    throw new SandboxPluginError(400, 'VALIDATION_ERROR', 'Bot file relPath must be a string');
+  }
+  const trimmed = rawRel.trim();
+  if (!trimmed || trimmed.includes('\0') || isAbsolute(trimmed) || /^[A-Za-z]:[\\/]/.test(trimmed)) {
+    throw new SandboxPluginError(400, 'VALIDATION_ERROR', `Unsafe bot file relPath: ${rawRel}`);
+  }
+  const segments = trimmed.replace(/\\/g, '/').split('/').filter(Boolean);
+  if (segments.length === 0 || segments.some((s) => s === '.' || s === '..')) {
+    throw new SandboxPluginError(400, 'VALIDATION_ERROR', `Path traversal forbidden in bot relPath: ${rawRel}`);
+  }
+  const normalized = segments.join('/');
+  const leaf = segments[segments.length - 1];
+  if (
+    segments[0] === 'bot-credentials' ||
+    FORBIDDEN_BOT_FILE_BASENAMES.has(leaf) ||
+    leaf.endsWith('.db') ||
+    leaf.endsWith('.db-wal') ||
+    leaf.endsWith('.db-shm')
+  ) {
+    throw new SandboxPluginError(
+      400,
+      'VALIDATION_ERROR',
+      `Forbidden managed bot transfer file: ${normalized}`,
+    );
+  }
+  return { normalized, segments };
+}
+
+function computeBotStateDigest(botId, botHomeRel, files) {
+  const canonical = JSON.stringify({
+    specVersion: 1,
+    botId,
+    botHomeRel,
+    files: [...files]
+      .map((f) => ({ relPath: f.relPath, sha256: f.sha256.toLowerCase(), bytes: Number(f.bytes ?? 0) }))
+      .sort((a, b) => (a.relPath < b.relPath ? -1 : a.relPath > b.relPath ? 1 : 0)),
+  });
+  return sha256Hex(Buffer.from(canonical, 'utf8'));
+}
+
+function verifyBotFilesOnDisk(rootDir, dshHome, expectedFiles) {
+  const verified = [];
+  for (const item of expectedFiles) {
+    const filePath = assertNoSymlinkUnder(dshHome, join(rootDir, ...item.relPath.split('/')));
+    if (!existsSync(filePath)) {
+      throw new SandboxPluginError(422, 'VERIFICATION_FAILED', `Missing bot state file on disk: ${item.relPath}`);
+    }
+    const bytes = readFileSync(filePath);
+    const actualSha = sha256Hex(bytes);
+    if (!sha256EqualHex(actualSha, item.sha256)) {
+      throw new SandboxPluginError(
+        422,
+        'VERIFICATION_FAILED',
+        `Bot state file ${item.relPath} failed SHA-256 verification (expected ${item.sha256}, actual ${actualSha})`,
+      );
+    }
+    verified.push({
+      relPath: item.relPath,
+      sha256: actualSha,
+      bytes: bytes.byteLength,
+    });
+  }
+  return verified;
+}
+
+/**
+ * Trusted internal wake execution handler (`POST /_wisle/bots/wake-run`):
+ * - Enforces monotonic per-bot `leaseEpoch` fencing (`409 STALE_LEASE_EPOCH`)
+ * - Atomically claims `(botId, automationId, slotAt)` on disk (`wx`) for cross-epoch deduplication
+ * - Invokes registered `wakeRunner` callback at most once per slot
+ */
+export async function handleBotWakeRun({
+  dshHome,
+  configuredSpaceId = '',
+  wakeRunner = null,
+  body,
+}) {
+  const botId = assertSafeId(body?.botId, 'botId');
+  const automationId = assertSafeId(body?.automationId, 'automationId');
+  const rawSlotAt =
+    typeof body?.slotAt === 'number' && Number.isFinite(body.slotAt)
+      ? String(Math.trunc(body.slotAt))
+      : (typeof body?.slotAt === 'string' ? body.slotAt.trim() : '');
+  if (!rawSlotAt || rawSlotAt.length > 128 || /[\r\n\0]/.test(rawSlotAt)) {
+    throw new SandboxPluginError(400, 'VALIDATION_ERROR', 'Valid slotAt is required');
+  }
+  const leaseEpoch = Number(body?.leaseEpoch);
+  if (!Number.isInteger(leaseEpoch) || leaseEpoch < 0) {
+    throw new SandboxPluginError(400, 'VALIDATION_ERROR', 'leaseEpoch must be a non-negative integer');
+  }
+  const triggerKind =
+    typeof body?.triggerKind === 'string' && body.triggerKind.trim()
+      ? body.triggerKind.trim().slice(0, 64)
+      : 'cron';
+
+  mkdirSync(dshHome, { recursive: true });
+
+  const fencePath = getBotFencePath(dshHome, botId);
+  const currentFence = readJsonFileIfExists(fencePath);
+  if (
+    currentFence &&
+    typeof currentFence.leaseEpoch === 'number' &&
+    leaseEpoch < currentFence.leaseEpoch
+  ) {
+    throw new SandboxPluginError(
+      409,
+      'STALE_LEASE_EPOCH',
+      `Incoming wake leaseEpoch ${leaseEpoch} is older than active leaseEpoch ${currentFence.leaseEpoch}`,
+      { currentLeaseEpoch: currentFence.leaseEpoch },
+    );
+  }
+
+  const claimPath = getWakeClaimPath(dshHome, botId, automationId, rawSlotAt);
+  mkdirSync(dirname(claimPath), { recursive: true });
+  const claimedAtMs = Date.now();
+  const initialClaim = {
+    botId,
+    automationId,
+    slotAt: rawSlotAt,
+    claimedByEpoch: leaseEpoch,
+    triggerKind,
+    claimedAtMs,
+    status: 'claimed',
+  };
+
+  let claimedExclusively = false;
+  try {
+    writeFileSync(claimPath, `${JSON.stringify(initialClaim, null, 2)}\n`, {
+      encoding: 'utf8',
+      flag: 'wx',
+    });
+    claimedExclusively = true;
+  } catch (err) {
+    if (!(err && typeof err === 'object' && err.code === 'EEXIST')) {
+      throw err;
+    }
+  }
+
+  if (!claimedExclusively) {
+    const existingClaim = readJsonFileIfExists(claimPath) || initialClaim;
+    return {
+      ok: true,
+      executed: false,
+      duplicate: true,
+      botId,
+      automationId,
+      slotAt: rawSlotAt,
+      leaseEpoch,
+      claimedByEpoch: existingClaim.claimedByEpoch ?? leaseEpoch,
+      triggerKind: existingClaim.triggerKind ?? triggerKind,
+      claimedAtMs: existingClaim.claimedAtMs ?? claimedAtMs,
+      ...(existingClaim.executedAtMs ? { executedAtMs: existingClaim.executedAtMs } : {}),
+    };
+  }
+
+  // Advance durable per-bot fence epoch once accepted
+  if (!currentFence || leaseEpoch > currentFence.leaseEpoch) {
+    atomicWriteFile(
+      fencePath,
+      JSON.stringify(
+        {
+          ...(currentFence || {}),
+          botId,
+          leaseEpoch,
+          updatedAtMs: Date.now(),
+        },
+        null,
+        2,
+      ),
+    );
+  }
+
+  let runnerResult = null;
+  let runnerMode = 'recorded';
+  try {
+    if (typeof wakeRunner === 'function') {
+      runnerMode = 'callback';
+      runnerResult = await wakeRunner({
+        spaceId: configuredSpaceId,
+        botId,
+        automationId,
+        slotAt: rawSlotAt,
+        leaseEpoch,
+        triggerKind,
+      });
+    } else if (wakeRunner && typeof wakeRunner.runWake === 'function') {
+      runnerMode = 'callback';
+      runnerResult = await wakeRunner.runWake({
+        spaceId: configuredSpaceId,
+        botId,
+        automationId,
+        slotAt: rawSlotAt,
+        leaseEpoch,
+        triggerKind,
+      });
+    }
+  } catch (err) {
+    atomicWriteFile(
+      claimPath,
+      JSON.stringify(
+        {
+          ...initialClaim,
+          status: 'failed',
+          failedAtMs: Date.now(),
+          error: err instanceof Error ? err.message : String(err),
+        },
+        null,
+        2,
+      ),
+    );
+    throw new SandboxPluginError(
+      500,
+      'WAKE_RUN_FAILED',
+      `Wake callback failed for bot ${botId}: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+
+  const executedAtMs = Date.now();
+  atomicWriteFile(
+    claimPath,
+    JSON.stringify(
+      {
+        ...initialClaim,
+        status: 'executed',
+        executedAtMs,
+        runnerMode,
+        ...(runnerResult !== null && runnerResult !== undefined ? { result: runnerResult } : {}),
+      },
+      null,
+      2,
+    ),
+  );
+
+  return {
+    ok: true,
+    executed: true,
+    duplicate: false,
+    botId,
+    automationId,
+    slotAt: rawSlotAt,
+    leaseEpoch,
+    claimedByEpoch: leaseEpoch,
+    triggerKind,
+    claimedAtMs,
+    executedAtMs,
+    runnerMode,
+    ...(runnerResult !== null && runnerResult !== undefined ? { result: runnerResult } : {}),
+  };
+}
+
+/**
+ * Trusted internal bot state staging (`POST /_wisle/bots/state-stage`):
+ * Validates `botHomeRel` containment and per-file SHA-256 into isolated
+ * `<dshHome>/.wisle-bot-staging/<operationId>/` without touching live `<botHome>`.
+ */
+export function handleBotStateStage({ dshHome, body }) {
+  const operationId = assertSafeId(body?.operationId, 'operationId');
+  const botId = assertSafeId(body?.botId, 'botId');
+  const { normalizedRel: botHomeRel, targetDir: botHomeDir } = validateSafeBotHomeRel(
+    dshHome,
+    body?.botHomeRel,
+    { createDir: false },
+  );
+  const requestedRootDigest = normalizeDigest(body?.rootDigest, 'rootDigest');
+  const leaseEpoch =
+    body?.leaseEpoch === undefined || body?.leaseEpoch === null
+      ? undefined
+      : Number(body.leaseEpoch);
+  if (leaseEpoch !== undefined && (!Number.isInteger(leaseEpoch) || leaseEpoch < 0)) {
+    throw new SandboxPluginError(400, 'VALIDATION_ERROR', 'leaseEpoch must be a non-negative integer');
+  }
+  const rawFiles = Array.isArray(body?.files) ? body.files : null;
+  if (!rawFiles) {
+    throw new SandboxPluginError(400, 'VALIDATION_ERROR', 'files array is required');
+  }
+
+  const preparedFiles = [];
+  const seenRelPaths = new Set();
+  let totalBytes = 0;
+  for (const item of rawFiles) {
+    const { normalized } = normalizeSafeBotFileRelPath(item?.relPath);
+    if (seenRelPaths.has(normalized)) {
+      throw new SandboxPluginError(400, 'VALIDATION_ERROR', `Duplicate bot file relPath: ${normalized}`);
+    }
+    seenRelPaths.add(normalized);
+
+    const declaredSha = typeof item?.sha256 === 'string' ? item.sha256.trim().toLowerCase() : '';
+    if (!SHA256_HEX_RE.test(declaredSha)) {
+      throw new SandboxPluginError(422, 'VERIFICATION_FAILED', `Invalid sha256 for ${normalized}`);
+    }
+    if (typeof item?.contentBase64 !== 'string') {
+      throw new SandboxPluginError(422, 'VERIFICATION_FAILED', `Missing contentBase64 for ${normalized}`);
+    }
+    const bytes = Buffer.from(item.contentBase64, 'base64');
+    if (bytes.byteLength > MAX_SINGLE_ATTACHMENT_BYTES) {
+      throw new SandboxPluginError(400, 'VALIDATION_ERROR', `Bot file ${normalized} exceeds single-file limit`);
+    }
+    totalBytes += bytes.byteLength;
+    if (totalBytes > MAX_TOTAL_ATTACHMENT_BYTES) {
+      throw new SandboxPluginError(400, 'VALIDATION_ERROR', 'Total staged bot files exceed limit');
+    }
+    const actualSha = sha256Hex(bytes);
+    if (!sha256EqualHex(actualSha, declaredSha)) {
+      throw new SandboxPluginError(
+        422,
+        'VERIFICATION_FAILED',
+        `Bot file ${normalized} failed SHA-256 verification`,
+      );
+    }
+    preparedFiles.push({
+      relPath: normalized,
+      sha256: declaredSha,
+      bytes,
+      sizeBytes: bytes.byteLength,
+    });
+  }
+
+  const contentDigest = computeBotStateDigest(
+    botId,
+    botHomeRel,
+    preparedFiles.map((f) => ({ relPath: f.relPath, sha256: f.sha256, bytes: f.sizeBytes })),
+  );
+  const effectiveRootDigest = requestedRootDigest || contentDigest;
+
+  mkdirSync(dshHome, { recursive: true });
+  const receiptPath = getBotReceiptPath(dshHome, operationId);
+  const existingReceipt = readJsonFileIfExists(receiptPath);
+  if (existingReceipt && existingReceipt.operationId === operationId) {
+    if (!sha256EqualHex(existingReceipt.rootDigest, effectiveRootDigest)) {
+      throw new SandboxPluginError(
+        409,
+        'IDEMPOTENCY_DIGEST_MISMATCH',
+        `Bot state operationId ${operationId} already recorded with a different rootDigest`,
+      );
+    }
+    if (existingReceipt.botId !== botId || existingReceipt.botHomeRel !== botHomeRel) {
+      throw new SandboxPluginError(
+        409,
+        'IDEMPOTENCY_DIGEST_MISMATCH',
+        `Bot state operationId ${operationId} target bot/home mismatch`,
+      );
+    }
+    return {
+      ...existingReceipt.receipt,
+      idempotentReplay: true,
+    };
+  }
+
+  const stagingDir = getBotStagingDir(dshHome, operationId);
+  const payloadDir = assertNoSymlinkUnder(dshHome, join(stagingDir, 'payload'));
+  try {
+    mkdirSync(payloadDir, { recursive: true });
+    for (const file of preparedFiles) {
+      const destPath = assertNoSymlinkUnder(dshHome, join(payloadDir, ...file.relPath.split('/')));
+      atomicWriteFile(destPath, file.bytes);
+    }
+
+    const diskVerified = verifyBotFilesOnDisk(
+      payloadDir,
+      dshHome,
+      preparedFiles.map((f) => ({ relPath: f.relPath, sha256: f.sha256 })),
+    );
+    const verifiedDigest = computeBotStateDigest(botId, botHomeRel, diskVerified);
+    if (!sha256EqualHex(verifiedDigest, contentDigest)) {
+      throw new SandboxPluginError(422, 'VERIFICATION_FAILED', 'Staged bot state contentDigest mismatch');
+    }
+
+    const receipt = {
+      ok: true,
+      verified: true,
+      staged: true,
+      operationId,
+      botId,
+      botHomeRel,
+      botHomeDir,
+      rootDigest: effectiveRootDigest,
+      contentDigest: verifiedDigest,
+      fileCount: diskVerified.length,
+    };
+
+    atomicWriteFile(
+      assertNoSymlinkUnder(dshHome, join(stagingDir, 'manifest.json')),
+      JSON.stringify(
+        {
+          specVersion: 1,
+          operationId,
+          botId,
+          botHomeRel,
+          botHomeDir,
+          rootDigest: effectiveRootDigest,
+          contentDigest: verifiedDigest,
+          ...(leaseEpoch !== undefined ? { leaseEpoch } : {}),
+          files: diskVerified,
+          createdAtMs: Date.now(),
+        },
+        null,
+        2,
+      ),
+    );
+    atomicWriteFile(
+      receiptPath,
+      JSON.stringify(
+        {
+          operationId,
+          botId,
+          botHomeRel,
+          rootDigest: effectiveRootDigest,
+          contentDigest: verifiedDigest,
+          staged: true,
+          activated: false,
+          receipt,
+          updatedAtMs: Date.now(),
+        },
+        null,
+        2,
+      ),
+    );
+
+    return receipt;
+  } catch (err) {
+    try {
+      rmSync(stagingDir, { recursive: true, force: true });
+    } catch {
+      // Best-effort cleanup
+    }
+    throw err;
+  }
+}
+
+/**
+ * Trusted internal bot state activation (`POST /_wisle/bots/state-activate`):
+ * Re-verifies staged bot files from disk, enforces monotonic `leaseEpoch`,
+ * atomically promotes files into `<dshHome>/<botHomeRel>`, updates durable fence,
+ * and cleans up staging.
+ */
+export function handleBotStateActivate({ dshHome, body }) {
+  const operationId = assertSafeId(body?.operationId, 'operationId');
+  const rootDigest = normalizeDigest(body?.rootDigest, 'rootDigest');
+  if (!rootDigest) {
+    throw new SandboxPluginError(400, 'VALIDATION_ERROR', 'rootDigest is required');
+  }
+  const leaseEpoch = Number(body?.leaseEpoch);
+  if (!Number.isInteger(leaseEpoch) || leaseEpoch < 0) {
+    throw new SandboxPluginError(400, 'VALIDATION_ERROR', 'leaseEpoch must be a non-negative integer');
+  }
+  const requestedBotId =
+    typeof body?.botId === 'string' && body.botId.trim()
+      ? assertSafeId(body.botId, 'botId')
+      : '';
+
+  const receiptPath = getBotReceiptPath(dshHome, operationId);
+  const existingReceipt = readJsonFileIfExists(receiptPath);
+  if (existingReceipt && existingReceipt.activated && existingReceipt.activationReceipt) {
+    if (!sha256EqualHex(existingReceipt.rootDigest, rootDigest)) {
+      throw new SandboxPluginError(
+        409,
+        'IDEMPOTENCY_DIGEST_MISMATCH',
+        `Bot state operationId ${operationId} already activated with different rootDigest`,
+      );
+    }
+    if (existingReceipt.leaseEpoch !== undefined && existingReceipt.leaseEpoch !== leaseEpoch) {
+      throw new SandboxPluginError(
+        409,
+        'STALE_LEASE_EPOCH',
+        `Bot state operationId ${operationId} already activated with leaseEpoch ${existingReceipt.leaseEpoch}`,
+      );
+    }
+    return {
+      ...existingReceipt.activationReceipt,
+      idempotentReplay: true,
+    };
+  }
+
+  const stagingDir = getBotStagingDir(dshHome, operationId);
+  const manifest = readJsonFileIfExists(
+    assertNoSymlinkUnder(dshHome, join(stagingDir, 'manifest.json')),
+  );
+  if (!manifest) {
+    throw new SandboxPluginError(
+      404,
+      'STAGING_NOT_FOUND',
+      `No staged bot state found for operationId ${operationId}`,
+    );
+  }
+  if (!sha256EqualHex(manifest.rootDigest, rootDigest)) {
+    throw new SandboxPluginError(
+      409,
+      'IDEMPOTENCY_DIGEST_MISMATCH',
+      `Staged bot state rootDigest mismatch for operationId ${operationId}`,
+    );
+  }
+  if (requestedBotId && manifest.botId !== requestedBotId) {
+    throw new SandboxPluginError(
+      409,
+      'IDEMPOTENCY_DIGEST_MISMATCH',
+      `Staged bot state botId mismatch for operationId ${operationId}`,
+    );
+  }
+
+  const fencePath = getBotFencePath(dshHome, manifest.botId);
+  const prevFence = readJsonFileIfExists(fencePath);
+  if (prevFence && typeof prevFence.leaseEpoch === 'number' && leaseEpoch < prevFence.leaseEpoch) {
+    throw new SandboxPluginError(
+      409,
+      'STALE_LEASE_EPOCH',
+      `Incoming leaseEpoch ${leaseEpoch} is older than active bot leaseEpoch ${prevFence.leaseEpoch}`,
+      { currentLeaseEpoch: prevFence.leaseEpoch },
+    );
+  }
+
+  const { normalizedRel: botHomeRel, targetDir: botHomeDir } = validateSafeBotHomeRel(
+    dshHome,
+    manifest.botHomeRel,
+    { createDir: false },
+  );
+  const payloadDir = assertNoSymlinkUnder(dshHome, join(stagingDir, 'payload'));
+  const expectedFiles = Array.isArray(manifest.files) ? manifest.files : [];
+  const preCheck = verifyBotFilesOnDisk(payloadDir, dshHome, expectedFiles);
+  const preDigest = computeBotStateDigest(manifest.botId, botHomeRel, preCheck);
+  if (!sha256EqualHex(preDigest, manifest.contentDigest)) {
+    throw new SandboxPluginError(
+      422,
+      'VERIFICATION_FAILED',
+      `Staged bot state files for operationId ${operationId} failed integrity verification`,
+    );
+  }
+
+  mkdirSync(botHomeDir, { recursive: true });
+  const backups = [];
+  const newlyCreated = [];
+  try {
+    for (const file of preCheck) {
+      const srcPath = assertNoSymlinkUnder(dshHome, join(payloadDir, ...file.relPath.split('/')));
+      const destPath = assertNoSymlinkUnder(dshHome, join(botHomeDir, ...file.relPath.split('/')));
+      if (existsSync(destPath)) {
+        const bakPath = `${destPath}.bak.${process.pid}.${randomUUID()}`;
+        copyFileSync(destPath, bakPath);
+        backups.push({ destPath, bakPath });
+      } else {
+        newlyCreated.push(destPath);
+      }
+      atomicMoveFile(srcPath, destPath);
+    }
+
+    const postCheck = verifyBotFilesOnDisk(botHomeDir, dshHome, preCheck);
+    const postDigest = computeBotStateDigest(manifest.botId, botHomeRel, postCheck);
+    if (!sha256EqualHex(postDigest, manifest.contentDigest)) {
+      throw new SandboxPluginError(
+        500,
+        'VERIFICATION_FAILED',
+        'Activated bot state files failed post-promotion integrity verification',
+      );
+    }
+
+    for (const { bakPath } of backups) {
+      try {
+        rmSync(bakPath, { force: true });
+      } catch {
+        // Ignore backup cleanup error
+      }
+    }
+
+    atomicWriteFile(
+      fencePath,
+      JSON.stringify(
+        {
+          botId: manifest.botId,
+          botHomeRel,
+          operationId,
+          leaseEpoch,
+          rootDigest,
+          contentDigest: manifest.contentDigest,
+          activatedAtMs: Date.now(),
+          updatedAtMs: Date.now(),
+        },
+        null,
+        2,
+      ),
+    );
+
+    rmSync(stagingDir, { recursive: true, force: true });
+
+    const activationReceipt = {
+      ok: true,
+      verified: true,
+      activated: true,
+      operationId,
+      botId: manifest.botId,
+      botHomeRel,
+      botHomeDir,
+      leaseEpoch,
+      rootDigest,
+      fileCount: postCheck.length,
+    };
+
+    atomicWriteFile(
+      receiptPath,
+      JSON.stringify(
+        {
+          ...(existingReceipt || {}),
+          operationId,
+          botId: manifest.botId,
+          botHomeRel,
+          rootDigest,
+          contentDigest: manifest.contentDigest,
+          staged: false,
+          activated: true,
+          leaseEpoch,
+          activationReceipt,
+          updatedAtMs: Date.now(),
+        },
+        null,
+        2,
+      ),
+    );
+
+    return activationReceipt;
+  } catch (err) {
+    for (const createdPath of newlyCreated) {
+      try {
+        rmSync(createdPath, { force: true });
+      } catch {
+        // Ignore rollback failure
+      }
+    }
+    for (const { destPath, bakPath } of backups) {
+      try {
+        if (existsSync(bakPath)) {
+          renameSync(bakPath, destPath);
+        }
+      } catch {
+        // Ignore rollback failure
+      }
+    }
+    throw err;
+  }
+}
+
+/**
+ * Trusted internal bot state export (`POST /_wisle/bots/state-export`):
+ * Reads latest whitelisted managed files under `<dshHome>/<botHomeRel>`,
+ * strictly excluding SQLite files, credentials, and host-projected configs,
+ * computes per-file SHA-256 and `botStateDigest`, and returns base64 payloads.
+ */
+export function handleBotStateExport({ dshHome, body }) {
+  const botId = assertSafeId(body?.botId, 'botId');
+  const { normalizedRel: botHomeRel, targetDir: botHomeDir } = validateSafeBotHomeRel(
+    dshHome,
+    body?.botHomeRel,
+    { createDir: false },
+  );
+  const operationId =
+    typeof body?.operationId === 'string' && body.operationId.trim()
+      ? assertSafeId(body.operationId, 'operationId')
+      : '';
+  const expectedLeaseEpoch =
+    body?.expectedLeaseEpoch === undefined || body?.expectedLeaseEpoch === null
+      ? undefined
+      : Number(body.expectedLeaseEpoch);
+  if (
+    expectedLeaseEpoch !== undefined &&
+    (!Number.isInteger(expectedLeaseEpoch) || expectedLeaseEpoch < 0)
+  ) {
+    throw new SandboxPluginError(
+      400,
+      'VALIDATION_ERROR',
+      'expectedLeaseEpoch must be a non-negative integer',
+    );
+  }
+
+  const fence = readJsonFileIfExists(getBotFencePath(dshHome, botId));
+  if (
+    expectedLeaseEpoch !== undefined &&
+    fence &&
+    typeof fence.leaseEpoch === 'number' &&
+    expectedLeaseEpoch < fence.leaseEpoch
+  ) {
+    throw new SandboxPluginError(
+      409,
+      'STALE_LEASE_EPOCH',
+      `expectedLeaseEpoch ${expectedLeaseEpoch} is older than active bot leaseEpoch ${fence.leaseEpoch}`,
+      { currentLeaseEpoch: fence.leaseEpoch },
+    );
+  }
+
+  if (!existsSync(botHomeDir)) {
+    throw new SandboxPluginError(
+      404,
+      'BOT_HOME_NOT_FOUND',
+      `Bot home directory not found at ${botHomeRel}`,
+    );
+  }
+
+  const collected = [];
+  let totalBytes = 0;
+  const stack = [botHomeDir];
+  while (stack.length > 0) {
+    const dir = stack.pop();
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      if (entry.isSymbolicLink() || entry.name.startsWith('.')) continue;
+      const fullPath = assertNoSymlinkUnder(dshHome, join(dir, entry.name));
+      const relPath = relative(botHomeDir, fullPath).split(sep).join('/');
+      if (entry.isDirectory()) {
+        if (
+          relPath === 'skills' ||
+          relPath.startsWith('skills/') ||
+          relPath === 'memory' ||
+          relPath === 'memory/journal' ||
+          relPath === 'reports' ||
+          relPath.startsWith('reports/') ||
+          relPath === 'decisions'
+        ) {
+          stack.push(fullPath);
+        }
+        continue;
+      }
+      if (!entry.isFile() || !isAllowedWhaleExportRelPath(relPath)) continue;
+
+      const bytes = readFileSync(fullPath);
+      if (bytes.byteLength > MAX_SINGLE_ATTACHMENT_BYTES) {
+        throw new SandboxPluginError(400, 'VALIDATION_ERROR', `Bot file ${relPath} exceeds single-file limit`);
+      }
+      totalBytes += bytes.byteLength;
+      if (totalBytes > MAX_TOTAL_ATTACHMENT_BYTES) {
+        throw new SandboxPluginError(400, 'VALIDATION_ERROR', 'Total exported bot files exceed limit');
+      }
+      const sha256 = sha256Hex(bytes);
+      collected.push({
+        relPath,
+        sha256,
+        bytes: bytes.byteLength,
+        contentBase64: bytes.toString('base64'),
+      });
+    }
+  }
+
+  collected.sort((a, b) => (a.relPath < b.relPath ? -1 : a.relPath > b.relPath ? 1 : 0));
+  const botStateDigest = computeBotStateDigest(
+    botId,
+    botHomeRel,
+    collected.map((f) => ({ relPath: f.relPath, sha256: f.sha256, bytes: f.bytes })),
+  );
+
+  return {
+    ok: true,
+    botId,
+    botHomeRel,
+    ...(operationId ? { operationId } : {}),
+    ...(fence && typeof fence.leaseEpoch === 'number' ? { leaseEpoch: fence.leaseEpoch } : {}),
+    botStateDigest,
+    fileCount: collected.length,
+    files: collected,
+  };
+}
+
+function sendErrorResponse(res, err, fallbackMessage) {
+  if (err instanceof SandboxPluginError) {
+    sendJson(res, err.status, {
+      ok: false,
+      code: err.code,
+      error: err.message,
+      ...(err.extra || {}),
+    });
+    return;
+  }
+  sendJson(res, 400, {
+    ok: false,
+    code: 'SANDBOX_OPERATION_FAILED',
+    error: err instanceof Error ? err.message : fallbackMessage,
+  });
 }
 
 async function runGit(cwd, args) {
@@ -153,6 +2709,8 @@ export async function apply(ctx) {
   const dshHome = process.env.DSH_HOME || '/home/wisle/.dsh';
   const workspaceRoot = join(dshHome, 'workspace');
   const configuredSpaceId = (process.env.WISLE_SPACE_ID || '').trim();
+  const configuredInternalToken = (process.env.WISLE_SANDBOX_INTERNAL_TOKEN || '').trim();
+  const allowInsecureInternalAuth = process.env.WISLE_ALLOW_INSECURE_INTERNAL_AUTH === '1';
 
   const [credMod, toolsMod, secretMod] = await Promise.all([
     import(readVendorModule(vendorDir, 'dsh-cloud/lib/cloud-credential-decorator.js')),
@@ -189,6 +2747,23 @@ export async function apply(ctx) {
       return ownerPeer;
     },
   });
+
+  function guardInternalRoute(req, res) {
+    const authResult = verifySandboxInternalAuth(req, {
+      internalToken: configuredInternalToken,
+      spaceId: configuredSpaceId,
+      allowInsecure: allowInsecureInternalAuth,
+    });
+    if (!authResult.ok) {
+      sendJson(res, authResult.status, {
+        ok: false,
+        code: authResult.code,
+        error: authResult.error,
+      });
+      return null;
+    }
+    return authResult;
+  }
 
   function readLiveWisleToolNames() {
     const toolsSvc = ctx.get('tools');
@@ -255,6 +2830,7 @@ export async function apply(ctx) {
         spaceId: bootstrapState.spaceId || configuredSpaceId,
         dshHome,
         uid: typeof process.getuid === 'function' ? process.getuid() : null,
+        internalAuthConfigured: Boolean(configuredInternalToken),
         bootstrapped: Boolean(bootstrapState.bootstrappedAt),
         bootstrappedAt: bootstrapState.bootstrappedAt,
         credActive: bootstrapState.credActive,
@@ -274,18 +2850,14 @@ export async function apply(ctx) {
         sendJson(res, 405, { ok: false, error: 'Method Not Allowed' });
         return;
       }
-
-      const headerSpaceId = String(req.headers['x-wisle-space-id'] || '').trim();
-      if (configuredSpaceId && headerSpaceId && headerSpaceId !== configuredSpaceId) {
-        sendJson(res, 403, { ok: false, error: 'Space ID mismatch' });
-        return;
-      }
+      const auth = guardInternalRoute(req, res);
+      if (!auth) return;
 
       let body;
       try {
         body = await readNodeRequestJson(req);
       } catch (err) {
-        sendJson(res, 400, { ok: false, error: err instanceof Error ? err.message : 'Invalid JSON' });
+        sendErrorResponse(res, err, 'Invalid JSON');
         return;
       }
 
@@ -295,7 +2867,7 @@ export async function apply(ctx) {
       const targetSpaceId =
         (typeof body?.spaceId === 'string' && body.spaceId.trim()) ||
         configuredSpaceId ||
-        headerSpaceId;
+        auth.headerSpaceId;
 
       if (!controlToken) {
         sendJson(res, 400, { ok: false, error: 'controlToken is required' });
@@ -306,7 +2878,7 @@ export async function apply(ctx) {
         return;
       }
       if (configuredSpaceId && targetSpaceId !== configuredSpaceId) {
-        sendJson(res, 403, { ok: false, error: 'Body spaceId does not match container WISLE_SPACE_ID' });
+        sendJson(res, 403, { ok: false, code: 'SPACE_ID_MISMATCH', error: 'Body spaceId does not match container WISLE_SPACE_ID' });
         return;
       }
 
@@ -364,6 +2936,257 @@ export async function apply(ctx) {
         toolCount: liveToolNames.length,
         toolNames: liveToolNames,
       });
+    },
+  });
+
+  const unregisterMaterialize = ctx.webServer.register({
+    kind: 'exact',
+    path: '/_wisle/sessions/materialize',
+    auth: 'anonymous',
+    async handler(req, res) {
+      if ((req.method || 'GET').toUpperCase() !== 'POST') {
+        sendJson(res, 405, { ok: false, error: 'Method Not Allowed' });
+        return;
+      }
+      const auth = guardInternalRoute(req, res);
+      if (!auth) return;
+
+      let body;
+      try {
+        body = await readNodeRequestJson(req, MAX_MATERIALIZE_BODY_BYTES);
+      } catch (err) {
+        sendErrorResponse(res, err, 'Invalid JSON');
+        return;
+      }
+
+      try {
+        const result = await handleMaterializeSession({
+          dshHome,
+          workspaceRoot,
+          configuredSpaceId,
+          sessionQuery: ctx.get('sessionQuery'),
+          body,
+        });
+        sendJson(res, 200, result);
+      } catch (err) {
+        sendErrorResponse(res, err, 'Session materialization failed');
+      }
+    },
+  });
+
+  const unregisterExportActive = ctx.webServer.register({
+    kind: 'exact',
+    path: '/_wisle/sessions/export-active',
+    auth: 'anonymous',
+    async handler(req, res) {
+      if ((req.method || 'GET').toUpperCase() !== 'POST') {
+        sendJson(res, 405, { ok: false, error: 'Method Not Allowed' });
+        return;
+      }
+      const auth = guardInternalRoute(req, res);
+      if (!auth) return;
+
+      let body;
+      try {
+        body = await readNodeRequestJson(req);
+      } catch (err) {
+        sendErrorResponse(res, err, 'Invalid JSON');
+        return;
+      }
+
+      try {
+        const result = await handleExportActiveSession({
+          dshHome,
+          sessionQuery: ctx.get('sessionQuery'),
+          body,
+        });
+        sendJson(res, 200, result);
+      } catch (err) {
+        sendErrorResponse(res, err, 'Active session export failed');
+      }
+    },
+  });
+
+  const unregisterActivate = ctx.webServer.register({
+    kind: 'exact',
+    path: '/_wisle/sessions/activate',
+    auth: 'anonymous',
+    async handler(req, res) {
+      if ((req.method || 'GET').toUpperCase() !== 'POST') {
+        sendJson(res, 405, { ok: false, error: 'Method Not Allowed' });
+        return;
+      }
+      const auth = guardInternalRoute(req, res);
+      if (!auth) return;
+
+      let body;
+      try {
+        body = await readNodeRequestJson(req);
+      } catch (err) {
+        sendErrorResponse(res, err, 'Invalid JSON');
+        return;
+      }
+
+      try {
+        const result = await handleActivateSession({
+          dshHome,
+          sessionQuery: ctx.get('sessionQuery'),
+          body,
+        });
+        sendJson(res, 200, result);
+      } catch (err) {
+        sendErrorResponse(res, err, 'Session activation failed');
+      }
+    },
+  });
+
+  const unregisterDiscard = ctx.webServer.register({
+    kind: 'exact',
+    path: '/_wisle/sessions/discard',
+    auth: 'anonymous',
+    async handler(req, res) {
+      if ((req.method || 'GET').toUpperCase() !== 'POST') {
+        sendJson(res, 405, { ok: false, error: 'Method Not Allowed' });
+        return;
+      }
+      const auth = guardInternalRoute(req, res);
+      if (!auth) return;
+
+      let body;
+      try {
+        body = await readNodeRequestJson(req);
+      } catch (err) {
+        sendErrorResponse(res, err, 'Invalid JSON');
+        return;
+      }
+
+      try {
+        const result = handleDiscardStaging({ dshHome, body });
+        sendJson(res, 200, result);
+      } catch (err) {
+        sendErrorResponse(res, err, 'Session staging discard failed');
+      }
+    },
+  });
+
+  const unregisterBotWakeRun = ctx.webServer.register({
+    kind: 'exact',
+    path: '/_wisle/bots/wake-run',
+    auth: 'anonymous',
+    async handler(req, res) {
+      if ((req.method || 'GET').toUpperCase() !== 'POST') {
+        sendJson(res, 405, { ok: false, error: 'Method Not Allowed' });
+        return;
+      }
+      const auth = guardInternalRoute(req, res);
+      if (!auth) return;
+
+      let body;
+      try {
+        body = await readNodeRequestJson(req);
+      } catch (err) {
+        sendErrorResponse(res, err, 'Invalid JSON');
+        return;
+      }
+
+      try {
+        const result = await handleBotWakeRun({
+          dshHome,
+          configuredSpaceId,
+          wakeRunner: ctx.get('wisleWakeRunner'),
+          body,
+        });
+        sendJson(res, 200, result);
+      } catch (err) {
+        sendErrorResponse(res, err, 'Bot wake execution failed');
+      }
+    },
+  });
+
+  const unregisterBotStateStage = ctx.webServer.register({
+    kind: 'exact',
+    path: '/_wisle/bots/state-stage',
+    auth: 'anonymous',
+    async handler(req, res) {
+      if ((req.method || 'GET').toUpperCase() !== 'POST') {
+        sendJson(res, 405, { ok: false, error: 'Method Not Allowed' });
+        return;
+      }
+      const auth = guardInternalRoute(req, res);
+      if (!auth) return;
+
+      let body;
+      try {
+        body = await readNodeRequestJson(req, MAX_MATERIALIZE_BODY_BYTES);
+      } catch (err) {
+        sendErrorResponse(res, err, 'Invalid JSON');
+        return;
+      }
+
+      try {
+        const result = handleBotStateStage({ dshHome, body });
+        sendJson(res, 200, result);
+      } catch (err) {
+        sendErrorResponse(res, err, 'Bot state staging failed');
+      }
+    },
+  });
+
+  const unregisterBotStateActivate = ctx.webServer.register({
+    kind: 'exact',
+    path: '/_wisle/bots/state-activate',
+    auth: 'anonymous',
+    async handler(req, res) {
+      if ((req.method || 'GET').toUpperCase() !== 'POST') {
+        sendJson(res, 405, { ok: false, error: 'Method Not Allowed' });
+        return;
+      }
+      const auth = guardInternalRoute(req, res);
+      if (!auth) return;
+
+      let body;
+      try {
+        body = await readNodeRequestJson(req);
+      } catch (err) {
+        sendErrorResponse(res, err, 'Invalid JSON');
+        return;
+      }
+
+      try {
+        const result = handleBotStateActivate({ dshHome, body });
+        sendJson(res, 200, result);
+      } catch (err) {
+        sendErrorResponse(res, err, 'Bot state activation failed');
+      }
+    },
+  });
+
+  const unregisterBotStateExport = ctx.webServer.register({
+    kind: 'exact',
+    path: '/_wisle/bots/state-export',
+    auth: 'anonymous',
+    async handler(req, res) {
+      if ((req.method || 'GET').toUpperCase() !== 'POST') {
+        sendJson(res, 405, { ok: false, error: 'Method Not Allowed' });
+        return;
+      }
+      const auth = guardInternalRoute(req, res);
+      if (!auth) return;
+
+      let body;
+      try {
+        body = await readNodeRequestJson(req);
+      } catch (err) {
+        sendErrorResponse(res, err, 'Invalid JSON');
+        return;
+      }
+
+      try {
+        const result = handleBotStateExport({ dshHome, body });
+        sendJson(res, 200, result);
+      } catch (err) {
+        sendErrorResponse(res, err, 'Bot state export failed');
+      }
     },
   });
 
@@ -441,6 +3264,14 @@ export async function apply(ctx) {
     await Promise.allSettled([
       Promise.resolve(unregisterWorkspaceList()),
       Promise.resolve(unregisterGitRpc()),
+      Promise.resolve(unregisterBotStateExport()),
+      Promise.resolve(unregisterBotStateActivate()),
+      Promise.resolve(unregisterBotStateStage()),
+      Promise.resolve(unregisterBotWakeRun()),
+      Promise.resolve(unregisterDiscard()),
+      Promise.resolve(unregisterActivate()),
+      Promise.resolve(unregisterExportActive()),
+      Promise.resolve(unregisterMaterialize()),
       Promise.resolve(unregisterBootstrap()),
       Promise.resolve(unregisterHealthz()),
       Promise.resolve(unregisterAuth()),

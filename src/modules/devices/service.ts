@@ -1,6 +1,6 @@
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import type { IncomingMessage } from 'node:http';
-import { desc, eq } from 'drizzle-orm';
+import { and, desc, eq, inArray, isNull } from 'drizzle-orm';
 import type { WebSocket } from 'ws';
 import { z } from 'zod';
 import type { WisleCloudConfig } from '../../config.js';
@@ -10,7 +10,12 @@ import { AppError } from '../../shared/errors.js';
 import { sha256Hex } from '../auth/crypto.js';
 import { IdentityService, newId } from '../identity/service.js';
 import type { AdminAuditTx } from '../admin/audit.js';
-import { DeviceTunnelRegistry, type ActiveRpcInfo, type RpcStreamFrame } from './registry.js';
+import {
+  DeviceTunnelRegistry,
+  type ActiveRpcInfo,
+  type DeviceTunnelRegistryOptions,
+  type RpcStreamFrame,
+} from './registry.js';
 import {
   assertDeviceVersionGate,
   resolveDeviceMethodTier,
@@ -22,6 +27,7 @@ export type ServerDeviceStatus = 'online_idle' | 'busy' | 'paired_offline' | 're
 export interface PublicDeviceView {
   deviceId: string;
   spaceId: string;
+  spaceName?: string | null;
   ownerUserId: string;
   serverId: string;
   name: string;
@@ -37,6 +43,18 @@ export interface PublicDeviceView {
   revokedAtMs: number | null;
   tombstoneReason: string | null;
   createdAtMs: number;
+}
+
+export interface DeviceRevokedEvent {
+  deviceId: string;
+  spaceId: string;
+  ownerUserId: string;
+  revokedAtMs: number;
+  reason: string;
+}
+
+export interface DevicesServiceHooks {
+  onDeviceRevoked?: (event: DeviceRevokedEvent) => void;
 }
 
 export interface AdminDeviceView extends PublicDeviceView {
@@ -96,14 +114,28 @@ const TunnelFrameSchema = z.discriminatedUnion('type', [
   }),
 ]);
 
+export interface DevicesServiceOptions {
+  registryOptions?: DeviceTunnelRegistryOptions;
+}
+
 export class DevicesService {
-  readonly registry = new DeviceTunnelRegistry();
+  readonly registry: DeviceTunnelRegistry;
+  private readonly now: () => number;
+  private hooks: DevicesServiceHooks = {};
 
   constructor(
     private readonly config: WisleCloudConfig,
     private readonly db: SqliteDb,
     private readonly identity: IdentityService,
-  ) {}
+    options: DevicesServiceOptions = {},
+  ) {
+    this.now = options.registryOptions?.now ?? (() => Date.now());
+    this.registry = new DeviceTunnelRegistry(options.registryOptions);
+  }
+
+  setHooks(hooks: DevicesServiceHooks): void {
+    this.hooks = { ...this.hooks, ...hooks };
+  }
 
   private toPublicView(row: typeof devices.$inferSelect): PublicDeviceView {
     let status: ServerDeviceStatus;
@@ -195,6 +227,7 @@ export class DevicesService {
         })
         .where(eq(devices.id, deviceId))
         .run();
+      this.registry.closeForReregister(deviceId, 'DEVICE_REREGISTERED');
     } else {
       this.db
         .insert(devices)
@@ -227,10 +260,52 @@ export class DevicesService {
     };
   }
 
-  listDevices(actorUserId: string, spaceId: string): PublicDeviceView[] {
-    this.identity.resolveExecutionContext(actorUserId, spaceId);
-    const rows = this.db.select().from(devices).where(eq(devices.spaceId, spaceId)).all();
-    return rows.map((r) => this.toPublicView(r));
+  listDevices(
+    actorUserId: string,
+    spaceId: string,
+    opts: { includeRevoked?: boolean } = {},
+  ): PublicDeviceView[] {
+    const ctx = this.identity.resolveExecutionContext(actorUserId, spaceId);
+    const includeRevoked = opts.includeRevoked ?? true;
+    const whereClause = includeRevoked
+      ? eq(devices.spaceId, spaceId)
+      : and(eq(devices.spaceId, spaceId), isNull(devices.revokedAtMs));
+    const rows = this.db
+      .select()
+      .from(devices)
+      .where(whereClause)
+      .orderBy(desc(devices.createdAtMs), desc(devices.id))
+      .all();
+    return rows.map((r) => ({
+      ...this.toPublicView(r),
+      spaceName: ctx.space.name,
+    }));
+  }
+
+  listAllUserDevices(
+    actorUserId: string,
+    opts: { includeRevoked?: boolean } = {},
+  ): PublicDeviceView[] {
+    const userSpaces = this.identity.listUserSpaces(actorUserId);
+    if (userSpaces.length === 0) {
+      return [];
+    }
+    const spaceNameById = new Map(userSpaces.map((s) => [s.id, s.name]));
+    const spaceIds = [...spaceNameById.keys()];
+    const includeRevoked = opts.includeRevoked ?? true;
+    const whereClause = includeRevoked
+      ? inArray(devices.spaceId, spaceIds)
+      : and(inArray(devices.spaceId, spaceIds), isNull(devices.revokedAtMs));
+    const rows = this.db
+      .select()
+      .from(devices)
+      .where(whereClause)
+      .orderBy(desc(devices.createdAtMs), desc(devices.id))
+      .all();
+    return rows.map((r) => ({
+      ...this.toPublicView(r),
+      spaceName: spaceNameById.get(r.spaceId) ?? null,
+    }));
   }
 
   getDevice(actorUserId: string, deviceId: string): PublicDeviceView {
@@ -280,7 +355,19 @@ export class DevicesService {
     }
 
     this.registry.closeForRevoke(deviceId, 'DEVICE_REVOKED');
-    return this.toPublicView(this.db.select().from(devices).where(eq(devices.id, deviceId)).get()!);
+    const updated = this.db.select().from(devices).where(eq(devices.id, deviceId)).get()!;
+    try {
+      this.hooks.onDeviceRevoked?.({
+        deviceId: updated.id,
+        spaceId: updated.spaceId,
+        ownerUserId: updated.ownerUserId,
+        revokedAtMs: updated.revokedAtMs ?? now,
+        reason,
+      });
+    } catch {
+      // Ignore hook errors during revoke
+    }
+    return this.toPublicView(updated);
   }
 
   adminListDevices(
@@ -433,6 +520,17 @@ export class DevicesService {
     );
 
     this.registry.closeForRevoke(deviceId, 'DEVICE_REVOKED');
+    try {
+      this.hooks.onDeviceRevoked?.({
+        deviceId: outcome.device.deviceId,
+        spaceId: outcome.device.spaceId,
+        ownerUserId: outcome.device.ownerUserId,
+        revokedAtMs: outcome.device.revokedAtMs ?? Date.now(),
+        reason: cleanReason,
+      });
+    } catch {
+      // Ignore hook errors during admin revoke
+    }
     return outcome;
   }
 
@@ -626,7 +724,7 @@ export class DevicesService {
         clearTimeout(handshakeTimer);
         authenticatedDeviceId = row.id;
 
-        const now = Date.now();
+        const now = this.now();
         const sealIntact = hello.sealIntact ?? true;
         const trustMode: DeviceTrustMode = sealIntact ? (hello.trustMode ?? 'enforce') : 'enforce';
 
@@ -656,15 +754,17 @@ export class DevicesService {
           activeJobs: 0,
         });
 
+        const ownerUser = this.identity.getUserById(row.ownerUserId);
         socket.send(
           JSON.stringify({
             type: 'device.hello_ack',
             deviceId: row.id,
             spaceId: row.spaceId,
             serverId: this.config.serverId,
-            heartbeatIntervalMs: 30_000,
-            heartbeatTimeoutMs: 90_000,
+            heartbeatIntervalMs: this.registry.getHeartbeatIntervalMs(),
+            heartbeatTimeoutMs: this.registry.getHeartbeatTimeoutMs(),
             serverTimeMs: now,
+            userProfileUpdatedAtMs: ownerUser?.updatedAtMs ?? null,
           }),
         );
         return;
@@ -675,21 +775,30 @@ export class DevicesService {
       const frame = frameRes.data;
 
       if (frame.type === 'device.ping') {
-        this.registry.updateHeartbeat(authenticatedDeviceId, frame.activeJobs ?? 0);
+        if (this.registry.getConnection(authenticatedDeviceId)?.socket !== socket) return;
+        const now = this.now();
+        this.registry.updateHeartbeat(authenticatedDeviceId, frame.activeJobs ?? 0, now);
         this.db
           .update(devices)
-          .set({ lastSeenAtMs: Date.now() })
+          .set({ lastSeenAtMs: now })
           .where(eq(devices.id, authenticatedDeviceId))
           .run();
         socket.send(
           JSON.stringify({
             type: 'device.pong',
             seq: frame.seq ?? 0,
-            tsMs: Date.now(),
+            tsMs: now,
           }),
         );
       } else if (frame.type === 'device.pong') {
-        this.registry.updateHeartbeat(authenticatedDeviceId, frame.activeJobs ?? 0);
+        if (this.registry.getConnection(authenticatedDeviceId)?.socket !== socket) return;
+        const now = this.now();
+        this.registry.updateHeartbeat(authenticatedDeviceId, frame.activeJobs ?? 0, now);
+        this.db
+          .update(devices)
+          .set({ lastSeenAtMs: now })
+          .where(eq(devices.id, authenticatedDeviceId))
+          .run();
       } else if (frame.type === 'device.trust_state') {
         const effectiveMode = frame.sealIntact ? frame.trustMode : 'enforce';
         this.registry.updateTrustState(authenticatedDeviceId, effectiveMode, frame.sealIntact);

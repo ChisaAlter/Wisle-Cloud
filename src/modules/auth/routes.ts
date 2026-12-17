@@ -1,13 +1,20 @@
 import { randomBytes } from 'node:crypto';
-import { existsSync, mkdirSync, readdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, realpathSync } from 'node:fs';
+import { mkdir, readFile, unlink, writeFile } from 'node:fs/promises';
 import { extname, resolve, sep } from 'node:path';
 import { Hono, type Context, type MiddlewareHandler } from 'hono';
 import { z } from 'zod';
 import type { WisleCloudConfig } from '../../config.js';
 import { AppError } from '../../shared/errors.js';
-import { okJson, parseJsonBody, type AppEnv, type AuthProvenance } from '../../shared/http.js';
+import {
+  okJson,
+  parseJsonBody,
+  readBodyWithLimit,
+  type AppEnv,
+  type AuthProvenance,
+} from '../../shared/http.js';
 import { isAllowlistedAdminSession, isRunnerSessionId } from '../admin/auth.js';
-import { IdentityService, toUserSummary } from '../identity/service.js';
+import { IdentityService, toUserSummary, type UserSummary } from '../identity/service.js';
 import {
   resolveExternalRequestOrigin,
   type ExternalOAuthService,
@@ -21,6 +28,9 @@ import {
 } from './service.js';
 
 const AVATAR_MAX_BYTES = 1_048_576;
+const AVATAR_MULTIPART_MAX_BYTES = 1_572_864; // 1.5 MiB
+const AVATAR_JSON_MAX_BYTES = 2_097_152; // 2 MiB
+const AVATAR_URL_PREFIX = '/api/v1/auth/avatars/';
 const SAFE_AVATAR_NAME_RE = /^[a-zA-Z0-9_-]+\.(png|jpg|jpeg|webp)$/;
 
 const UpdateMeSchema = z.object({
@@ -60,18 +70,24 @@ function detectAvatarFormat(bytes: Buffer): { ext: 'png' | 'jpg' | 'webp'; mime:
   return null;
 }
 
-function removeUserAvatarFiles(avatarRoot: string, userId: string): void {
+async function deleteAvatarByUrl(
+  avatarRoot: string,
+  avatarUrl: string | null | undefined,
+): Promise<void> {
+  if (!avatarUrl || !avatarUrl.startsWith(AVATAR_URL_PREFIX)) return;
+  const filename = avatarUrl.slice(AVATAR_URL_PREFIX.length);
+  if (!SAFE_AVATAR_NAME_RE.test(filename)) return;
   if (!existsSync(avatarRoot)) return;
-  const rootPrefix = `${resolve(avatarRoot)}${sep}`;
-  for (const entry of readdirSync(avatarRoot)) {
-    if (!entry.startsWith(`${userId}_`)) continue;
-    const candidate = resolve(avatarRoot, entry);
-    if (!candidate.startsWith(rootPrefix)) continue;
-    try {
-      unlinkSync(candidate);
-    } catch {
-      // ignore locked/already-deleted file
-    }
+  const resolvedRoot = realpathSync(resolve(avatarRoot));
+  const rootPrefix = resolvedRoot.endsWith(sep) ? resolvedRoot : `${resolvedRoot}${sep}`;
+  const candidate = resolve(resolvedRoot, filename);
+  if (!candidate.startsWith(rootPrefix) || !existsSync(candidate)) return;
+  try {
+    const realCandidate = realpathSync(candidate);
+    if (!realCandidate.startsWith(rootPrefix)) return;
+    await unlink(realCandidate);
+  } catch {
+    // ignore already-deleted or locked file
   }
 }
 
@@ -483,12 +499,17 @@ export function createBrowserAuthRoutes(
   return router;
 }
 
+export interface AuthRouteHooks {
+  onUserProfileUpdated?: (user: UserSummary) => void;
+}
+
 export function createAuthRoutes(
   authService: AuthService,
   identityService: IdentityService,
   requireAuth: MiddlewareHandler<AppEnv>,
   externalOAuthService?: ExternalOAuthService,
   config?: WisleCloudConfig,
+  hooks?: AuthRouteHooks,
 ): Hono<AppEnv> {
   const router = new Hono<AppEnv>();
 
@@ -587,7 +608,12 @@ export function createAuthRoutes(
         requestOrigin: origin,
       });
     } catch (err) {
-      if (accept.includes('text/html') && !wantsJson && err instanceof AppError && err.status === 403) {
+      if (
+        accept.includes('text/html') &&
+        !wantsJson &&
+        err instanceof AppError &&
+        (err.status === 403 || err.status === 409)
+      ) {
         c.header('Cache-Control', 'no-store');
         c.header('Pragma', 'no-cache');
         c.header('X-Frame-Options', 'DENY');
@@ -596,9 +622,11 @@ export function createAuthRoutes(
           'Content-Security-Policy',
           "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'",
         );
+        const title = err.status === 409 ? '账号邮箱冲突' : '授权被拒绝';
+        const heading = err.status === 409 ? '无法自动合并外部登录账号' : '联邦节点授权被拒绝';
         return c.html(
-          `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8" /><title>授权被拒绝</title></head><body><h1>联邦节点授权被拒绝</h1><p>${escapeHtml(err.message)}</p></body></html>`,
-          403,
+          `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8" /><title>${title}</title></head><body><h1>${heading}</h1><p>${escapeHtml(err.message)}</p></body></html>`,
+          err.status as 403 | 409,
         );
       }
       throw err;
@@ -733,10 +761,20 @@ export function createAuthRoutes(
     }
     const spacesList = identityService.listUserSpaces(auth.actorUserId);
     const activeSpace = spacesList.find((s) => s.id === auth.activeSpaceId) ?? spacesList[0] ?? null;
+    const externalIdentitiesList = identityService
+      .listUserExternalIdentities(auth.actorUserId)
+      .map((row) => ({
+        id: row.id,
+        providerId: row.providerId,
+        email: row.email,
+        emailVerified: row.emailVerified,
+        createdAtMs: row.createdAtMs,
+      }));
     return okJson(c, {
       user: toUserSummary(user),
       activeSpace,
       spaces: spacesList,
+      externalIdentities: externalIdentitiesList,
       isAdmin:
         auth.sessionKind === 'user' &&
         !isRunnerSessionId(auth.sessionId) &&
@@ -749,10 +787,16 @@ export function createAuthRoutes(
   router.patch('/auth/me', requireAuth, async (c) => {
     const auth = c.get('auth');
     const body = await parseJsonBody(c, UpdateMeSchema);
-    if (body.avatarUrl === null) {
-      removeUserAvatarFiles(avatarRoot, auth.actorUserId);
-    }
+    const previousAvatarUrl = identityService.getUserById(auth.actorUserId)?.avatarUrl ?? null;
     const user = identityService.updateUserProfile(auth.actorUserId, body);
+    if (body.avatarUrl === null && previousAvatarUrl) {
+      await deleteAvatarByUrl(avatarRoot, previousAvatarUrl);
+    }
+    try {
+      hooks?.onUserProfileUpdated?.(user);
+    } catch {
+      // Never fail profile update if push notification fails
+    }
     const spacesList = identityService.listUserSpaces(auth.actorUserId);
     return okJson(c, { user, spaces: spacesList });
   });
@@ -762,15 +806,34 @@ export function createAuthRoutes(
     let bytes: Buffer | null = null;
     const contentType = c.req.header('content-type') || '';
 
-    if (contentType.includes('multipart/form-data')) {
-      const form = await c.req.formData().catch(() => null);
+    if (contentType.toLowerCase().includes('multipart/form-data')) {
+      const rawBody = await readBodyWithLimit(
+        c.req.raw,
+        AVATAR_MULTIPART_MAX_BYTES,
+        'Avatar upload',
+      );
+      const form = await new Response(new Uint8Array(rawBody), {
+        headers: { 'content-type': contentType },
+      })
+        .formData()
+        .catch(() => null);
       const fileEntry = form?.get('file') ?? form?.get('avatar');
       if (fileEntry && typeof fileEntry === 'object' && 'arrayBuffer' in fileEntry) {
         const ab = await fileEntry.arrayBuffer();
         bytes = Buffer.from(ab);
       }
     } else {
-      const json = await c.req.json().catch(() => null);
+      const rawBody = await readBodyWithLimit(
+        c.req.raw,
+        AVATAR_JSON_MAX_BYTES,
+        'Avatar upload',
+      );
+      let json: unknown = null;
+      try {
+        json = JSON.parse(rawBody.toString('utf8'));
+      } catch {
+        json = null;
+      }
       const raw =
         json && typeof json === 'object'
           ? (typeof (json as { dataUrl?: unknown }).dataUrl === 'string'
@@ -780,10 +843,10 @@ export function createAuthRoutes(
                 : '')
           : '';
       if (raw) {
-        if (raw.length > 2_000_000) {
+        if (raw.length > AVATAR_JSON_MAX_BYTES) {
           throw new AppError({
             code: 'VALIDATION_ERROR',
-            status: 400,
+            status: 413,
             message: 'Avatar payload too large',
           });
         }
@@ -817,34 +880,68 @@ export function createAuthRoutes(
       });
     }
 
-    mkdirSync(avatarRoot, { recursive: true });
-    removeUserAvatarFiles(avatarRoot, auth.actorUserId);
-    const filename = `${auth.actorUserId}_${randomBytes(6).toString('hex')}.${fmt.ext}`;
+    const previousAvatarUrl = identityService.getUserById(auth.actorUserId)?.avatarUrl ?? null;
+    await mkdir(avatarRoot, { recursive: true });
+    const filename = `${auth.actorUserId}_${randomBytes(12).toString('hex')}.${fmt.ext}`;
     const targetPath = resolve(avatarRoot, filename);
-    writeFileSync(targetPath, bytes);
+    await writeFile(targetPath, bytes);
 
-    const avatarUrl = `/api/v1/auth/avatars/${filename}`;
-    const user = identityService.updateUserProfile(auth.actorUserId, { avatarUrl });
+    const avatarUrl = `${AVATAR_URL_PREFIX}${filename}`;
+    let user: UserSummary;
+    try {
+      user = identityService.updateUserProfile(auth.actorUserId, { avatarUrl });
+    } catch (err) {
+      await unlink(targetPath).catch(() => {});
+      throw err;
+    }
+
+    if (previousAvatarUrl && previousAvatarUrl !== avatarUrl) {
+      await deleteAvatarByUrl(avatarRoot, previousAvatarUrl);
+    }
+
+    try {
+      hooks?.onUserProfileUpdated?.(user);
+    } catch {
+      // Never fail avatar upload if push notification fails
+    }
+
     return okJson(c, { user, avatarUrl }, 201);
   });
 
-  router.get('/auth/avatars/:filename', (c) => {
+  router.get('/auth/avatars/:filename', async (c) => {
     const filename = c.req.param('filename');
-    if (!SAFE_AVATAR_NAME_RE.test(filename)) {
+    if (!SAFE_AVATAR_NAME_RE.test(filename) || !existsSync(avatarRoot)) {
       return c.json({ ok: false, error: { code: 'AVATAR_NOT_FOUND', message: 'Avatar not found' } }, 404);
     }
-    const targetPath = resolve(avatarRoot, filename);
-    const rootPrefix = `${resolve(avatarRoot)}${sep}`;
+    const resolvedRoot = realpathSync(resolve(avatarRoot));
+    const rootPrefix = resolvedRoot.endsWith(sep) ? resolvedRoot : `${resolvedRoot}${sep}`;
+    const targetPath = resolve(resolvedRoot, filename);
     if (!targetPath.startsWith(rootPrefix) || !existsSync(targetPath)) {
       return c.json({ ok: false, error: { code: 'AVATAR_NOT_FOUND', message: 'Avatar not found' } }, 404);
     }
-    const data = readFileSync(targetPath);
-    return new Response(data, {
+    let realTarget: string;
+    try {
+      realTarget = realpathSync(targetPath);
+    } catch {
+      return c.json({ ok: false, error: { code: 'AVATAR_NOT_FOUND', message: 'Avatar not found' } }, 404);
+    }
+    if (!realTarget.startsWith(rootPrefix)) {
+      return c.json({ ok: false, error: { code: 'AVATAR_NOT_FOUND', message: 'Avatar not found' } }, 404);
+    }
+    let data: Buffer;
+    try {
+      data = await readFile(realTarget);
+    } catch {
+      return c.json({ ok: false, error: { code: 'AVATAR_NOT_FOUND', message: 'Avatar not found' } }, 404);
+    }
+    return new Response(new Uint8Array(data), {
       status: 200,
       headers: {
         'Content-Type': avatarMimeFromFilename(filename),
         'Cache-Control': 'public, max-age=31536000, immutable',
         'X-Content-Type-Options': 'nosniff',
+        'Cross-Origin-Resource-Policy': 'cross-origin',
+        'Access-Control-Allow-Origin': '*',
       },
     });
   });
@@ -852,20 +949,36 @@ export function createAuthRoutes(
   router.post('/auth/password', requireAuth, async (c) => {
     const auth = c.get('auth');
     const body = await parseJsonBody(c, ChangePasswordSchema);
-    await authService.changePassword(auth.actorUserId, body);
-    return okJson(c, { changed: true });
+    const { revokedOtherSessions } = await authService.changePassword(
+      auth.actorUserId,
+      body,
+      auth.sessionId,
+    );
+    return okJson(c, { changed: true, revokedOtherSessions });
+  });
+
+  router.get('/auth/sessions', requireAuth, (c) => {
+    const auth = c.get('auth');
+    const items = authService.listUserSessions(auth.actorUserId, auth.sessionId);
+    return okJson(c, { items });
+  });
+
+  router.delete('/auth/sessions/:id', requireAuth, async (c) => {
+    const auth = c.get('auth');
+    const result = await authService.revokeUserSession(auth.actorUserId, c.req.param('id'));
+    return okJson(c, result);
+  });
+
+  router.post('/auth/logout-all', requireAuth, async (c) => {
+    const auth = c.get('auth');
+    const revokedOtherSessions = await authService.revokeOtherUserSessions(
+      auth.actorUserId,
+      auth.sessionId,
+    );
+    return okJson(c, { revokedOtherSessions, revokedCount: revokedOtherSessions });
   });
 
   router.post('/auth/logout', async (c) => {
-    const token = extractBearerToken(c.req.header('authorization'));
-    if (!token) {
-      throw new AppError({
-        code: 'AUTH_INVALID_CREDENTIALS',
-        status: 401,
-        message: 'Missing Authorization Bearer token',
-      });
-    }
-    const verified = await authService.verifyLogoutBearerToken(token);
     const rawText = await c.req.text();
     let parsedRaw: unknown = {};
     if (rawText.trim()) {
@@ -880,8 +993,42 @@ export function createAuthRoutes(
       }
     }
     const body = LogoutSchema.parse(parsedRaw);
-    await authService.logout(verified.sessionId, body.refreshToken, verified.actorUserId);
-    return okJson(c, { loggedOut: true });
+
+    const token = extractBearerToken(c.req.header('authorization'));
+    if (token) {
+      try {
+        const verified = await authService.verifyLogoutBearerToken(token);
+        await authService.logout(verified.sessionId, body.refreshToken, verified.actorUserId);
+        return okJson(c, { loggedOut: true });
+      } catch (err) {
+        if (
+          err instanceof AppError &&
+          err.code === 'AUTH_TOKEN_EXPIRED' &&
+          body.refreshToken
+        ) {
+          const refVerified = authService.verifyLogoutRefreshToken(body.refreshToken);
+          await authService.logout(
+            refVerified.sessionId,
+            body.refreshToken,
+            refVerified.actorUserId,
+          );
+          return okJson(c, { loggedOut: true });
+        }
+        throw err;
+      }
+    }
+
+    if (body.refreshToken) {
+      const refVerified = authService.verifyLogoutRefreshToken(body.refreshToken);
+      await authService.logout(refVerified.sessionId, body.refreshToken, refVerified.actorUserId);
+      return okJson(c, { loggedOut: true });
+    }
+
+    throw new AppError({
+      code: 'AUTH_INVALID_CREDENTIALS',
+      status: 401,
+      message: 'Missing Authorization Bearer token',
+    });
   });
 
   return router;

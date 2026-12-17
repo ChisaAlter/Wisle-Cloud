@@ -298,6 +298,77 @@ function findOrCreateRunnerSession(payload) {
   return { record, created: true };
 }
 
+function materializeRunnerSession(payload) {
+  const input = payload && typeof payload === 'object' ? payload : {};
+  const sessionId = typeof input.sessionId === 'string' ? input.sessionId.trim() : '';
+  if (!sessionId) {
+    throw new Error('sessionId is required');
+  }
+  const now = Date.now();
+  const createdAt = typeof input.createdAtMs === 'number' && Number.isFinite(input.createdAtMs) ? input.createdAtMs : now;
+  const updatedAt = typeof input.updatedAtMs === 'number' && Number.isFinite(input.updatedAtMs) ? input.updatedAtMs : createdAt;
+  const rawEvents = Array.isArray(input.events) ? input.events : [];
+  const normalizedEvents = rawEvents
+    .filter((e) => e && typeof e === 'object' && typeof e.type === 'string')
+    .map((e, idx) => ({
+      seq: typeof e.seq === 'number' && Number.isFinite(e.seq) ? e.seq : idx,
+      type: e.type,
+      time: typeof e.time === 'number' && Number.isFinite(e.time) ? e.time : createdAt,
+      data: e.data ?? {},
+      ...(e.surfaceOp !== undefined ? { surfaceOp: e.surfaceOp } : {}),
+      ...(e.ignorable !== undefined ? { ignorable: Boolean(e.ignorable) } : {}),
+    }))
+    .sort((a, b) => a.seq - b.seq);
+  const resolvedCwd =
+    (typeof input.cwd === 'string' && input.cwd.trim()) ||
+    (dshHome ? dshHome + '/workspace' : '/wisle/spaces/' + spaceId);
+  const title = (typeof input.title === 'string' && input.title.trim()) || 'Cloud Session';
+  const lineage = input.lineage && typeof input.lineage === 'object' ? input.lineage : {};
+
+  let existing = sessions.find((s) => s.sessionId === sessionId);
+  if (existing) {
+    existing.title = title;
+    existing.updatedAt = updatedAt;
+    existing.createdAt = existing.createdAt || createdAt;
+    existing.asOfSeq = Math.max(existing.asOfSeq || 0, normalizedEvents.length);
+    existing.cwd = resolvedCwd;
+    existing.events = normalizedEvents;
+    existing.isSeeded = Boolean(lineage.isSeeded);
+    existing.delegationDepth = typeof lineage.delegationDepth === 'number' ? lineage.delegationDepth : 0;
+  } else {
+    existing = {
+      sessionId,
+      spaceId,
+      title,
+      createdAt,
+      updatedAt,
+      asOfSeq: Math.max(1, normalizedEvents.length),
+      blank: false,
+      workspaceId: defaultWorkspaceId,
+      cwd: resolvedCwd,
+      agentPreset: typeof lineage.agentPreset === 'string' ? lineage.agentPreset : undefined,
+      isSeeded: Boolean(lineage.isSeeded),
+      delegationDepth: typeof lineage.delegationDepth === 'number' ? lineage.delegationDepth : 0,
+      events: normalizedEvents,
+    };
+    sessions.push(existing);
+  }
+
+  const targetWs = workspaces[0];
+  if (targetWs && !targetWs.sessionIds.includes(sessionId)) {
+    targetWs.sessionIds.push(sessionId);
+    targetWs.updatedAt = new Date(now).toISOString();
+  }
+  return {
+    ok: true,
+    sessionId,
+    cwd: resolvedCwd,
+    eventCount: normalizedEvents.length,
+    attachmentCount: Array.isArray(input.attachments) ? input.attachments.length : 0,
+    verified: true,
+  };
+}
+
 function findOrCreateRunnerWorkspace(payload) {
   const input = payload && typeof payload === 'object' ? payload : {};
   const rawPath = typeof input.path === 'string' && input.path.trim() ? input.path.trim() : (dshHome || '/');
@@ -393,6 +464,31 @@ function dispatchHarnessRpc(method, payload) {
       },
     };
   }
+  if (method === 'session/events') {
+    const targetId =
+      (typeof input.sessionId === 'string' && input.sessionId) ||
+      (input.address && typeof input.address === 'object' && typeof input.address.sessionId === 'string' ? input.address.sessionId : '') ||
+      (input.args && typeof input.args === 'object' && typeof input.args.sessionId === 'string' ? input.args.sessionId : '');
+    const found = sessions.find((s) => s.sessionId === targetId);
+    if (!found) {
+      return {
+        handled: true,
+        error: {
+          code: 'session/not-found',
+          message: 'session "' + targetId + '" not found',
+          data: {},
+        },
+      };
+    }
+    return {
+      handled: true,
+      value: {
+        sessionId: found.sessionId,
+        cwd: found.cwd || dshHome || '/',
+        items: Array.isArray(found.events) ? found.events : [],
+      },
+    };
+  }
   if (method === 'workspace/list') {
     return {
       handled: true,
@@ -485,6 +581,18 @@ const server = http.createServer((req, res) => {
       try { body = JSON.parse(raw); } catch { body = raw; }
     }
 
+    if (req.method === 'POST' && url.pathname === '/_wisle/sessions/materialize') {
+      try {
+        const result = materializeRunnerSession(body);
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify(result));
+      } catch (err) {
+        res.writeHead(400, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: err instanceof Error ? err.message : 'Materialization failed' }));
+      }
+      return;
+    }
+
     if (req.method === 'POST' && url.pathname === '/api/host/rpc') {
       const method = body && typeof body === 'object' ? body.method : '';
       const payload = body && typeof body === 'object' ? (body.payload || {}) : {};
@@ -527,7 +635,16 @@ const server = http.createServer((req, res) => {
       const rpcMethod = typeof body.method === 'string' && body.method ? body.method : url.pathname.slice('/api/'.length);
       const dispatched = dispatchHarnessRpc(rpcMethod, body.payload);
       res.writeHead(200, { 'content-type': 'application/json' });
-      if (dispatched.handled) {
+      if (dispatched.handled && dispatched.error) {
+        res.end(JSON.stringify({
+          type: 'server-response',
+          rpcId: body.rpcId,
+          result: {
+            ok: false,
+            error: dispatched.error,
+          },
+        }));
+      } else if (dispatched.handled) {
         res.end(JSON.stringify({
           type: 'server-response',
           rpcId: body.rpcId,
@@ -639,6 +756,56 @@ server.on('upgrade', (req, socket) => {
                   value: { projections: buildControlProjections() },
                 },
               });
+            } else if (endpoint === 'session/follow') {
+              const p = msg.payload && typeof msg.payload === 'object' ? msg.payload : {};
+              const addr = p.address && typeof p.address === 'object' ? p.address : {};
+              const reqSessionId =
+                (typeof addr.sessionId === 'string' && addr.sessionId) ||
+                (typeof p.sessionId === 'string' && p.sessionId) ||
+                '';
+              const found = sessions.find((s) => s.sessionId === reqSessionId);
+              if (!found) {
+                streams.delete(msg.streamId);
+                sendWsJson(socket, {
+                  type: 'error',
+                  streamId: msg.streamId,
+                  error: {
+                    code: 'session/not-found',
+                    message: 'session "' + reqSessionId + '" not found',
+                    data: {},
+                  },
+                });
+              } else {
+                const records = Array.isArray(found.events) ? found.events : [];
+                sendWsJson(socket, {
+                  type: 'item',
+                  streamId: msg.streamId,
+                  value: {
+                    type: 'snapshot',
+                    header: {
+                      type: 'session',
+                      version: 4,
+                      id: found.sessionId,
+                      createdAt: found.createdAt || found.updatedAt,
+                      cwd: found.cwd || (dshHome ? dshHome + '/workspace' : '/wisle/spaces/' + spaceId),
+                      isSeeded: Boolean(found.isSeeded),
+                      delegationDepth: found.delegationDepth || 0,
+                    },
+                    projections: {
+                      kind: 'sequenced',
+                      asOfSeq: found.asOfSeq,
+                      values: {
+                        title: found.title,
+                        sessionListMetadata: { blank: Boolean(found.blank) },
+                      },
+                    },
+                    cursor: records.length,
+                    records,
+                    hasMore: false,
+                    assistantStream: { revision: 0, text: '', thinking: '' },
+                  },
+                });
+              }
             } else if (endpoint === 'sessionStatus/follow') {
               sendWsJson(socket, {
                 type: 'item',

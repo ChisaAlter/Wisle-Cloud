@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process';
+import { createHmac } from 'node:crypto';
 import { promisify } from 'node:util';
 import type { WisleCloudConfig } from '../../config.js';
 import { AppError } from '../../shared/errors.js';
@@ -21,6 +22,26 @@ const execFileAsync = promisify(execFile);
 
 const CONTAINER_DSH_HOME = '/home/wisle/.dsh';
 const CONTAINER_HOME = '/home/wisle';
+
+export const SANDBOX_INTERNAL_TOKEN_HEADER = 'x-wisle-internal-token';
+export const SANDBOX_SPACE_ID_HEADER = 'x-wisle-space-id';
+export const SANDBOX_INTERNAL_TOKEN_ENV = 'WISLE_SANDBOX_INTERNAL_TOKEN';
+
+/**
+ * Derive a deterministic, high-entropy per-Space internal authentication token
+ * for trusted control-plane -> sandbox `/_wisle/*` calls.
+ * Never exposes `jwtSecret` directly and stays stable across container sleep/wake
+ * and control-plane restarts.
+ */
+export function deriveSandboxInternalToken(
+  config: Pick<WisleCloudConfig, 'jwtSecret'>,
+  spaceId: string,
+): string {
+  assertSafeSpaceId(spaceId);
+  return createHmac('sha256', config.jwtSecret)
+    .update(`wisle:sandbox-internal-token:v1:${spaceId}`)
+    .digest('hex');
+}
 
 const FORBIDDEN_SANDBOX_ENV_KEYS = new Set([
   'WISLE_JWT_SECRET',
@@ -183,6 +204,7 @@ export interface DockerRunSpec {
   cpuLimit: string;
   pidsLimit: number;
   extraHosts: string[];
+  internalToken: string;
   env: Record<string, string>;
   args: string[];
 }
@@ -239,9 +261,11 @@ export function buildSandboxEnv(input: {
   actorUserId: string;
   containerPort: number;
   controlUrl?: string;
+  internalToken?: string;
 }): Record<string, string> {
   assertSafeSpaceId(input.spaceId);
   const controlUrl = input.controlUrl?.trim().replace(/\/+$/, '');
+  const internalToken = input.internalToken?.trim();
   const env: Record<string, string> = {
     HOME: CONTAINER_HOME,
     DSH_HOME: CONTAINER_DSH_HOME,
@@ -254,6 +278,11 @@ export function buildSandboxEnv(input: {
     PORT: String(input.containerPort),
     WISLE_RUNNER_PORT: String(input.containerPort),
     DSH_PORT: String(input.containerPort),
+    ...(internalToken
+      ? {
+          [SANDBOX_INTERNAL_TOKEN_ENV]: internalToken,
+        }
+      : {}),
     ...(controlUrl
       ? {
           WISLE_CLOUD_CONTROL_URL: controlUrl,
@@ -283,6 +312,7 @@ export function buildDockerRunSpec(
     hostPort: number;
     machineSize?: SandboxMachineSize;
     diskLimitGb?: number;
+    internalToken?: string;
   },
 ): DockerRunSpec {
   assertSafeSpaceId(input.spaceId);
@@ -310,12 +340,15 @@ export function buildDockerRunSpec(
   const volumeName = getSandboxVolumeName(input.spaceId);
   const containerPort = config.sandboxContainerPort;
   const extraHosts = ['host.docker.internal:host-gateway'];
+  const internalToken =
+    input.internalToken?.trim() || deriveSandboxInternalToken(config, input.spaceId);
   const env = buildSandboxEnv({
     spaceId: input.spaceId,
     executionOwnerId: input.executionOwnerId,
     actorUserId: input.actorUserId,
     containerPort,
     controlUrl: config.sandboxControlUrl,
+    internalToken,
   });
 
   const args: string[] = [
@@ -378,6 +411,7 @@ export function buildDockerRunSpec(
     cpuLimit,
     pidsLimit,
     extraHosts,
+    internalToken,
     env,
     args,
   };
@@ -1778,6 +1812,10 @@ export class DockerSandboxDriver implements SandboxDriver {
     }
   }
 
+  getInternalToken(spaceId: string): string {
+    return deriveSandboxInternalToken(this.config, spaceId);
+  }
+
   private async bootstrapContainerControl(
     entry: ManagedDockerEntry,
     upstreamBaseUrl: string,
@@ -1794,13 +1832,15 @@ export class DockerSandboxDriver implements SandboxDriver {
       runnerId,
     });
     const controlUrl = this.config.sandboxControlUrl.replace(/\/+$/, '');
+    const internalToken = this.getInternalToken(spaceId);
 
     try {
       const res = await this.fetchImpl(`${upstreamBaseUrl}/_wisle/bootstrap`, {
         method: 'POST',
         headers: {
           'content-type': 'application/json',
-          'x-wisle-space-id': spaceId,
+          [SANDBOX_SPACE_ID_HEADER]: spaceId,
+          [SANDBOX_INTERNAL_TOKEN_HEADER]: internalToken,
         },
         body: JSON.stringify({
           controlToken: minted.token,

@@ -16,6 +16,15 @@ import { AppError } from '../../shared/errors.js';
 import type { BillingService } from '../billing/service.js';
 import type { SubscriptionService } from '../billing/subscription-service.js';
 import { IdentityService, newId } from '../identity/service.js';
+import {
+  exportActiveSessionFromSandbox,
+  type ActiveUpstreamExportResult,
+  type CloudTargetMetadata,
+  type SessionMaterializeAttachment,
+  type SessionMaterializeEvent,
+  type SessionMaterializePayload,
+} from './session-materializer.js';
+import type { SessionVisibilityState } from '../switches/contract.js';
 import type { SpaceSessionService, SpaceSessionView } from './session-service.js';
 
 const SAFE_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
@@ -189,6 +198,17 @@ export interface ExportedBundleV1 {
   blobs: Record<string, string>;
   byteSize: number;
   createdAtMs: number;
+  source?: 'active-upstream' | 'control-plane-db';
+  tailSeq?: number | null;
+  rootDigest?: string;
+  cwd?: string;
+  frozen?: boolean;
+  freezeOperationId?: string | null;
+}
+
+export interface ExportActiveSessionOptions extends ExportSessionOptions {
+  upToSeq?: number;
+  freezeOperationId?: string;
 }
 
 export interface ExportSessionOptions {
@@ -744,7 +764,7 @@ export class BundleService {
       .from(spaceSessions)
       .where(and(eq(spaceSessions.id, sessionId), eq(spaceSessions.spaceId, spaceId)))
       .get();
-    if (!sessionRow) {
+    if (!sessionRow || sessionRow.visibilityState === 'staging') {
       throw new AppError({
         code: 'BUNDLE_NOT_FOUND',
         status: 404,
@@ -1098,6 +1118,395 @@ export class BundleService {
       blobs,
       byteSize: totalBytes,
       createdAtMs: now,
+      source: 'control-plane-db',
+      tailSeq: manifest.eventsDigest.lastSeq,
+      rootDigest: bundleSha256,
+    };
+  }
+
+  /**
+   * Export live session history and attachment blobs directly from an active upstream sandbox
+   * (resolves P0-1 where reading stale `space_session_events` loses newly appended cloud turns).
+   * Returns `null` only when the upstream runtime does not support `/_wisle/sessions/export-active`
+   * (HTTP 404 without SESSION_NOT_FOUND), allowing callers to decide whether DB fallback is permitted.
+   */
+  async exportActiveSessionFromUpstream(params: {
+    actorUserId: string;
+    spaceId: string;
+    sessionId: string;
+    upstreamBaseUrl: string;
+    internalToken?: string;
+    options?: ExportActiveSessionOptions;
+    fetchImpl?: typeof fetch;
+    requireUpstreamSupport?: boolean;
+  }): Promise<ExportedBundleV1 | null> {
+    const {
+      actorUserId,
+      spaceId,
+      sessionId,
+      upstreamBaseUrl,
+      internalToken,
+      options = {},
+      fetchImpl,
+      requireUpstreamSupport = true,
+    } = params;
+    assertSafeId(spaceId, 'spaceId');
+    assertSafeId(sessionId, 'sessionId');
+    const execCtx = this.identity.resolveExecutionContext(actorUserId, spaceId);
+    this.subscriptionService?.assertBundleAllowed(execCtx.executionOwnerId, 0);
+
+    const existingRow = this.db
+      .select()
+      .from(spaceSessions)
+      .where(and(eq(spaceSessions.id, sessionId), eq(spaceSessions.spaceId, spaceId)))
+      .get();
+    if (existingRow?.visibilityState === 'staging') {
+      throw new AppError({
+        code: 'BUNDLE_NOT_FOUND',
+        status: 404,
+        message: `Session ${sessionId} not found in space ${spaceId}`,
+      });
+    }
+
+    const upstreamRes = await exportActiveSessionFromSandbox({
+      upstreamBaseUrl,
+      spaceId,
+      sessionId,
+      actorUserId: execCtx.actorUserId,
+      executionOwnerId: execCtx.executionOwnerId,
+      internalToken,
+      upToSeq: options.upToSeq,
+      freezeOperationId: options.freezeOperationId,
+      fetchImpl,
+    });
+
+    if (upstreamRes.outcome === 'unsupported') {
+      if (requireUpstreamSupport) {
+        throw new AppError({
+          code: 'RUNTIME_UNAVAILABLE',
+          status: 502,
+          message: `Space ${spaceId} upstream does not support active session export`,
+        });
+      }
+      return null;
+    }
+
+    if (upstreamRes.outcome === 'not_found') {
+      throw new AppError({
+        code: 'BUNDLE_NOT_FOUND',
+        status: 404,
+        message: `Active session ${sessionId} not found in upstream runtime for space ${spaceId}`,
+      });
+    }
+
+    return this.persistActiveUpstreamExport({
+      execCtx,
+      spaceId,
+      sessionId,
+      existingRow,
+      exported: upstreamRes.data,
+      options,
+    });
+  }
+
+  private persistActiveUpstreamExport(params: {
+    execCtx: { actorUserId: string; executionOwnerId: string };
+    spaceId: string;
+    sessionId: string;
+    existingRow: typeof spaceSessions.$inferSelect | undefined;
+    exported: ActiveUpstreamExportResult;
+    options: ExportActiveSessionOptions;
+  }): ExportedBundleV1 {
+    const { execCtx, spaceId, sessionId, existingRow, exported, options } = params;
+    const now = Date.now();
+    const blobsMap = new Map<string, Buffer>();
+    const manifestAttachments: BundleAttachmentManifestEntry[] = [];
+    const manifestAttachmentKeys = new Set<string>();
+
+    for (const [rawSha, b64] of Object.entries(exported.blobs)) {
+      const normSha = assertSafeSha256(rawSha, 'upstream.blobs key');
+      const bytes = decodeStrictBase64(b64, `upstream.blobs[${normSha}]`);
+      if (!sha256EqualHex(sha256Hex(bytes), normSha)) {
+        throw new AppError({
+          code: 'VERIFICATION_FAILED',
+          status: 502,
+          message: `Upstream active export attachment blob ${normSha} failed SHA-256 verification`,
+        });
+      }
+      blobsMap.set(normSha, bytes);
+    }
+
+    const addAttachment = (att: {
+      attachmentId?: string;
+      sha256?: string;
+      kind: 'image' | 'file';
+      mediaType: string;
+      bytes?: number;
+      width?: number;
+      height?: number;
+      originalName?: string;
+      contentBase64?: string;
+    }) => {
+      let resolvedSha = att.sha256 ? assertSafeSha256(att.sha256) : '';
+      let bytes: Buffer | null = null;
+      if (typeof att.contentBase64 === 'string' && att.contentBase64.length > 0) {
+        bytes = decodeStrictBase64(att.contentBase64, 'attachment.contentBase64');
+        const actualSha = sha256Hex(bytes);
+        if (resolvedSha && !sha256EqualHex(actualSha, resolvedSha)) {
+          throw new AppError({
+            code: 'VERIFICATION_FAILED',
+            status: 502,
+            message: `Attachment ${resolvedSha} SHA-256 mismatch during active export`,
+          });
+        }
+        resolvedSha = actualSha;
+        blobsMap.set(resolvedSha, bytes);
+      } else if (resolvedSha) {
+        bytes = blobsMap.get(resolvedSha) ?? this.readSpaceBlobVerified(spaceId, resolvedSha);
+        if (bytes && !blobsMap.has(resolvedSha)) {
+          blobsMap.set(resolvedSha, bytes);
+        }
+      }
+      if (!resolvedSha || !bytes) {
+        throw new AppError({
+          code: 'VERIFICATION_FAILED',
+          status: 502,
+          message: `Upstream active export missing attachment blob ${resolvedSha || '<unknown>'}`,
+        });
+      }
+      if (att.kind === 'image' && !ALLOWED_IMAGE_MEDIA_TYPES.has(att.mediaType)) {
+        throw new AppError({
+          code: 'VALIDATION_ERROR',
+          status: 400,
+          message: `Unsupported image mediaType: ${att.mediaType}`,
+        });
+      }
+      const safeName = att.originalName
+        ? basename(att.originalName.replace(/\\/g, '/')).replace(/\0/g, '') || undefined
+        : undefined;
+      const finalAttachmentId =
+        att.attachmentId && SAFE_ATTACHMENT_ID_RE.test(att.attachmentId)
+          ? att.attachmentId
+          : `sha256:${resolvedSha}`;
+      const dedupeKey = `${finalAttachmentId}::${resolvedSha}`;
+      if (manifestAttachmentKeys.has(dedupeKey)) return;
+      manifestAttachmentKeys.add(dedupeKey);
+      manifestAttachments.push({
+        attachmentId: finalAttachmentId,
+        sha256: resolvedSha,
+        kind: att.kind,
+        mediaType: att.mediaType,
+        bytes: bytes.byteLength,
+        ...(att.width ? { width: att.width } : {}),
+        ...(att.height ? { height: att.height } : {}),
+        ...(safeName ? { originalName: safeName } : {}),
+        storageMode: 'bundled',
+      });
+    };
+
+    for (const att of exported.attachments) {
+      addAttachment(att);
+    }
+    if (options.attachments) {
+      for (const att of options.attachments) {
+        addAttachment(att);
+      }
+    }
+
+    const filteredEvents = exported.events
+      .filter((evt) => evt.type !== 'assistant/chunk')
+      .sort((a, b) => a.seq - b.seq);
+    const normalizedEvents = filteredEvents.map((evt, index) => {
+      const isSurface = SURFACE_EVENT_TYPES.has(evt.type);
+      let surfaceOp = evt.surfaceOp;
+      if (isSurface && surfaceOp === undefined) {
+        surfaceOp = 'append';
+      }
+      if (!isSurface) {
+        surfaceOp = undefined;
+      }
+      return {
+        type: evt.type,
+        seq: index,
+        time: evt.time,
+        ...(surfaceOp !== undefined ? { surfaceOp } : {}),
+        ...(evt.ignorable ? { ignorable: true } : {}),
+        data: sanitizeEventDataForExport(evt.data, evt.type),
+      };
+    });
+
+    const ndjsonText =
+      normalizedEvents.length === 0
+        ? ''
+        : `${normalizedEvents.map((evt) => JSON.stringify(evt)).join('\n')}\n`;
+    const uncompressedBuf = Buffer.from(ndjsonText, 'utf8');
+    const compressedBuf = gzipSync(uncompressedBuf);
+    const sha256Uncompressed = sha256Hex(uncompressedBuf);
+    const sha256Compressed = sha256Hex(compressedBuf);
+
+    const logicalRepoKey =
+      options.workspaceRef?.logicalRepoKey ?? existingRow?.logicalRepoKey ?? undefined;
+    const branch = options.workspaceRef?.branch ?? existingRow?.branch ?? undefined;
+    const inferredMode: BundleManifestV1['workspaceRef']['mode'] =
+      options.workspaceRef?.mode ??
+      (logicalRepoKey && branch
+        ? 'git-repo'
+        : logicalRepoKey
+          ? 'logical-folder'
+          : 'no-directory');
+    const relativeSubdir = options.workspaceRef?.relativeSubdir ?? '.';
+    assertSafeRelativeSubdir(relativeSubdir);
+    const legacyCwdHint = options.workspaceRef?.legacyCwdHint
+      ? sanitizeHostPathString(options.workspaceRef.legacyCwdHint)
+      : exported.cwd
+        ? sanitizeHostPathString(exported.cwd)
+        : undefined;
+
+    const lineage = exported.lineage ?? {};
+    const manifest: BundleManifestV1 = {
+      bundleVersion: '1.0',
+      sessionId,
+      spaceId,
+      title: exported.title || existingRow?.title || 'Cloud Session',
+      createdAtMs: exported.createdAtMs || existingRow?.createdAtMs || now,
+      exportedAtMs: now,
+      sourceRuntime: {
+        kind: 'cloud',
+        os: process.platform,
+        arch: process.arch,
+        harnessFormatVersion: 4,
+        clientVersion: this.config.minClientVersion,
+      },
+      workspaceRef: {
+        mode: inferredMode,
+        ...(logicalRepoKey ? { logicalRepoKey } : {}),
+        ...(options.workspaceRef?.gitRemoteUrl
+          ? { gitRemoteUrl: options.workspaceRef.gitRemoteUrl }
+          : {}),
+        ...(branch ? { branch } : {}),
+        ...(options.workspaceRef?.baseCommitSha
+          ? { baseCommitSha: options.workspaceRef.baseCommitSha }
+          : {}),
+        ...(inferredMode !== 'no-directory' ? { relativeSubdir } : {}),
+        ...(legacyCwdHint ? { legacyCwdHint } : {}),
+      },
+      lineage: {
+        origin: typeof lineage.origin === 'string' && lineage.origin ? lineage.origin : 'primary',
+        parentSessionId:
+          typeof lineage.parentSessionId === 'string' ? lineage.parentSessionId : null,
+        isSeeded: Boolean(lineage.isSeeded),
+        inheritedEventCount:
+          typeof lineage.inheritedEventCount === 'number' ? lineage.inheritedEventCount : 0,
+        delegationDepth:
+          typeof lineage.delegationDepth === 'number' ? lineage.delegationDepth : 0,
+        agentPreset: typeof lineage.agentPreset === 'string' ? lineage.agentPreset : null,
+      },
+      ...(options.modelContext ? { modelContext: options.modelContext } : {}),
+      eventsDigest: {
+        codec: 'gzip',
+        sha256Uncompressed,
+        sha256Compressed,
+        uncompressedBytes: uncompressedBuf.byteLength,
+        compressedBytes: compressedBuf.byteLength,
+        eventCount: normalizedEvents.length,
+        firstSeq: normalizedEvents.length > 0 ? 0 : null,
+        lastSeq: normalizedEvents.length > 0 ? normalizedEvents.length - 1 : null,
+      },
+      attachments: manifestAttachments,
+    };
+
+    const bundleSha256 = computeBundleSha256(manifest);
+    const eventsGzipBase64 = compressedBuf.toString('base64');
+    const blobs: Record<string, string> = {};
+    const manifestJson = JSON.stringify(manifest);
+    const nonBlobBytes = compressedBuf.byteLength + Buffer.byteLength(manifestJson, 'utf8');
+    let totalBytes = nonBlobBytes;
+    for (const [sha, buf] of blobsMap.entries()) {
+      blobs[sha] = buf.toString('base64');
+      totalBytes += buf.byteLength;
+    }
+
+    const bundleId = newId('bnd');
+    const newlyWrittenShas: string[] = [];
+    try {
+      this.db.transaction(
+        (tx) => {
+          const trackedInTx = this.findTrackedBlobShas(spaceId, Array.from(blobsMap.keys()), tx);
+          let newBlobBytesInTx = 0;
+          for (const [sha, buf] of blobsMap.entries()) {
+            if (!trackedInTx.has(sha)) {
+              newBlobBytesInTx += buf.byteLength;
+            }
+          }
+          this.subscriptionService?.assertBundleAllowedInTx(
+            tx,
+            execCtx.executionOwnerId,
+            nonBlobBytes + newBlobBytesInTx,
+          );
+          this.upsertSpaceBlobRecords(tx, spaceId, execCtx.executionOwnerId, blobsMap, now);
+          tx.insert(sessionBundles)
+            .values({
+              id: bundleId,
+              spaceId,
+              sessionId,
+              actorUserId: execCtx.actorUserId,
+              executionOwnerId: execCtx.executionOwnerId,
+              bundleVersion: '1.0',
+              bundleSha256,
+              manifestJson,
+              eventsGzipBase64,
+              attachmentsJson: JSON.stringify(manifestAttachments),
+              byteSize: totalBytes,
+              createdAtMs: now,
+            })
+            .run();
+
+          for (const [sha, buf] of blobsMap.entries()) {
+            const alreadyVerifiedOnDisk =
+              this.readSpaceBlobVerified(spaceId, sha)?.equals(buf) === true;
+            if (alreadyVerifiedOnDisk) continue;
+            const blobPath = this.resolveSpaceBlobPath(spaceId, sha);
+            const existedBeforeWrite = existsSync(blobPath);
+            try {
+              this.writeSpaceBlobAtomic(spaceId, sha, buf);
+            } finally {
+              if (!trackedInTx.has(sha) && !existedBeforeWrite && existsSync(blobPath)) {
+                newlyWrittenShas.push(sha);
+              }
+            }
+          }
+        },
+        { behavior: 'immediate' },
+      );
+    } catch (err) {
+      try {
+        this.cleanupUnreferencedBlobs(spaceId, newlyWrittenShas);
+      } catch {
+        // Ignore orphan cleanup failure
+      }
+      throw err;
+    }
+
+    return {
+      bundleId,
+      bundleVersion: '1.0',
+      spaceId,
+      sessionId,
+      bundleSha256,
+      manifest,
+      eventsCodec: 'gzip',
+      eventsGzipBase64,
+      blobs,
+      byteSize: totalBytes,
+      createdAtMs: now,
+      source: 'active-upstream',
+      tailSeq: exported.tailSeq,
+      rootDigest: exported.rootDigest || bundleSha256,
+      cwd: exported.cwd,
+      frozen: exported.frozen,
+      ...(exported.freezeOperationId !== undefined
+        ? { freezeOperationId: exported.freezeOperationId }
+        : {}),
     };
   }
 
@@ -1105,6 +1514,22 @@ export class BundleService {
     actorUserId: string,
     spaceId: string,
     input: ImportBundleInput,
+    options?: {
+      suppressMuxEmit?: boolean;
+      targetMeta?: CloudTargetMetadata;
+      sessionIdOverride?: string;
+      visibilityState?: SessionVisibilityState;
+      ownerTag?: string | null;
+      botId?: string | null;
+      logicalChatId?: string | null;
+      generation?: number;
+      activeHostKind?: string | null;
+      activeHostId?: string | null;
+      targetInstanceId?: string | null;
+      leaseEpoch?: number;
+      currentRootDigest?: string | null;
+      targetCwd?: string | null;
+    },
   ): {
     session: SpaceSessionView;
     sessionId: string;
@@ -1422,9 +1847,15 @@ export class BundleService {
     }
 
     const now = Date.now();
-    const newSessionId = newId('ses');
+    const newSessionId = options?.sessionIdOverride
+      ? (() => {
+          assertSafeId(options.sessionIdOverride, 'sessionIdOverride');
+          return options.sessionIdOverride;
+        })()
+      : newId('ses');
     const newBundleId = newId('bnd');
     const storedGzipBase64 = storedGzipBuf.toString('base64');
+    const visibilityState: SessionVisibilityState = options?.visibilityState ?? 'active';
 
     const newlyWrittenShas: string[] = [];
     try {
@@ -1459,11 +1890,39 @@ export class BundleService {
               branch: storedManifest.workspaceRef.branch ?? null,
               archived: false,
               running: false,
+              ownerTag: options?.ownerTag ?? null,
+              botId: options?.botId ?? null,
+              logicalChatId: options?.logicalChatId ?? null,
+              generation: options?.generation ?? 1,
+              visibilityState,
+              activeHostKind: options?.activeHostKind ?? options?.targetMeta?.targetMode ?? null,
+              activeHostId: options?.activeHostId ?? spaceId,
+              targetInstanceId: options?.targetInstanceId ?? null,
+              leaseEpoch: options?.leaseEpoch ?? 1,
+              currentRootDigest: options?.currentRootDigest ?? null,
+              targetCwd: options?.targetCwd ?? null,
               createdAtMs: storedManifest.createdAtMs || now,
               updatedAtMs: now,
             })
+            .onConflictDoUpdate({
+              target: spaceSessions.id,
+              set: {
+                title: storedManifest.title,
+                logicalRepoKey: storedManifest.workspaceRef.logicalRepoKey ?? null,
+                branch: storedManifest.workspaceRef.branch ?? null,
+                visibilityState,
+                ownerTag: options?.ownerTag ?? null,
+                botId: options?.botId ?? null,
+                logicalChatId: options?.logicalChatId ?? null,
+                targetInstanceId: options?.targetInstanceId ?? null,
+                currentRootDigest: options?.currentRootDigest ?? null,
+                targetCwd: options?.targetCwd ?? null,
+                updatedAtMs: now,
+              },
+            })
             .run();
 
+          tx.delete(spaceSessionEvents).where(eq(spaceSessionEvents.sessionId, newSessionId)).run();
           for (const evt of parsedEvents) {
             tx.insert(spaceSessionEvents)
               .values({
@@ -1548,6 +2007,15 @@ export class BundleService {
       branch: createdRow.branch,
       archived: createdRow.archived,
       running: createdRow.running,
+      ...(options?.targetMeta
+        ? {
+            targetMode: options.targetMeta.targetMode,
+            executionTarget: options.targetMeta.executionTarget,
+            ...(options.targetMeta.targetDeviceId
+              ? { targetDeviceId: options.targetMeta.targetDeviceId }
+              : {}),
+          }
+        : {}),
       projections: {
         values: {
           title: createdRow.title,
@@ -1558,10 +2026,9 @@ export class BundleService {
       updatedAtMs: createdRow.updatedAtMs,
     };
 
-    this.sessionService?.emitMuxPayload(spaceId, {
-      type: 'host/session-added',
-      ...sessionView,
-    });
+    if (!options?.suppressMuxEmit && visibilityState === 'active') {
+      this.emitImportedSessionAdded(spaceId, sessionView);
+    }
 
     return {
       session: sessionView,
@@ -1572,6 +2039,263 @@ export class BundleService {
       importedAttachmentCount: storedManifest.attachments.length,
       manifest: storedManifest,
     };
+  }
+
+  emitImportedSessionAdded(spaceId: string, sessionView: SpaceSessionView): void {
+    this.sessionService?.emitMuxPayload(spaceId, {
+      type: 'host/session-added',
+      ...sessionView,
+    });
+  }
+
+  hasDbSession(spaceId: string, sessionId: string): boolean {
+    if (!SAFE_ID_RE.test(spaceId) || !SAFE_ID_RE.test(sessionId)) {
+      return false;
+    }
+    const row = this.db
+      .select({ id: spaceSessions.id, visibilityState: spaceSessions.visibilityState })
+      .from(spaceSessions)
+      .where(and(eq(spaceSessions.id, sessionId), eq(spaceSessions.spaceId, spaceId)))
+      .get();
+    return Boolean(row && row.visibilityState === 'active');
+  }
+
+  getConfirmedSessionSelfHealMeta(
+    spaceId: string,
+    sessionId: string,
+  ): {
+    allowed: boolean;
+    visibilityState: SessionVisibilityState | null;
+    currentRootDigest: string | null;
+    targetCwd: string | null;
+    leaseEpoch: number;
+    targetInstanceId: string | null;
+  } {
+    if (!SAFE_ID_RE.test(spaceId) || !SAFE_ID_RE.test(sessionId)) {
+      return {
+        allowed: false,
+        visibilityState: null,
+        currentRootDigest: null,
+        targetCwd: null,
+        leaseEpoch: 1,
+        targetInstanceId: null,
+      };
+    }
+    const row = this.db
+      .select()
+      .from(spaceSessions)
+      .where(and(eq(spaceSessions.id, sessionId), eq(spaceSessions.spaceId, spaceId)))
+      .get();
+    if (!row || row.visibilityState !== 'active') {
+      return {
+        allowed: false,
+        visibilityState: (row?.visibilityState as SessionVisibilityState) ?? null,
+        currentRootDigest: null,
+        targetCwd: null,
+        leaseEpoch: row?.leaseEpoch ?? 1,
+        targetInstanceId: null,
+      };
+    }
+    return {
+      allowed: true,
+      visibilityState: 'active',
+      currentRootDigest: row.currentRootDigest ?? null,
+      targetCwd: row.targetCwd ?? null,
+      leaseEpoch: row.leaseEpoch ?? 1,
+      targetInstanceId: row.targetInstanceId ?? null,
+    };
+  }
+
+  loadSessionMaterializationPayload(
+    actorUserId: string,
+    spaceId: string,
+    sessionId: string,
+    cwdOverride?: string | null,
+  ): SessionMaterializePayload | null {
+    assertSafeId(spaceId, 'spaceId');
+    assertSafeId(sessionId, 'sessionId');
+    this.identity.resolveExecutionContext(actorUserId, spaceId);
+
+    const sessionRow = this.db
+      .select()
+      .from(spaceSessions)
+      .where(and(eq(spaceSessions.id, sessionId), eq(spaceSessions.spaceId, spaceId)))
+      .get();
+    if (!sessionRow) {
+      return null;
+    }
+
+    const effectiveCwd =
+      typeof cwdOverride === 'string' && cwdOverride.trim()
+        ? cwdOverride.trim()
+        : sessionRow.targetCwd?.trim() || undefined;
+
+    const eventRows = this.db
+      .select()
+      .from(spaceSessionEvents)
+      .where(eq(spaceSessionEvents.sessionId, sessionId))
+      .orderBy(asc(spaceSessionEvents.seq))
+      .all();
+
+    const events: SessionMaterializeEvent[] = eventRows.map((evt) => {
+      let data: unknown = {};
+      try {
+        data = JSON.parse(evt.dataJson);
+      } catch {
+        data = {};
+      }
+      let surfaceOp: unknown = undefined;
+      if (evt.surfaceOpJson) {
+        try {
+          surfaceOp = JSON.parse(evt.surfaceOpJson);
+        } catch {
+          surfaceOp = undefined;
+        }
+      }
+      return {
+        seq: evt.seq,
+        type: evt.type,
+        time: evt.createdAtMs,
+        data,
+        ...(surfaceOp !== undefined ? { surfaceOp } : {}),
+        ...(evt.ignorable ? { ignorable: true } : {}),
+      };
+    });
+
+    const bundleRows = this.db
+      .select()
+      .from(sessionBundles)
+      .where(and(eq(sessionBundles.sessionId, sessionId), eq(sessionBundles.spaceId, spaceId)))
+      .all();
+    const latestBundle =
+      bundleRows.length > 0
+        ? bundleRows.reduce((latest, cur) =>
+            cur.createdAtMs >= latest.createdAtMs ? cur : latest,
+          )
+        : null;
+
+    let lineage: SessionMaterializePayload['lineage'] = undefined;
+    const attachments: SessionMaterializeAttachment[] = [];
+    const blobs: Record<string, string> = {};
+
+    if (latestBundle) {
+      try {
+        const manifest = JSON.parse(latestBundle.manifestJson) as BundleManifestV1;
+        lineage = manifest.lineage;
+        for (const att of manifest.attachments ?? []) {
+          const sha = att.sha256.trim().toLowerCase();
+          attachments.push({
+            attachmentId: att.attachmentId,
+            sha256: sha,
+            kind: att.kind,
+            mediaType: att.mediaType,
+            bytes: att.bytes,
+            ...(att.originalName ? { originalName: att.originalName } : {}),
+          });
+          if (!blobs[sha]) {
+            const bytes = this.readSpaceBlobVerified(spaceId, sha);
+            if (bytes) {
+              blobs[sha] = bytes.toString('base64');
+            }
+          }
+        }
+      } catch {
+        // Ignore malformed legacy bundle manifest and materialize events only
+      }
+    }
+
+    return {
+      sessionId: sessionRow.id,
+      spaceId: sessionRow.spaceId,
+      title: sessionRow.title,
+      createdAtMs: sessionRow.createdAtMs,
+      updatedAtMs: sessionRow.updatedAtMs,
+      ...(effectiveCwd ? { cwd: effectiveCwd } : {}),
+      ...(lineage ? { lineage } : {}),
+      events,
+      attachments,
+      blobs,
+    };
+  }
+
+  rollbackImportedSession(spaceId: string, sessionId: string, bundleId: string): void {
+    assertSafeId(spaceId, 'spaceId');
+    assertSafeId(sessionId, 'sessionId');
+    assertSafeId(bundleId, 'bundleId');
+
+    const orphanShas = this.db.transaction(
+      (tx) => {
+        const bundleRow = tx
+          .select()
+          .from(sessionBundles)
+          .where(and(eq(sessionBundles.id, bundleId), eq(sessionBundles.spaceId, spaceId)))
+          .get();
+
+        let deletedAttShas: string[] = [];
+        if (bundleRow) {
+          try {
+            const parsedManifest = JSON.parse(bundleRow.manifestJson) as BundleManifestV1;
+            deletedAttShas = (parsedManifest.attachments ?? []).map((a) => a.sha256);
+          } catch {
+            deletedAttShas = [];
+          }
+          tx.delete(sessionBundles).where(eq(sessionBundles.id, bundleId)).run();
+        }
+
+        tx.delete(spaceSessionEvents).where(eq(spaceSessionEvents.sessionId, sessionId)).run();
+        tx.delete(spaceSessions)
+          .where(and(eq(spaceSessions.id, sessionId), eq(spaceSessions.spaceId, spaceId)))
+          .run();
+
+        if (deletedAttShas.length === 0) return [] as string[];
+
+        const remaining = tx
+          .select({ attachmentsJson: sessionBundles.attachmentsJson })
+          .from(sessionBundles)
+          .where(eq(sessionBundles.spaceId, spaceId))
+          .all();
+        const referencedShas = new Set<string>();
+        for (const rem of remaining) {
+          try {
+            const list = JSON.parse(rem.attachmentsJson) as Array<{ sha256?: string }>;
+            for (const item of list) {
+              if (typeof item.sha256 === 'string') {
+                referencedShas.add(item.sha256);
+              }
+            }
+          } catch {
+            // Ignore malformed entry
+          }
+        }
+
+        const orphans: string[] = [];
+        const seen = new Set<string>();
+        for (const sha of deletedAttShas) {
+          if (!referencedShas.has(sha) && !seen.has(sha)) {
+            seen.add(sha);
+            orphans.push(sha);
+            tx.delete(spaceAttachmentBlobs)
+              .where(
+                and(
+                  eq(spaceAttachmentBlobs.spaceId, spaceId),
+                  eq(spaceAttachmentBlobs.sha256, sha),
+                ),
+              )
+              .run();
+          }
+        }
+        return orphans;
+      },
+      { behavior: 'immediate' },
+    );
+
+    if (orphanShas.length > 0) {
+      try {
+        this.cleanupUnreferencedBlobs(spaceId, orphanShas);
+      } catch {
+        // Best-effort blob reclamation
+      }
+    }
   }
 
   getBundle(actorUserId: string, spaceId: string, bundleId: string): ExportedBundleV1 {

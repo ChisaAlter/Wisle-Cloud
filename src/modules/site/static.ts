@@ -15,7 +15,14 @@ const RESERVED_PREFIXES = [
 ];
 
 const RESERVED_EXACT = new Set(['/api', '/spaces', '/mobile', '/oidc']);
-const SPA_ENTRY_ROUTES = new Set(['/', '/login', '/register', '/account']);
+const PORTAL_ENTRY_ROUTES = new Set(['/login', '/register', '/account']);
+
+const PORTAL_SECURITY_HEADERS: Record<string, string> = {
+  'x-frame-options': 'DENY',
+  'referrer-policy': 'same-origin',
+  'x-content-type-options': 'nosniff',
+  'cache-control': 'no-cache',
+};
 
 function isReservedBackendPath(pathname: string): boolean {
   if (RESERVED_EXACT.has(pathname)) return true;
@@ -24,8 +31,8 @@ function isReservedBackendPath(pathname: string): boolean {
 
 /**
  * Optional static official website hosting (for local dev, self-hosted deployments, and E2E tests).
- * Serves /, /login, /register, /account via index.html and /admin via admin.html while never
- * shadowing backend API/auth/space/mobile routes.
+ * Serves / via index.html, /login /register /account via portal.html (falling back to index.html
+ * if portal.html is absent), and /admin via admin.html while never shadowing backend routes.
  */
 export function createSiteStaticRoutes(siteDir: string): Hono<AppEnv> {
   const router = new Hono<AppEnv>();
@@ -54,15 +61,25 @@ export function createSiteStaticRoutes(siteDir: string): Hono<AppEnv> {
 
     const lowerPath = pathname.toLowerCase();
     if (lowerPath === '/admin' || lowerPath === '/admin/' || lowerPath === '/admin.html') {
-      const res = staticServer.serveFile('admin.html', {
-        'x-frame-options': 'DENY',
-        'referrer-policy': 'same-origin',
-      });
+      const res = staticServer.serveFile('admin.html', PORTAL_SECURITY_HEADERS);
       return sendResponse(method, res, 'Admin Console not found');
     }
 
     const normalized = pathname.length > 1 ? pathname.replace(/\/+$/, '') : pathname;
-    if (SPA_ENTRY_ROUTES.has(normalized)) {
+    const lowerNormalized = normalized.toLowerCase();
+    if (PORTAL_ENTRY_ROUTES.has(lowerNormalized) || lowerNormalized === '/portal.html') {
+      const portalRes = staticServer.serveFile('portal.html', PORTAL_SECURITY_HEADERS);
+      if (portalRes) {
+        return sendResponse(method, portalRes, 'Portal page not found');
+      }
+      if (PORTAL_ENTRY_ROUTES.has(lowerNormalized)) {
+        const fallbackRes = staticServer.serveFile('index.html', PORTAL_SECURITY_HEADERS);
+        return sendResponse(method, fallbackRes, 'Site index.html not found');
+      }
+      return sendResponse(method, null, 'Portal page not found');
+    }
+
+    if (normalized === '/') {
       const res = staticServer.serveFile('index.html');
       return sendResponse(method, res, 'Site index.html not found');
     }

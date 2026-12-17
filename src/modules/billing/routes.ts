@@ -110,6 +110,7 @@ export function createBillingRoutes(
     requireAdmin?: MiddlewareHandler<AppEnv>;
     onAdminAudit?: (entry: BillingRoutesAdminAuditInput) => void;
     onAdminAuditInTx?: (tx: AdminAuditTx, entry: BillingRoutesAdminAuditInput) => void;
+    onSubscriptionUpdated?: (event: { userId: string; updatedAtMs: number }) => void;
   } = {},
 ): Hono<AppEnv> {
   const router = new Hono<AppEnv>();
@@ -169,6 +170,14 @@ export function createBillingRoutes(
     const auth = c.get('auth');
     const body = await parseJsonBody(c, RedeemSchema);
     const result = await subService.redeemCode(auth.actorUserId, body);
+    try {
+      options.onSubscriptionUpdated?.({
+        userId: result.subscription.ownerUserId,
+        updatedAtMs: Date.now(),
+      });
+    } catch {
+      // Never fail redemption if push broadcast fails
+    }
     return okJson(c, result);
   });
 
@@ -532,6 +541,14 @@ export function createBillingRoutes(
         },
         requestId: getRequestId(c),
       });
+    }
+    try {
+      options.onSubscriptionUpdated?.({
+        userId: result.subscription.ownerUserId,
+        updatedAtMs: Date.now(),
+      });
+    } catch {
+      // Never fail admin grant if push broadcast fails
     }
     return okJson(c, result);
   });

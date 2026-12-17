@@ -269,7 +269,7 @@ export class BillingService {
   private resolveSubject(
     actorUserId: string,
     spaceId?: string,
-    opts: { requireWrite?: boolean; requireOwner?: boolean } = {},
+    opts: { requireWrite?: boolean; requireOwner?: boolean; requireOwnerOrAdmin?: boolean } = {},
   ): { ownerUserId: string; actorUserId: string; spaceId: string | null } {
     if (!spaceId) {
       return { ownerUserId: actorUserId, actorUserId, spaceId: null };
@@ -282,6 +282,18 @@ export class BillingService {
         code: 'RBAC_SPACE_ACCESS_DENIED',
         status: 403,
         message: 'Only the billing owner can perform this account mutation',
+      });
+    }
+    if (
+      opts.requireOwnerOrAdmin &&
+      execCtx.actorUserId !== execCtx.executionOwnerId &&
+      execCtx.role !== 'owner' &&
+      execCtx.role !== 'admin'
+    ) {
+      throw new AppError({
+        code: 'RBAC_SPACE_ACCESS_DENIED',
+        status: 403,
+        message: 'Only the space owner or admin can access team space billing information',
       });
     }
     return { ownerUserId: execCtx.executionOwnerId, actorUserId, spaceId: execCtx.spaceId };
@@ -462,7 +474,9 @@ export class BillingService {
   }
 
   getAccount(actorUserId: string, spaceId?: string): BillingAccountView {
-    const { ownerUserId } = this.resolveSubject(actorUserId, spaceId);
+    const { ownerUserId } = this.resolveSubject(actorUserId, spaceId, {
+      requireOwnerOrAdmin: true,
+    });
     const accountView = toAccountView(this.ensureAccountRow(this.db, ownerUserId));
     if (this.subscriptionService) {
       accountView.subscription = this.subscriptionService.getSubscriptionForOwner(ownerUserId);
@@ -628,25 +642,42 @@ export class BillingService {
     limit: number;
     offset: number;
   } {
-    const { ownerUserId } = this.resolveSubject(actorUserId, opts.spaceId);
-    const account = this.ensureAccountRow(this.db, ownerUserId);
+    const subject = this.resolveSubject(actorUserId, opts.spaceId, {
+      requireOwnerOrAdmin: true,
+    });
+    const account = this.ensureAccountRow(this.db, subject.ownerUserId);
     const limit = Math.min(100, Math.max(1, opts.limit ?? 20));
     const offset = Math.max(0, opts.offset ?? 0);
 
-    const whereClause = opts.kind
-      ? and(eq(billingLedger.accountId, account.id), eq(billingLedger.kind, opts.kind))
-      : eq(billingLedger.accountId, account.id);
+    const conditions: SQL[] = [eq(billingLedger.accountId, account.id)];
+    if (opts.kind) {
+      conditions.push(eq(billingLedger.kind, opts.kind));
+    }
+    // Non-owner querying a team space may only see ledger entries explicitly scoped to that space.
+    if (subject.spaceId && subject.actorUserId !== subject.ownerUserId) {
+      conditions.push(eq(billingLedger.spaceId, subject.spaceId));
+    }
 
-    const allRows = this.db
+    const whereClause = conditions.length === 1 ? conditions[0]! : and(...conditions);
+    const countRow = this.db
+      .select({ count: sql<number>`count(*)` })
+      .from(billingLedger)
+      .where(whereClause)
+      .get();
+    const total = Number(countRow?.count ?? 0);
+
+    const pageRows = this.db
       .select()
       .from(billingLedger)
       .where(whereClause)
-      .orderBy(desc(billingLedger.createdAtMs), desc(sql`rowid`))
+      .orderBy(desc(billingLedger.createdAtMs), desc(billingLedger.id))
+      .limit(limit)
+      .offset(offset)
       .all();
 
     return {
-      items: allRows.slice(offset, offset + limit).map(toLedgerView),
-      total: allRows.length,
+      items: pageRows.map(toLedgerView),
+      total,
       limit,
       offset,
     };
@@ -802,7 +833,7 @@ export class BillingService {
         };
       }
 
-      const now = Date.now();
+      const now = Math.max(Date.now(), account.updatedAtMs + 1);
       const newBalance = account.balanceCents + input.amountCents;
       const nextStatus: BillingAccountStatus =
         account.status === 'exhausted' &&
@@ -1092,7 +1123,7 @@ export class BillingService {
         });
       }
 
-      const now = Date.now();
+      const now = Math.max(Date.now(), account.updatedAtMs + 1);
       const newBalance = account.balanceCents - costCents;
       const newUsed = account.usedThisPeriodCents + costCents;
 

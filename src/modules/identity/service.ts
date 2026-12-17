@@ -23,7 +23,9 @@ export interface UserSummary {
   displayName: string;
   avatarUrl: string | null;
   authProvider: string;
+  hasPassword: boolean;
   createdAtMs: number;
+  updatedAtMs: number;
 }
 
 export interface SpaceSummary {
@@ -60,7 +62,9 @@ export function toUserSummary(row: typeof users.$inferSelect): UserSummary {
     displayName: row.displayName,
     avatarUrl: row.avatarUrl ?? null,
     authProvider: row.authProvider,
+    hasPassword: Boolean(row.passwordHash),
     createdAtMs: row.createdAtMs,
+    updatedAtMs: row.updatedAtMs,
   };
 }
 
@@ -229,7 +233,21 @@ export class IdentityService {
 
     const existingByExternal = this.getUserByExternal(input.providerId, subject);
     if (existingByExternal) {
-      const defaultSpace = this.getPersonalSpace(existingByExternal.id);
+      let resolvedUser = existingByExternal;
+      const incomingDisplayName = input.displayName?.trim();
+      if (!resolvedUser.displayName.trim() && incomingDisplayName) {
+        const nextUpdatedAtMs = Math.max(Date.now(), resolvedUser.updatedAtMs + 1);
+        this.db
+          .update(users)
+          .set({
+            displayName: incomingDisplayName.slice(0, 80),
+            updatedAtMs: nextUpdatedAtMs,
+          })
+          .where(eq(users.id, resolvedUser.id))
+          .run();
+        resolvedUser = this.getUserById(resolvedUser.id) ?? resolvedUser;
+      }
+      const defaultSpace = this.getPersonalSpace(resolvedUser.id);
       if (!defaultSpace) {
         throw new AppError({
           code: 'INTERNAL_ERROR',
@@ -238,7 +256,7 @@ export class IdentityService {
         });
       }
       return {
-        user: existingByExternal,
+        user: resolvedUser,
         defaultSpace,
         linked: true,
         created: false,
@@ -258,6 +276,20 @@ export class IdentityService {
     if (cleanEmail && input.emailVerified === true) {
       const existingByEmail = this.getUserByEmail(cleanEmail);
       if (existingByEmail) {
+        // Prevent Pre-Account-Takeover: refuse silently merging an external OAuth identity
+        // into a pure unverified password account (passwordHash !== null and no verified external identity).
+        const existingExternals = this.listUserExternalIdentities(existingByEmail.id);
+        const hasVerifiedExternal = existingExternals.some((item) => item.emailVerified === true);
+        if (existingByEmail.passwordHash !== null && !hasVerifiedExternal) {
+          throw new AppError({
+            code: 'CONFLICT',
+            status: 409,
+            message:
+              'An account with this email already exists using password authentication; refusing automatic OAuth account merge',
+            details: { reason: 'pre_account_takeover_blocked', email: cleanEmail },
+          });
+        }
+
         const defaultSpace = this.getPersonalSpace(existingByEmail.id);
         if (!defaultSpace) {
           throw new AppError({
@@ -279,8 +311,22 @@ export class IdentityService {
             updatedAtMs: now,
           })
           .run();
+        let resolvedUser = existingByEmail;
+        const incomingDisplayName = input.displayName?.trim();
+        if (!resolvedUser.displayName.trim() && incomingDisplayName) {
+          const nextUpdatedAtMs = Math.max(now, resolvedUser.updatedAtMs + 1);
+          this.db
+            .update(users)
+            .set({
+              displayName: incomingDisplayName.slice(0, 80),
+              updatedAtMs: nextUpdatedAtMs,
+            })
+            .where(eq(users.id, resolvedUser.id))
+            .run();
+          resolvedUser = this.getUserById(resolvedUser.id) ?? resolvedUser;
+        }
         return {
-          user: existingByEmail,
+          user: resolvedUser,
           defaultSpace,
           linked: true,
           created: false,
@@ -487,6 +533,16 @@ export class IdentityService {
       .innerJoin(spaces, eq(spaceMembers.spaceId, spaces.id))
       .where(eq(spaceMembers.userId, userId))
       .all();
+
+    rows.sort((a, b) => {
+      const aPersonal = a.space.kind === 'personal' ? 0 : 1;
+      const bPersonal = b.space.kind === 'personal' ? 0 : 1;
+      if (aPersonal !== bPersonal) return aPersonal - bPersonal;
+      if (a.space.createdAtMs !== b.space.createdAtMs) {
+        return a.space.createdAtMs - b.space.createdAtMs;
+      }
+      return a.space.id.localeCompare(b.space.id);
+    });
 
     return rows.map(({ space, member }) =>
       this.buildSpaceSummary(space, member.role as SpaceRole, options),
@@ -759,6 +815,7 @@ export class IdentityService {
     }
 
     if (Object.keys(patch).length > 0) {
+      patch.updatedAtMs = Math.max(Date.now(), existing.updatedAtMs + 1);
       this.db.update(users).set(patch).where(eq(users.id, userId)).run();
     }
 
@@ -775,7 +832,14 @@ export class IdentityService {
         message: 'User not found',
       });
     }
-    this.db.update(users).set({ passwordHash }).where(eq(users.id, userId)).run();
+    this.db
+      .update(users)
+      .set({
+        passwordHash,
+        updatedAtMs: Math.max(Date.now(), existing.updatedAtMs + 1),
+      })
+      .where(eq(users.id, userId))
+      .run();
   }
 }
 

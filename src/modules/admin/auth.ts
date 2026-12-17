@@ -206,6 +206,8 @@ export function createRequireAdminMiddleware(deps: AdminAuthDeps): MiddlewareHan
       sessionId: verified.sessionId,
       email: user.email,
       username: user.username,
+      displayName: user.displayName,
+      avatarUrl: user.avatarUrl ?? null,
       label: resolveUserAdminLabel(user),
     };
     c.set('adminActor', actor);

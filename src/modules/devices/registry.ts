@@ -69,9 +69,139 @@ function mapDeviceRpcErrorCode(rawCode?: string): { code: ErrorCode; status: num
   }
 }
 
+const DEFAULT_HEARTBEAT_INTERVAL_MS = 30_000;
+const DEFAULT_HEARTBEAT_TIMEOUT_MS = 90_000;
+const DEFAULT_HEARTBEAT_SWEEP_INTERVAL_MS = 30_000;
+
+export interface DeviceTunnelRegistryOptions {
+  heartbeatIntervalMs?: number;
+  heartbeatTimeoutMs?: number;
+  sweepIntervalMs?: number;
+  now?: () => number;
+}
+
 export class DeviceTunnelRegistry {
   private readonly connections = new Map<string, ActiveDeviceConnection>();
   private readonly pendingRpcs = new Map<string, PendingRpc>();
+  private readonly heartbeatIntervalMs: number;
+  private readonly heartbeatTimeoutMs: number;
+  private readonly sweepIntervalMs: number;
+  private readonly now: () => number;
+  private pingTimer: ReturnType<typeof setInterval> | null = null;
+  private sweepTimer: ReturnType<typeof setInterval> | null = null;
+  private pingSeq = 0;
+
+  constructor(opts: DeviceTunnelRegistryOptions = {}) {
+    this.heartbeatIntervalMs = opts.heartbeatIntervalMs ?? DEFAULT_HEARTBEAT_INTERVAL_MS;
+    this.heartbeatTimeoutMs = opts.heartbeatTimeoutMs ?? DEFAULT_HEARTBEAT_TIMEOUT_MS;
+    this.sweepIntervalMs =
+      opts.sweepIntervalMs ??
+      (opts.heartbeatIntervalMs !== undefined &&
+      Number.isFinite(opts.heartbeatIntervalMs) &&
+      opts.heartbeatIntervalMs > 0
+        ? opts.heartbeatIntervalMs
+        : DEFAULT_HEARTBEAT_SWEEP_INTERVAL_MS);
+    this.now = opts.now ?? (() => Date.now());
+  }
+
+  getHeartbeatIntervalMs(): number {
+    return this.heartbeatIntervalMs;
+  }
+
+  getHeartbeatTimeoutMs(): number {
+    return this.heartbeatTimeoutMs;
+  }
+
+  startHeartbeatSweep(): void {
+    const canSweep = Number.isFinite(this.sweepIntervalMs) && this.sweepIntervalMs > 0;
+    const canPing = Number.isFinite(this.heartbeatIntervalMs) && this.heartbeatIntervalMs > 0;
+
+    if (canSweep && canPing && this.sweepIntervalMs === this.heartbeatIntervalMs) {
+      if (this.sweepTimer) return;
+      this.sweepTimer = setInterval(() => {
+        const now = this.now();
+        this.sweepStaleConnections(now);
+        this.pingActiveConnections(now);
+      }, this.sweepIntervalMs);
+      this.sweepTimer.unref?.();
+      return;
+    }
+
+    if (!this.sweepTimer && canSweep) {
+      this.sweepTimer = setInterval(() => {
+        this.sweepStaleConnections(this.now());
+      }, this.sweepIntervalMs);
+      this.sweepTimer.unref?.();
+    }
+    if (!this.pingTimer && canPing) {
+      this.pingTimer = setInterval(() => {
+        this.pingActiveConnections(this.now());
+      }, this.heartbeatIntervalMs);
+      this.pingTimer.unref?.();
+    }
+  }
+
+  stopHeartbeatSweep(): void {
+    if (this.sweepTimer) {
+      clearInterval(this.sweepTimer);
+      this.sweepTimer = null;
+    }
+    if (this.pingTimer) {
+      clearInterval(this.pingTimer);
+      this.pingTimer = null;
+    }
+  }
+
+  pingActiveConnections(now = this.now()): number {
+    if (this.connections.size === 0) {
+      return 0;
+    }
+    this.pingSeq = this.pingSeq >= Number.MAX_SAFE_INTEGER ? 1 : this.pingSeq + 1;
+    const payload = JSON.stringify({
+      type: 'device.ping',
+      seq: this.pingSeq,
+      tsMs: now,
+    });
+    let sent = 0;
+    for (const conn of Array.from(this.connections.values())) {
+      if (conn.socket.readyState !== 1) continue;
+      try {
+        conn.socket.send(payload);
+        sent += 1;
+      } catch {
+        // Isolate per-socket send failure; stale sockets are reaped by sweepStaleConnections
+      }
+    }
+    return sent;
+  }
+
+  sweepStaleConnections(now = this.now()): string[] {
+    const expired: string[] = [];
+    for (const [deviceId, conn] of Array.from(this.connections.entries())) {
+      if (now - conn.lastHeartbeatMs > this.heartbeatTimeoutMs) {
+        this.connections.delete(deviceId);
+        expired.push(deviceId);
+        try {
+          conn.socket.close(4000, 'HEARTBEAT_TIMEOUT');
+        } catch {
+          // Ignore close error on broken socket
+        }
+        this.rejectPendingForDevice(
+          deviceId,
+          new AppError({
+            code: 'DEVICE_OFFLINE',
+            status: 503,
+            message: `Device ${deviceId} heartbeat timed out`,
+            retryable: true,
+          }),
+        );
+      }
+    }
+    if (this.connections.size === 0) {
+      this.stopHeartbeatSweep();
+    }
+    return expired;
+  }
 
   registerConnection(conn: ActiveDeviceConnection): void {
     const existing = this.connections.get(conn.deviceId);
@@ -92,12 +222,16 @@ export class DeviceTunnelRegistry {
       );
     }
     this.connections.set(conn.deviceId, conn);
+    this.startHeartbeatSweep();
   }
 
   unregisterConnection(deviceId: string, socket: WebSocket): void {
     const existing = this.connections.get(deviceId);
     if (existing && existing.socket === socket) {
       this.connections.delete(deviceId);
+      if (this.connections.size === 0) {
+        this.stopHeartbeatSweep();
+      }
       this.rejectPendingForDevice(
         deviceId,
         new AppError({
@@ -130,10 +264,10 @@ export class DeviceTunnelRegistry {
     return count;
   }
 
-  updateHeartbeat(deviceId: string, activeJobs = 0): void {
+  updateHeartbeat(deviceId: string, activeJobs = 0, now = this.now()): void {
     const conn = this.connections.get(deviceId);
     if (!conn) return;
-    conn.lastHeartbeatMs = Date.now();
+    conn.lastHeartbeatMs = now;
     conn.activeJobs = activeJobs;
   }
 
@@ -144,10 +278,52 @@ export class DeviceTunnelRegistry {
     conn.sealIntact = sealIntact;
   }
 
+  closeForReregister(deviceId: string, reason = 'DEVICE_REREGISTERED'): void {
+    const conn = this.connections.get(deviceId);
+    if (conn) {
+      this.connections.delete(deviceId);
+      if (this.connections.size === 0) {
+        this.stopHeartbeatSweep();
+      }
+      try {
+        conn.socket.close(4008, reason);
+      } catch {
+        // Ignore close error on broken socket
+      }
+    }
+    this.rejectPendingForDevice(
+      deviceId,
+      new AppError({
+        code: 'DEVICE_OFFLINE',
+        status: 503,
+        message: 'Device was re-registered; previous tunnel closed',
+        retryable: true,
+      }),
+    );
+  }
+
+  broadcastToUser(ownerUserId: string, frame: Record<string, unknown>): number {
+    const payload = JSON.stringify(frame);
+    let sent = 0;
+    for (const conn of this.connections.values()) {
+      if (conn.ownerUserId !== ownerUserId || conn.socket.readyState !== 1) continue;
+      try {
+        conn.socket.send(payload);
+        sent += 1;
+      } catch {
+        // Isolate per-socket send failure so other devices still receive updates
+      }
+    }
+    return sent;
+  }
+
   closeForRevoke(deviceId: string, reason = 'DEVICE_REVOKED'): void {
     const conn = this.connections.get(deviceId);
     if (conn) {
       this.connections.delete(deviceId);
+      if (this.connections.size === 0) {
+        this.stopHeartbeatSweep();
+      }
       try {
         conn.socket.close(4003, reason);
       } catch {
@@ -410,6 +586,7 @@ export class DeviceTunnelRegistry {
   }
 
   closeAll(): void {
+    this.stopHeartbeatSweep();
     for (const [deviceId, conn] of this.connections.entries()) {
       try {
         conn.socket.close(1001, 'SERVER_SHUTDOWN');

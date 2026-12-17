@@ -576,6 +576,8 @@ function sanitizeGatewayHostResult(method: string, value: unknown): unknown {
 export class MobileGatewayService {
   private readonly activeSockets = new Set<WebSocket>();
   private readonly socketsBySession = new Map<string, Set<WebSocket>>();
+  private readonly socketsByUser = new Map<string, Set<WebSocket>>();
+  private readonly socketContexts = new Map<WebSocket, { userId: string; spaceId: string }>();
   private readonly connectionEvictors = new Map<
     WebSocket,
     {
@@ -636,6 +638,57 @@ export class MobileGatewayService {
 
   setUpstreamBridge(bridge: SpaceUpstreamBridge): void {
     this.upstreamBridge = bridge;
+  }
+
+  broadcastToUser(userId: string, frame: Record<string, unknown>): number {
+    const sockets = this.socketsByUser.get(userId);
+    if (!sockets || sockets.size === 0) return 0;
+    const payload = JSON.stringify(frame);
+    let sent = 0;
+    for (const socket of sockets) {
+      if (socket.readyState !== WebSocket.OPEN) continue;
+      try {
+        socket.send(payload);
+        sent += 1;
+      } catch {
+        // Isolate per-socket send error
+      }
+    }
+    return sent;
+  }
+
+  broadcastToSpace(
+    spaceId: string,
+    frame: Record<string, unknown>,
+    alsoUserId?: string,
+  ): number {
+    const targets = new Set<WebSocket>();
+    for (const [socket, ctx] of this.socketContexts.entries()) {
+      if (ctx.spaceId === spaceId || (alsoUserId && ctx.userId === alsoUserId)) {
+        targets.add(socket);
+      }
+    }
+    if (alsoUserId) {
+      const userSockets = this.socketsByUser.get(alsoUserId);
+      if (userSockets) {
+        for (const socket of userSockets) {
+          targets.add(socket);
+        }
+      }
+    }
+    if (targets.size === 0) return 0;
+    const payload = JSON.stringify(frame);
+    let sent = 0;
+    for (const socket of targets) {
+      if (socket.readyState !== WebSocket.OPEN) continue;
+      try {
+        socket.send(payload);
+        sent += 1;
+      } catch {
+        // Isolate per-socket send error
+      }
+    }
+    return sent;
   }
 
   private extractJwtFromRequest(req: IncomingMessage): {
@@ -751,6 +804,16 @@ export class MobileGatewayService {
       muxSpaceId = null;
       this.connectionEvictors.delete(socket);
       this.activeSockets.delete(socket);
+      this.socketContexts.delete(socket);
+      if (actorUserId) {
+        const userSet = this.socketsByUser.get(actorUserId);
+        if (userSet) {
+          userSet.delete(socket);
+          if (userSet.size === 0) {
+            this.socketsByUser.delete(actorUserId);
+          }
+        }
+      }
       if (authSessionId) {
         const set = this.socketsBySession.get(authSessionId);
         if (set) {
@@ -802,6 +865,14 @@ export class MobileGatewayService {
           this.socketsBySession.set(authSessionId, sessionSet);
         }
         sessionSet.add(socket);
+
+        let userSet = this.socketsByUser.get(actorUserId);
+        if (!userSet) {
+          userSet = new Set();
+          this.socketsByUser.set(actorUserId, userSet);
+        }
+        userSet.add(socket);
+        this.socketContexts.set(socket, { userId: actorUserId, spaceId: activeSpaceId });
 
         const runtime = this.deps.runtimeService.getRuntimeStatus(actorUserId, activeSpaceId);
         socket.send(
@@ -901,6 +972,7 @@ export class MobileGatewayService {
           activeSpaceId = execCtx.spaceId;
           activeRole = execCtx.role;
           executionOwnerId = execCtx.executionOwnerId;
+          this.socketContexts.set(socket, { userId: actorUserId, spaceId: activeSpaceId });
           if (muxWanted) {
             const myEpoch = ++muxEpoch;
             muxUnsub?.();
@@ -1490,5 +1562,7 @@ export class MobileGatewayService {
     this.connectionEvictors.clear();
     this.activeSockets.clear();
     this.socketsBySession.clear();
+    this.socketsByUser.clear();
+    this.socketContexts.clear();
   }
 }

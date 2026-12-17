@@ -24,6 +24,10 @@ import { AuthService, type GithubCodeExchanger } from './modules/auth/service.js
 import { createBillingRoutes } from './modules/billing/routes.js';
 import { BillingService } from './modules/billing/service.js';
 import { SubscriptionService } from './modules/billing/subscription-service.js';
+import { FailoverAndImGatewayService } from './modules/bots/failover-gateway.js';
+import { BotPlacementService } from './modules/bots/placement-service.js';
+import { createBotRoutes } from './modules/bots/routes.js';
+import { BotWakeScheduler } from './modules/bots/wake-scheduler.js';
 import {
   createMcpOAuthRoutes,
   McpOAuthService,
@@ -36,6 +40,7 @@ import {
   type UpstreamCredentialRevoker,
   type UpstreamOAuthRefresher,
 } from './modules/credentials/service.js';
+import type { DeviceTunnelRegistryOptions } from './modules/devices/registry.js';
 import { createDeviceRoutes } from './modules/devices/routes.js';
 import { DevicesService } from './modules/devices/service.js';
 import {
@@ -73,6 +78,8 @@ import { SpaceSessionService } from './modules/runtime/session-service.js';
 import { SpaceWsProxyService, assertNoPathTraversal } from './modules/runtime/space-proxy.js';
 import { createSiteStaticRoutes } from './modules/site/static.js';
 import { createDefaultLandingRoutes } from './modules/site/default-landing.js';
+import { createSwitchRoutes } from './modules/switches/routes.js';
+import { ExecutionSwitchService } from './modules/switches/service.js';
 import { AppError } from './shared/errors.js';
 import { errorJson, getRequestId, type AppEnv } from './shared/http.js';
 
@@ -90,6 +97,7 @@ export interface CreateAppOptions {
   dockerDriverOptions?: DockerSandboxDriverOptions;
   customDrivers?: Partial<Record<ExecutionMode, SandboxDriver>>;
   spaceUpstreamBridge?: SpaceUpstreamBridge;
+  deviceHeartbeat?: DeviceTunnelRegistryOptions;
   now?: () => number;
 }
 
@@ -111,6 +119,10 @@ export interface WisleCloudAppContext {
     bundle: BundleService;
     confirmation: ConfirmationService;
     session: SpaceSessionService;
+    botPlacements: BotPlacementService;
+    botWakeScheduler: BotWakeScheduler;
+    failoverGateway: FailoverAndImGatewayService;
+    switches: ExecutionSwitchService;
     mobileGateway: MobileGatewayService;
     spaceWsProxy: SpaceWsProxyService;
     metrics: CloudMetricsRegistry;
@@ -177,7 +189,9 @@ export function createWisleCloudApp(options: CreateAppOptions = {}): WisleCloudA
     credentials,
     options.mcpOAuthCodeExchanger,
   );
-  const devices = new DevicesService(config, serviceDb, identity);
+  const devices = new DevicesService(config, serviceDb, identity, {
+    registryOptions: options.deviceHeartbeat,
+  });
   const runnerTokenProvider =
     options.dockerDriverOptions?.runnerTokenProvider ??
     (options.dockerDriverOptions?.healthProbe && !options.dockerDriverOptions?.fetchImpl
@@ -217,7 +231,7 @@ export function createWisleCloudApp(options: CreateAppOptions = {}): WisleCloudA
   if (dbHandle.dialect === 'sqlite') {
     handoff.startSweepTimer();
   }
-  const confirmation = new ConfirmationService(serviceDb, identity);
+  const confirmation = new ConfirmationService(serviceDb, identity, { now: options.now });
   const session = new SpaceSessionService(serviceDb, identity, billing, {
     config,
     subscriptionService: subscription,
@@ -225,11 +239,40 @@ export function createWisleCloudApp(options: CreateAppOptions = {}): WisleCloudA
   const bundle = new BundleService(config, serviceDb, identity, session, billing, {
     subscriptionService: subscription,
   });
+  const botPlacements = new BotPlacementService(serviceDb, identity, { now: options.now });
+  confirmation.setBotPlacements(botPlacements);
+  const botWakeScheduler = new BotWakeScheduler(
+    config,
+    serviceDb,
+    identity,
+    runtime,
+    botPlacements,
+    { now: options.now },
+  );
+  const failoverGateway = new FailoverAndImGatewayService(
+    serviceDb,
+    identity,
+    runtime,
+    botPlacements,
+    { now: options.now },
+  );
+  const switches = new ExecutionSwitchService(
+    config,
+    serviceDb,
+    identity,
+    runtime,
+    session,
+    bundle,
+    botPlacements,
+    { now: options.now },
+  );
   const spaceWsProxy = new SpaceWsProxyService({
     authService: auth,
     identityService: identity,
     runtimeService: runtime,
     sessionService: session,
+    bundleService: bundle,
+    config,
   });
   const metrics = new CloudMetricsRegistry();
   const outcomeJournalDir =
@@ -305,6 +348,53 @@ export function createWisleCloudApp(options: CreateAppOptions = {}): WisleCloudA
     upstreamBridge: options.spaceUpstreamBridge,
   });
 
+  const broadcastUserProfileUpdated = (user: {
+    id: string;
+    username: string;
+    email: string;
+    displayName: string;
+    avatarUrl: string | null;
+    authProvider: string;
+    hasPassword: boolean;
+    createdAtMs: number;
+    updatedAtMs: number;
+  }) => {
+    const frame = {
+      type: 'account.profile_updated',
+      userId: user.id,
+      updatedAtMs: user.updatedAtMs,
+      user,
+    };
+    devices.registry.broadcastToUser(user.id, frame);
+    mobileGateway.broadcastToUser(user.id, frame);
+  };
+
+  const broadcastSubscriptionUpdated = (event: { userId: string; updatedAtMs: number }) => {
+    const frame = {
+      type: 'account.subscription_updated',
+      userId: event.userId,
+      updatedAtMs: event.updatedAtMs,
+    };
+    devices.registry.broadcastToUser(event.userId, frame);
+    mobileGateway.broadcastToUser(event.userId, frame);
+  };
+
+  devices.setHooks({
+    onDeviceRevoked: (event) => {
+      mobileGateway.broadcastToSpace(
+        event.spaceId,
+        {
+          type: 'devices.updated',
+          spaceId: event.spaceId,
+          deviceId: event.deviceId,
+          action: 'revoked',
+          updatedAtMs: event.revokedAtMs,
+        },
+        event.ownerUserId,
+      );
+    },
+  });
+
   const requireAuth = createRequireAuthMiddleware(auth);
   const requireRunnerAuth = createRequireAuthMiddleware(auth, { allowRunner: true });
   const app = new Hono<AppEnv>();
@@ -353,13 +443,21 @@ export function createWisleCloudApp(options: CreateAppOptions = {}): WisleCloudA
       runtimeService: runtime,
       identityService: identity,
       sessionService: session,
+      bundleService: bundle,
+      botPlacements,
+      config,
       requireAuth,
       maxProxyBodyBytes: config.maxProxyBodyBytes,
     }),
   );
 
   const v1 = new Hono<AppEnv>();
-  v1.route('/', createAuthRoutes(auth, identity, requireAuth, externalOAuth, config));
+  v1.route(
+    '/',
+    createAuthRoutes(auth, identity, requireAuth, externalOAuth, config, {
+      onUserProfileUpdated: broadcastUserProfileUpdated,
+    }),
+  );
   v1.route('/site', createPublicSiteRoutes(siteConfig));
   v1.route(
     '/billing',
@@ -372,6 +470,7 @@ export function createWisleCloudApp(options: CreateAppOptions = {}): WisleCloudA
       onAdminAuditInTx: (tx, entry) => {
         adminAudit.recordInTx(tx, entry);
       },
+      onSubscriptionUpdated: broadcastSubscriptionUpdated,
     }),
   );
   v1.route(
@@ -386,6 +485,7 @@ export function createWisleCloudApp(options: CreateAppOptions = {}): WisleCloudA
       subscription,
       devices,
       runtime,
+      onSubscriptionUpdated: broadcastSubscriptionUpdated,
     }),
   );
   v1.route('/spaces', createIdentityRoutes(identity, requireAuth, subscription));
@@ -406,6 +506,22 @@ export function createWisleCloudApp(options: CreateAppOptions = {}): WisleCloudA
   );
   v1.route(
     '/spaces',
+    createSwitchRoutes({
+      switchService: switches,
+      requireAuth,
+    }),
+  );
+  v1.route(
+    '/spaces',
+    createBotRoutes({
+      botPlacements,
+      wakeScheduler: botWakeScheduler,
+      failoverGateway,
+      requireAuth,
+    }),
+  );
+  v1.route(
+    '/spaces',
     createRuntimeRoutes({
       runtimeService: runtime,
       handoffService: handoff,
@@ -414,6 +530,7 @@ export function createWisleCloudApp(options: CreateAppOptions = {}): WisleCloudA
       bundleService: bundle,
       billingService: billing,
       subscriptionService: subscription,
+      botPlacements,
       config,
       maxBundleBytes: config.maxBundleBytes,
       requireAuth,
@@ -514,6 +631,10 @@ export function createWisleCloudApp(options: CreateAppOptions = {}): WisleCloudA
       bundle,
       confirmation,
       session,
+      botPlacements,
+      botWakeScheduler,
+      failoverGateway,
+      switches,
       mobileGateway,
       spaceWsProxy,
       metrics,

@@ -1,0 +1,137 @@
+// Complete catalog of WhaleIsle built-in bot templates across 6 categories
+// (24 classic templates + 3 ready-to-use Captain/Steward templates).
+
+export {
+  BOT_TEMPLATES_CODING,
+  BOT_TEMPLATES_RELEASES,
+  BOT_TEMPLATES_SUPPORT,
+} from './bot-template-catalog-a.js';
+
+export {
+  BOT_TEMPLATES_PLANNING,
+  BOT_TEMPLATES_OPS,
+  BOT_TEMPLATES_PERSONAL,
+} from './bot-template-catalog-b.js';
+
+export const BOT_TEMPLATES_CAPTAIN = Object.freeze([
+  {
+    id: 'engineering-captain',
+    category: 'coding',
+    name: 'Engineering captain',
+    titleZh: '研发大总管',
+    line: 'Owns a change from the first bug report through a patch, checks and review.',
+    summaryZh: '负责修复缺陷或改进功能，交付改动、验证结果和待你确认的事项。',
+    descriptionZh: '在你指定的工程里定位问题、安排修改，说明验证结果和剩余风险。',
+    firstChat: 'What needs fixing? Which project is it in? How will you know it works?',
+    firstMessageZh: '先确认三件事：要解决什么问题、在哪个项目做、怎样算完成。',
+    mascot: 'W1',
+    watches: 'The selected project, open tasks and test results',
+    watchesZh: '所选项目、未完任务和测试结果',
+    does: 'Investigate the issue, coordinate the fix and check the result against the agreed criteria.',
+    doesZh: '定位问题，安排修改，按约定的标准验证结果。',
+    reports: 'Describe what changed, what was checked and what still needs my approval.',
+    reportsZh: '说明改了什么、如何验证，还有哪些事项等我确认。',
+    connectors: ['github'],
+    schedules: [
+      {
+        id: 'captain-morning-digest',
+        when: 'Weekdays at 9:30 AM',
+        whenZh: '工作日 09:30',
+        what: 'Engineering progress and decisions',
+        whatZh: '研发进展和待确认事项',
+        rrule: '30 9 * * 1-5',
+        prompt: 'Compile a concise three-part status brief across active Work Items and worker dispatches. Highlight anything needing owner approval first.',
+      },
+    ],
+    events: [],
+    skills: ['status-brief', 'context-recall', 'decision-trail', 'interrogate-lite', 'review-and-reflect'],
+    example: [
+      'Request: In the store app, replace the endless spinner for empty searches with a helpful message.',
+      'Delivery: Empty results now say “No matches. Try a shorter keyword.” Empty and matching searches both passed. The change is ready to review.',
+    ],
+    exampleZh: [
+      '需求：商城里搜不到商品时，不要一直转圈，提示用户换个关键词。',
+      '交付：无结果时已显示「没有找到匹配项。试试更短的关键词。」有结果和无结果两种情况均已验证，改动等你验收。',
+    ],
+  },
+  {
+    id: 'ops-steward',
+    category: 'ops',
+    name: 'Operations steward',
+    titleZh: '巡航总管鱼',
+    line: 'Runs off-peak sweeps, guards budgets & webhooks, and maintains incident timelines.',
+    summaryZh: '值守日常巡检、谷段后台任务、Webhook 告警与故障时间线，严控费用上限。',
+    descriptionZh: '安排日常巡检、整理异常记录，把需要你决定的事项和预计费用一起发来。',
+    firstChat: 'Confirms your alert channels, daily budget limits, and off-peak sweep cadence before starting quiet background monitoring.',
+    firstMessageZh: '先和你确认需要值守的告警来源、日预算上限与谷段巡检窗口，确认后开始静默后台巡航。',
+    mascot: 'W4',
+    watches: 'Inbound webhooks, scheduled checks, bot budgets, and incident threads',
+    watchesZh: '入站 Webhook 事件、定时巡检任务、费用预算水位与故障线程',
+    does: 'Triages alerts, records timestamped incident timelines, defers heavy sweeps to off-peak windows, and proposes rule refinements when corrections repeat.',
+    doesZh: '按影响排查告警，记录故障经过，把耗时巡检安排在低峰期，发现反复出现的问题时提出改进建议。',
+    reports: 'Here or via bound IM channel when action is required',
+    reportsZh: '异常或需要你确认时，通过这里和已连接的消息渠道通知你。',
+    connectors: ['slack', 'github'],
+    schedules: [
+      {
+        id: 'off-peak-hygiene',
+        when: 'Nightly at 10 PM',
+        whenZh: '每晚 22:00（谷段）',
+        what: 'Off-peak ops & budget digest',
+        whatZh: '谷段巡航与费用汇总',
+        rrule: '0 22 * * *',
+        prompt: 'Review today’s alerts, webhook deliveries, and budget usage. Write a status-brief and end with NO_REPLY if everything is nominal.',
+      },
+    ],
+    events: [],
+    skills: ['status-brief', 'incident-timeline', 'decision-trail', 'review-and-reflect'],
+    example: [
+      'Handled: 14 webhook events deduplicated; nightly tidy-up ran in off-peak window ($0.12).',
+      'Blocked: Staging deploy hook failed signature check twice — rotate secret?',
+    ],
+    exampleZh: [
+      '已自动处理：去重处理 14 条 Webhook 事件；谷段记忆整理完成（费用 $0.12）。',
+      '阻塞待决：预发部署 Hook 连续两次验签失败，是否需要轮换密钥？',
+    ],
+  },
+  {
+    id: 'chief-of-staff',
+    category: 'planning',
+    name: 'Team chief of staff',
+    titleZh: '团队协调总管',
+    line: 'Coordinates teammates, confirms plans with you and summarizes progress.',
+    summaryZh: '协调多位队友，先和你确认分工，再跟进进度和交付。',
+    descriptionZh: '为跨项目工作拟定计划，协调队友并行推进，汇总各项成果。',
+    firstChat: 'Confirms the goal and who is responsible, then turns the discussion into a one-page plan.',
+    firstMessageZh: '先确认目标和各位队友的分工，再把讨论整理成一页计划。',
+    mascot: 'W7',
+    watches: 'Multi-bot group threads, open decisions, and cross-project milestones',
+    watchesZh: '多鱼群聊协作、跨项目里程碑与所有待确认工作项',
+    does: 'Coordinates specialist bots behind plan approval, builds 4-part context-recall capsules, and distills executive status briefs.',
+    doesZh: '等你批准计划后协调队友分工，归纳进展和待确认的问题。',
+    reports: 'Here, weekday mornings and after major milestones',
+    reportsZh: '每个工作日早间及关键节点后在此汇报',
+    connectors: ['slack', 'linear'],
+    schedules: [
+      {
+        id: 'weekday-exec-brief',
+        when: 'Weekdays at 9 AM',
+        whenZh: '工作日 09:00',
+        what: 'Cross-team status digest',
+        whatZh: '跨团队高层决策简报',
+        rrule: '0 9 * * 1-5',
+        prompt: 'Summarize team-wide progress with status-brief and attach a 4-part context-recall capsule for top active items.',
+      },
+    ],
+    events: [],
+    skills: ['status-brief', 'context-recall', 'spec-format', 'review-and-reflect'],
+    example: [
+      'Needs decision: Group plan for Q4 launch (3 specialists ready, awaiting approval).',
+      'Progress: Confirmed the owners and next steps for four active tasks.',
+    ],
+    exampleZh: [
+      '待确认：Q4 发布群聊协作计划（3 位专家队友已就绪，等待批准执行）。',
+      '进展：4 项进行中的工作都已明确负责人和下一步。',
+    ],
+  },
+]);

@@ -50,8 +50,20 @@ export function createDeviceRoutes(
 
   router.get('/', (c) => {
     const auth = c.get('auth');
+    const scope = c.req.query('scope')?.trim().toLowerCase();
+    const includeRevokedRaw = c.req.query('includeRevoked')?.trim().toLowerCase();
+    const includeRevoked =
+      includeRevokedRaw === undefined
+        ? true
+        : includeRevokedRaw !== 'false' && includeRevokedRaw !== '0';
+
+    if (scope === 'all') {
+      const items = devicesService.listAllUserDevices(auth.actorUserId, { includeRevoked });
+      return okJson(c, { items });
+    }
+
     const spaceId = c.req.query('spaceId') || auth.activeSpaceId;
-    const items = devicesService.listDevices(auth.actorUserId, spaceId);
+    const items = devicesService.listDevices(auth.actorUserId, spaceId, { includeRevoked });
     return okJson(c, { items });
   });
 
