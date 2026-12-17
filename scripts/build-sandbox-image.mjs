@@ -278,6 +278,19 @@ export function validateSandboxDockerfile(repoRoot = REPO_ROOT) {
     entrypointPresent: /sandbox-entrypoint\.mjs/.test(content),
   };
 
+  const dockerfileDshMatch = content.match(/@deepseek-ai\/dsh@([0-9A-Za-z._-]+)/);
+  const dockerfileDshVersion = dockerfileDshMatch?.[1] || '';
+  const whalePkgJson = JSON.parse(
+    readFileSync(join(repoRoot, 'docker', 'vendor', 'dsh-whale', 'package.json'), 'utf8'),
+  );
+  const whalePeerDshEntries = Object.entries(whalePkgJson.peerDependencies || {}).filter(([k]) =>
+    k.startsWith('@deepseek-ai/dsh-'),
+  );
+  const whalePeersSupportDockerfileDsh =
+    Boolean(dockerfileDshVersion) &&
+    whalePeerDshEntries.length > 0 &&
+    whalePeerDshEntries.every(([, range]) => String(range).includes(dockerfileDshVersion));
+
   const securityChecks = {
     tiniInit: /\/usr\/bin\/tini/.test(content),
     volumeDeclared: /^VOLUME\s+\["\/home\/wisle\/\.dsh"\]/m.test(content),
@@ -307,6 +320,7 @@ export function validateSandboxDockerfile(repoRoot = REPO_ROOT) {
       /docker\/vendor\/dsh-whale\/\s+\/opt\/wisle\/harness\/node_modules\/dsh-whale\//.test(content),
     dshSharedExportsComplete: closure.dshSharedExportsComplete,
     dshWhalePresetAndExportsComplete: closure.dshWhalePresetAndExportsComplete,
+    whalePeersSupportDockerfileDsh,
   };
 
   for (const [name, passed] of Object.entries({ ...checks, ...securityChecks })) {
