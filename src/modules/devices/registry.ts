@@ -16,6 +16,7 @@ export interface ActiveDeviceConnection {
   connectedAtMs: number;
   lastHeartbeatMs: number;
   activeJobs: number;
+  accountRemoteEnabled?: boolean;
 }
 
 export interface RpcStreamFrame {
@@ -276,6 +277,45 @@ export class DeviceTunnelRegistry {
     if (!conn) return;
     conn.trustMode = sealIntact ? trustMode : 'enforce';
     conn.sealIntact = sealIntact;
+  }
+
+  setAccountRemoteEnabled(deviceId: string, socket: WebSocket, enabled: boolean): boolean {
+    const conn = this.connections.get(deviceId);
+    if (!conn || conn.socket !== socket || conn.socket.readyState !== 1) return false;
+    conn.accountRemoteEnabled = Boolean(enabled);
+    return true;
+  }
+
+  isAccountRemoteEnabled(deviceId: string): boolean {
+    const conn = this.connections.get(deviceId);
+    return Boolean(conn && conn.socket.readyState === 1 && conn.accountRemoteEnabled === true);
+  }
+
+  sendFrameToDevice(deviceId: string, frame: Record<string, unknown>): boolean {
+    const conn = this.connections.get(deviceId);
+    if (!conn || conn.socket.readyState !== 1) return false;
+    try {
+      conn.socket.send(JSON.stringify(frame));
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  cancelRpcsForActor(
+    deviceId: string,
+    actorUserId: string,
+    reason = 'REMOTE_GRANT_REVOKED',
+  ): number {
+    let cancelled = 0;
+    for (const [rpcId, entry] of Array.from(this.pendingRpcs.entries())) {
+      if (entry.deviceId === deviceId && entry.actorUserId === actorUserId) {
+        if (this.cancelRpc(rpcId, reason)) {
+          cancelled += 1;
+        }
+      }
+    }
+    return cancelled;
   }
 
   closeForReregister(deviceId: string, reason = 'DEVICE_REREGISTERED'): void {

@@ -816,6 +816,44 @@ CREATE TABLE IF NOT EXISTS bot_reconcile_conflicts (
   updated_at_ms INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS bot_reconcile_conflicts_space_bot_idx ON bot_reconcile_conflicts(space_id, bot_id, status, created_at_ms);
+
+CREATE TABLE IF NOT EXISTS account_remote_invitations (
+  id TEXT PRIMARY KEY NOT NULL,
+  owner_user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  device_id TEXT REFERENCES devices(id) ON DELETE CASCADE,
+  target_identifier TEXT,
+  code_hash TEXT NOT NULL,
+  code_hint TEXT NOT NULL,
+  note TEXT,
+  grant_expires_in_days INTEGER,
+  status TEXT NOT NULL DEFAULT 'pending',
+  expires_at_ms INTEGER NOT NULL,
+  accepted_by_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+  accepted_at_ms INTEGER,
+  revoked_at_ms INTEGER,
+  created_at_ms INTEGER NOT NULL,
+  updated_at_ms INTEGER NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS account_remote_invitations_code_hash_uq ON account_remote_invitations(code_hash);
+CREATE INDEX IF NOT EXISTS account_remote_invitations_owner_idx ON account_remote_invitations(owner_user_id, status, created_at_ms);
+
+CREATE TABLE IF NOT EXISTS account_remote_grants (
+  id TEXT PRIMARY KEY NOT NULL,
+  owner_user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  grantee_user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  device_id TEXT REFERENCES devices(id) ON DELETE CASCADE,
+  invitation_id TEXT REFERENCES account_remote_invitations(id) ON DELETE SET NULL,
+  note TEXT,
+  expires_at_ms INTEGER,
+  revoked_at_ms INTEGER,
+  revoked_reason TEXT,
+  last_used_at_ms INTEGER,
+  created_at_ms INTEGER NOT NULL,
+  updated_at_ms INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS account_remote_grants_owner_idx ON account_remote_grants(owner_user_id, revoked_at_ms, created_at_ms);
+CREATE INDEX IF NOT EXISTS account_remote_grants_grantee_idx ON account_remote_grants(grantee_user_id, revoked_at_ms, created_at_ms);
+CREATE INDEX IF NOT EXISTS account_remote_grants_device_idx ON account_remote_grants(device_id, revoked_at_ms);
 `;
 
 function ensureSqliteColumns(rawSqlite: Database.Database): void {

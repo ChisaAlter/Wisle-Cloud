@@ -101,6 +101,7 @@ const COMPUTER_USE_METHODS = new Set([
   'input.mouse',
   'input.keyboard',
   'window.focus',
+  'account.remote',
 ]);
 
 export function resolveDeviceMethodTier(method: string): PermissionTier {

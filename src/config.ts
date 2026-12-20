@@ -87,6 +87,8 @@ export interface WisleCloudConfig {
   adminUserIds: string[];
   adminExternalSubjects: string[];
   siteDir?: string;
+  billingEnabled: boolean;
+  cloudSandboxEnabled: boolean;
   subscriptionEnforce: boolean;
   oidcIdpEnabled: boolean;
   maxProxyBodyBytes: number;
@@ -158,6 +160,8 @@ export interface ConfigOverrides {
   adminUserIds?: string[];
   adminExternalSubjects?: string[];
   siteDir?: string;
+  billingEnabled?: boolean;
+  cloudSandboxEnabled?: boolean;
   subscriptionEnforce?: boolean;
   maxProxyBodyBytes?: number;
   avatarStorageRoot?: string;
@@ -262,6 +266,8 @@ const EnvSchema = z.object({
   WISLE_ADMIN_USER_IDS: z.string().optional(),
   WISLE_ADMIN_EXTERNAL_SUBJECTS: z.string().optional(),
   WISLE_SITE_DIR: z.string().min(1).optional(),
+  WISLE_BILLING_ENABLED: z.enum(['true', 'false', '1', '0']).optional(),
+  WISLE_CLOUD_SANDBOX_ENABLED: z.enum(['true', 'false', '1', '0']).optional(),
   WISLE_SUBSCRIPTION_ENFORCE: z.enum(['true', 'false', '1', '0']).optional(),
   WISLE_OIDC_IDP_ENABLED: z.enum(['true', 'false', '1', '0']).optional(),
   WISLE_MAX_PROXY_BODY_BYTES: z.coerce.number().int().positive().optional(),
@@ -516,13 +522,28 @@ export function createConfig(
   );
   const rawSiteDir = overrides.siteDir ?? parsedEnv.WISLE_SITE_DIR;
   const siteDir = rawSiteDir?.trim() ? resolve(rawSiteDir.trim()) : undefined;
-  const subscriptionEnforce =
+  const requestedSubscriptionEnforce =
     overrides.subscriptionEnforce !== undefined
       ? overrides.subscriptionEnforce
       : parsedEnv.WISLE_SUBSCRIPTION_ENFORCE !== undefined
         ? parsedEnv.WISLE_SUBSCRIPTION_ENFORCE === 'true' ||
           parsedEnv.WISLE_SUBSCRIPTION_ENFORCE === '1'
-        : serverMode === 'official';
+        : false;
+  const billingEnabled =
+    overrides.billingEnabled !== undefined
+      ? overrides.billingEnabled
+      : parsedEnv.WISLE_BILLING_ENABLED !== undefined
+        ? parsedEnv.WISLE_BILLING_ENABLED === 'true' ||
+          parsedEnv.WISLE_BILLING_ENABLED === '1'
+        : requestedSubscriptionEnforce;
+  const cloudSandboxEnabled =
+    overrides.cloudSandboxEnabled !== undefined
+      ? overrides.cloudSandboxEnabled
+      : parsedEnv.WISLE_CLOUD_SANDBOX_ENABLED !== undefined
+        ? parsedEnv.WISLE_CLOUD_SANDBOX_ENABLED === 'true' ||
+          parsedEnv.WISLE_CLOUD_SANDBOX_ENABLED === '1'
+        : serverMode === 'self-hosted' || requestedSubscriptionEnforce;
+  const subscriptionEnforce = billingEnabled ? requestedSubscriptionEnforce : false;
   const oidcIdpEnabled =
     overrides.oidcIdpEnabled !== undefined
       ? overrides.oidcIdpEnabled
@@ -672,6 +693,8 @@ export function createConfig(
     adminUserIds,
     adminExternalSubjects,
     siteDir,
+    billingEnabled,
+    cloudSandboxEnabled,
     subscriptionEnforce,
     oidcIdpEnabled,
     maxProxyBodyBytes:

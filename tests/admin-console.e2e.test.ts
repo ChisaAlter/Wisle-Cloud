@@ -360,8 +360,8 @@ describe('Wisle-Cloud Admin Console E2E', () => {
           token: jwt,
           body: { planId: 'pro' },
         });
-        expect(billingAdmin.status).toBe(403);
-        expect(billingAdmin.json.error.code).toBe('AUTH_FORBIDDEN');
+        expect(billingAdmin.status).toBe(404);
+        expect(billingAdmin.json.error.code).toBe('BILLING_DISABLED');
       },
     );
 
@@ -2636,6 +2636,7 @@ describe('Wisle-Cloud Admin Console E2E', () => {
       '0012_bot_fencing_and_revisions',
       '0013_phase2_resident',
       '0014_phase3_failover_im_reconcile',
+      '0015_account_remote_grants',
     ]);
 
     // 2a. Upgrading DB that ran original 6-stmt 0006_admin_console

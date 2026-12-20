@@ -438,7 +438,7 @@ describe('Account Sync, Portal Routing, Session Security, Billing RBAC & Realtim
   });
 
   it('blocks non-admin team members from billing endpoints and scopes team admin ledger to spaceId without leaking owner private entries', async () => {
-    await withTempCloudServer({}, async ({ server }) => {
+    await withTempCloudServer({ config: { billingEnabled: true } }, async ({ server }) => {
       const ownerReg = await apiJson(server.baseUrl, '/api/v1/auth/register', {
         method: 'POST',
         body: { username: 'bill_owner', email: 'bill_owner@example.com', password: 'Password123!' },
@@ -573,6 +573,7 @@ describe('Account Sync, Portal Routing, Session Security, Billing RBAC & Realtim
             avatarStorageRoot: join(tmpRoot, 'avatars'),
             adminApiToken: adminTokenSecret,
             oidcIdpEnabled: true,
+            billingEnabled: true,
           },
         },
         async ({ server }) => {

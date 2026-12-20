@@ -108,7 +108,14 @@ function avatarMimeFromFilename(filename: string): string {
 const PKCE_CHALLENGE_RE = /^[A-Za-z0-9\-_]{43,128}$/;
 
 const RegisterSchema = z.object({
-  username: z.string().min(2).max(64),
+  username: z
+    .string()
+    .trim()
+    .min(2)
+    .max(64)
+    .refine((value) => !/[@\s]/.test(value), {
+      message: 'Username cannot contain @ or whitespace',
+    }),
   email: z.string().email(),
   password: z.string().min(8).max(256),
   displayName: z.string().min(1).max(100).optional(),

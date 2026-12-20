@@ -1009,3 +1009,61 @@ export const botReconcileConflicts = sqliteTable(
     ),
   ],
 );
+
+export const accountRemoteInvitations = sqliteTable(
+  'account_remote_invitations',
+  {
+    id: text('id').primaryKey(),
+    ownerUserId: text('owner_user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    deviceId: text('device_id').references(() => devices.id, { onDelete: 'cascade' }),
+    targetIdentifier: text('target_identifier'),
+    codeHash: text('code_hash').notNull(),
+    codeHint: text('code_hint').notNull(),
+    note: text('note'),
+    grantExpiresInDays: integer('grant_expires_in_days'),
+    status: text('status').notNull().default('pending'), // 'pending' | 'accepted' | 'revoked'
+    expiresAtMs: integer('expires_at_ms').notNull(),
+    acceptedByUserId: text('accepted_by_user_id').references(() => users.id, {
+      onDelete: 'set null',
+    }),
+    acceptedAtMs: integer('accepted_at_ms'),
+    revokedAtMs: integer('revoked_at_ms'),
+    createdAtMs: integer('created_at_ms').notNull(),
+    updatedAtMs: integer('updated_at_ms').notNull(),
+  },
+  (t) => [
+    uniqueIndex('account_remote_invitations_code_hash_uq').on(t.codeHash),
+    index('account_remote_invitations_owner_idx').on(t.ownerUserId, t.status, t.createdAtMs),
+  ],
+);
+
+export const accountRemoteGrants = sqliteTable(
+  'account_remote_grants',
+  {
+    id: text('id').primaryKey(),
+    ownerUserId: text('owner_user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    granteeUserId: text('grantee_user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    deviceId: text('device_id').references(() => devices.id, { onDelete: 'cascade' }),
+    invitationId: text('invitation_id').references(() => accountRemoteInvitations.id, {
+      onDelete: 'set null',
+    }),
+    note: text('note'),
+    expiresAtMs: integer('expires_at_ms'),
+    revokedAtMs: integer('revoked_at_ms'),
+    revokedReason: text('revoked_reason'),
+    lastUsedAtMs: integer('last_used_at_ms'),
+    createdAtMs: integer('created_at_ms').notNull(),
+    updatedAtMs: integer('updated_at_ms').notNull(),
+  },
+  (t) => [
+    index('account_remote_grants_owner_idx').on(t.ownerUserId, t.revokedAtMs, t.createdAtMs),
+    index('account_remote_grants_grantee_idx').on(t.granteeUserId, t.revokedAtMs, t.createdAtMs),
+    index('account_remote_grants_device_idx').on(t.deviceId, t.revokedAtMs),
+  ],
+);

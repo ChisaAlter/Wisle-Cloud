@@ -138,13 +138,15 @@ type SqliteTx = Parameters<Parameters<SqliteDb['transaction']>[0]>[0];
 
 export class BotPlacementService {
   private readonly now: () => number;
+  private readonly cloudSandboxEnabled: boolean;
 
   constructor(
     private readonly db: SqliteDb,
     private readonly identity: IdentityService,
-    options: { now?: () => number } = {},
+    options: { now?: () => number; cloudSandboxEnabled?: boolean } = {},
   ) {
     this.now = options.now ?? Date.now;
+    this.cloudSandboxEnabled = options.cloudSandboxEnabled ?? true;
   }
 
   private toView(row: typeof botPlacements.$inferSelect): BotPlacementView {
@@ -263,6 +265,14 @@ export class BotPlacementService {
     assertSafeId(spaceId, 'spaceId');
     assertSafeId(botId, 'botId');
     this.identity.resolveExecutionContext(actorUserId, spaceId, { requireWrite: true });
+    if (input.activeHostKind === 'cloud-sandbox' && !this.cloudSandboxEnabled) {
+      throw new AppError({
+        code: 'CLOUD_SANDBOX_DISABLED',
+        status: 503,
+        message:
+          'Hosted cloud sandboxes are currently paused on this server. Self-host Wisle-Cloud to run cloud sandboxes.',
+      });
+    }
     const safeFolder = assertValidBotFolder(input.folder);
 
     return this.db.transaction(

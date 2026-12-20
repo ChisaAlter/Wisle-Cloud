@@ -249,12 +249,24 @@ export function createAdminRoutes(deps: {
   const router = new Hono<AppEnv>();
   router.use('*', deps.requireAdmin);
 
+  const assertBillingEnabled = () => {
+    if (!deps.config.billingEnabled) {
+      throw new AppError({
+        code: 'BILLING_DISABLED',
+        status: 404,
+        message: 'Billing and paid subscriptions are disabled on this server',
+      });
+    }
+  };
+
   router.get('/session', (c) => {
     const actor = requireAdminActor(c);
     return okJson(c, {
       actor,
       serverId: deps.config.serverId,
       serverMode: deps.config.serverMode,
+      billingEnabled: deps.config.billingEnabled,
+      cloudSandboxEnabled: deps.config.cloudSandboxEnabled,
       subscriptionEnforce: deps.config.subscriptionEnforce,
     });
   });
@@ -267,6 +279,8 @@ export function createAdminRoutes(deps: {
       avatarUrl: actor.kind === 'admin_user' ? actor.avatarUrl : null,
       serverId: deps.config.serverId,
       serverMode: deps.config.serverMode,
+      billingEnabled: deps.config.billingEnabled,
+      cloudSandboxEnabled: deps.config.cloudSandboxEnabled,
       subscriptionEnforce: deps.config.subscriptionEnforce,
     });
   });
@@ -290,6 +304,7 @@ export function createAdminRoutes(deps: {
   });
 
   router.get('/codes', (c) => {
+    assertBillingEnabled();
     const planRaw = c.req.query('planId')?.trim();
     const planId = planRaw ? z.enum(['pro', 'max']).parse(planRaw) : undefined;
     const statusRaw = c.req.query('status')?.trim();
@@ -314,6 +329,7 @@ export function createAdminRoutes(deps: {
   });
 
   router.post('/codes', async (c) => {
+    assertBillingEnabled();
     const actor = requireAdminActor(c);
     const body = await parseJsonBody(c, CreateCodesSchema);
     const result = deps.subscription.generateRedemptionCodes(body, (tx, items) => {
@@ -340,6 +356,7 @@ export function createAdminRoutes(deps: {
   });
 
   router.post('/codes/:codeHash/disable', (c) => {
+    assertBillingEnabled();
     const actor = requireAdminActor(c);
     const codeHash = c.req.param('codeHash');
     const result = deps.subscription.disableRedemptionCode(codeHash, (tx, item) => {
@@ -362,6 +379,7 @@ export function createAdminRoutes(deps: {
   });
 
   router.post('/grants', async (c) => {
+    assertBillingEnabled();
     const actor = requireAdminActor(c);
     const body = await parseJsonBody(c, AdminGrantSchema);
     const result = await deps.subscription.adminGrantSubscription(body, actor, (tx, subscription) => {
@@ -421,6 +439,7 @@ export function createAdminRoutes(deps: {
   });
 
   router.post('/users/:userId/wallet/topup', async (c) => {
+    assertBillingEnabled();
     const actor = requireAdminActor(c);
     const userId = c.req.param('userId');
     const body = await parseJsonBody(c, AdminWalletTopupSchema);
@@ -461,6 +480,7 @@ export function createAdminRoutes(deps: {
   });
 
   router.post('/users/:userId/wallet/usage', async (c) => {
+    assertBillingEnabled();
     const actor = requireAdminActor(c);
     const userId = c.req.param('userId');
     const body = await parseJsonBody(c, AdminWalletUsageSchema);
@@ -506,6 +526,7 @@ export function createAdminRoutes(deps: {
   });
 
   router.post('/users/:userId/wallet/quota', async (c) => {
+    assertBillingEnabled();
     const actor = requireAdminActor(c);
     const userId = c.req.param('userId');
     const body = await parseJsonBody(c, AdminWalletQuotaSchema);
@@ -541,6 +562,7 @@ export function createAdminRoutes(deps: {
   });
 
   router.get('/ledger', (c) => {
+    assertBillingEnabled();
     const kindRaw = c.req.query('kind')?.trim();
     const kind = kindRaw ? z.enum(['topup', 'usage', 'adjustment', 'refund']).parse(kindRaw) : undefined;
     const actorTypeRaw = c.req.query('actorType')?.trim();
@@ -564,6 +586,7 @@ export function createAdminRoutes(deps: {
   });
 
   router.get('/usage', (c) => {
+    assertBillingEnabled();
     const kindRaw = c.req.query('kind')?.trim();
     const kind = kindRaw
       ? z.enum(['llm_tokens', 'sandbox_time', 'mixed', 'custom']).parse(kindRaw)
@@ -689,10 +712,12 @@ export function createAdminRoutes(deps: {
   });
 
   router.get('/wal', (c) => {
+    assertBillingEnabled();
     return okJson(c, deps.queries.inspectWal());
   });
 
   router.post('/wal/replay', async (c) => {
+    assertBillingEnabled();
     const actor = requireAdminActor(c);
     const outcome = await executeAuditedExternalOperation({
       c,

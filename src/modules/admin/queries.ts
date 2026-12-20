@@ -61,6 +61,8 @@ export interface AdminOverviewSnapshot {
     serverId: string;
     serverMode: ServerMode;
     dialect: DbDialect;
+    billingEnabled: boolean;
+    cloudSandboxEnabled: boolean;
     subscriptionEnforce: boolean;
     uptimeSec: number;
     totalHttpRequests: number;
@@ -171,6 +173,8 @@ export class AdminQueryService {
         serverId: this.deps.config.serverId,
         serverMode: this.deps.config.serverMode,
         dialect: this.deps.config.dbDialect,
+        billingEnabled: this.deps.config.billingEnabled,
+        cloudSandboxEnabled: this.deps.config.cloudSandboxEnabled,
         subscriptionEnforce: this.deps.config.subscriptionEnforce,
         uptimeSec: this.deps.metrics.getUptimeSec(),
         totalHttpRequests: this.deps.metrics.getTotalHttpRequests(),

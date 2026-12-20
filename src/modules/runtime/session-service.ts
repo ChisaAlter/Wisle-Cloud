@@ -94,8 +94,9 @@ export class SpaceSessionService {
   }
 
   private assertSessionBillingQuota(ownerUserId: string): void {
+    if (!this.config?.billingEnabled) return;
     const allowZeroBalanceForIncludedPlan = Boolean(
-      this.config?.subscriptionEnforce &&
+      this.config.subscriptionEnforce &&
         this.subscriptionService?.hasActiveIncludedMinutes(ownerUserId),
     );
     this.billing?.assertQuotaAvailable(ownerUserId, 0, {

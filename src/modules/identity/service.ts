@@ -98,8 +98,9 @@ export class IdentityService {
       : null;
     const explicit = explicitSize !== null;
     const enforce = this.config?.subscriptionEnforce ?? false;
+    const cloudSandboxEnabled = this.config ? this.config.cloudSandboxEnabled : true;
     let effectiveSize: SandboxMachineSize = explicitSize ?? 's_1c2g';
-    let sandboxConfigAllowed = role === 'owner' || role === 'admin';
+    let sandboxConfigAllowed = cloudSandboxEnabled && (role === 'owner' || role === 'admin');
 
     if (enforce && this.subscriptionService) {
       if (options.isUncommittedNewUser) {
@@ -440,6 +441,13 @@ export class IdentityService {
 
     const username = input.username.trim().toLowerCase();
     const email = input.email.trim().toLowerCase();
+    if (!username || /[@\s]/.test(username)) {
+      throw new AppError({
+        code: 'VALIDATION_ERROR',
+        status: 400,
+        message: 'Username cannot contain @ or whitespace',
+      });
+    }
 
     const existingName = this.db.select().from(users).where(eq(users.username, username)).get();
     if (existingName) {
@@ -613,6 +621,14 @@ export class IdentityService {
     subscriptionService?: SubscriptionService,
   ): SpaceSummary {
     const execCtx = this.resolveExecutionContext(actorUserId, spaceId, { requireAdmin: true });
+    if (this.config && !this.config.cloudSandboxEnabled) {
+      throw new AppError({
+        code: 'CLOUD_SANDBOX_DISABLED',
+        status: 503,
+        message:
+          'Hosted cloud sandboxes are currently paused on this server. Self-host Wisle-Cloud to run cloud sandboxes.',
+      });
+    }
     const subSvc = subscriptionService ?? this.subscriptionService;
     subSvc?.assertMachineSizeAllowed(execCtx.executionOwnerId, input.machineSize);
 

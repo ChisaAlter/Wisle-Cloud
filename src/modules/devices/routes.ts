@@ -1,6 +1,8 @@
 import { Hono, type MiddlewareHandler } from 'hono';
 import { z } from 'zod';
+import { AppError } from '../../shared/errors.js';
 import { okJson, parseJsonBody, type AppEnv } from '../../shared/http.js';
+import { isRunnerSessionId } from '../auth/service.js';
 import type { DevicesService } from './service.js';
 
 const RegisterDeviceSchema = z.object({
@@ -30,6 +32,48 @@ const DeviceRpcSchema = z.object({
 const CancelRpcSchema = z.object({
   reason: z.string().min(1).max(200).optional(),
 });
+
+const AccountRemoteActionSchema = z
+  .object({
+    action: z.enum(['open', 'renew', 'close']),
+    leaseId: z.string().regex(/^[0-9a-f-]{36}$/),
+    publicKey: z.string().regex(/^[A-Za-z0-9_-]{342}$/).optional(),
+  })
+  .superRefine((val, ctx) => {
+    if (val.action === 'open' && !val.publicKey) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['publicKey'],
+        message: 'publicKey is required when opening an account remote lease',
+      });
+    }
+  });
+
+const CreateRemoteInvitationSchema = z.object({
+  deviceId: z.string().min(1).max(128).nullable().optional(),
+  targetIdentifier: z.string().min(1).max(160).nullable().optional(),
+  note: z.string().max(200).nullable().optional(),
+  expiresInHours: z.number().int().min(1).max(720).optional(),
+  grantExpiresInDays: z.number().int().min(1).max(365).nullable().optional(),
+});
+
+const AcceptRemoteInvitationSchema = z.object({
+  code: z.string().min(8).max(200),
+});
+
+const RevokeGrantSchema = z.object({
+  reason: z.string().min(1).max(200).optional(),
+});
+
+function assertUserSessionNotRunner(auth: { sessionId: string; sessionKind?: string }): void {
+  if (isRunnerSessionId(auth.sessionId) || auth.sessionKind === 'runner') {
+    throw new AppError({
+      code: 'AUTH_FORBIDDEN',
+      status: 403,
+      message: 'Runner control tokens cannot access account remote interconnection',
+    });
+  }
+}
 
 export function createDeviceRoutes(
   devicesService: DevicesService,
@@ -65,6 +109,84 @@ export function createDeviceRoutes(
     const spaceId = c.req.query('spaceId') || auth.activeSpaceId;
     const items = devicesService.listDevices(auth.actorUserId, spaceId, { includeRevoked });
     return okJson(c, { items });
+  });
+
+  // Account-to-account remote interconnection routes MUST precede `/:id`!
+  router.get('/account-remote', (c) => {
+    const auth = c.get('auth');
+    assertUserSessionNotRunner(auth);
+    const items = devicesService.accountRemote.listAccountRemoteComputers(auth.actorUserId);
+    return okJson(c, { items });
+  });
+
+  router.get('/account-remote/access', (c) => {
+    const auth = c.get('auth');
+    assertUserSessionNotRunner(auth);
+    const snapshot = devicesService.accountRemote.listAccess(auth.actorUserId);
+    return okJson(c, snapshot);
+  });
+
+  router.post('/account-remote/invitations', async (c) => {
+    const auth = c.get('auth');
+    assertUserSessionNotRunner(auth);
+    const rawText = await c.req.text();
+    const body = rawText.trim()
+      ? CreateRemoteInvitationSchema.parse(JSON.parse(rawText))
+      : {};
+    const created = devicesService.accountRemote.createInvitation(auth.actorUserId, body);
+    return okJson(c, created, 201);
+  });
+
+  router.delete('/account-remote/invitations/:invitationId', (c) => {
+    const auth = c.get('auth');
+    assertUserSessionNotRunner(auth);
+    const res = devicesService.accountRemote.revokeInvitation(
+      auth.actorUserId,
+      c.req.param('invitationId'),
+    );
+    return okJson(c, res);
+  });
+
+  router.post('/account-remote/invitations/accept', async (c) => {
+    const auth = c.get('auth');
+    assertUserSessionNotRunner(auth);
+    const body = await parseJsonBody(c, AcceptRemoteInvitationSchema);
+    const accepted = devicesService.accountRemote.acceptInvitation(auth.actorUserId, body.code);
+    return okJson(c, accepted, 201);
+  });
+
+  router.delete('/account-remote/grants/:grantId', async (c) => {
+    const auth = c.get('auth');
+    assertUserSessionNotRunner(auth);
+    const rawText = await c.req.text();
+    const body = rawText.trim() ? RevokeGrantSchema.parse(JSON.parse(rawText)) : {};
+    const res = devicesService.accountRemote.revokeGrant(
+      auth.actorUserId,
+      c.req.param('grantId'),
+      body.reason,
+    );
+    return okJson(c, res);
+  });
+
+  router.post('/:id/account-remote', async (c) => {
+    const auth = c.get('auth');
+    assertUserSessionNotRunner(auth);
+    const body = await parseJsonBody(c, AccountRemoteActionSchema);
+    const abortController = new AbortController();
+    c.req.raw.signal?.addEventListener(
+      'abort',
+      () => abortController.abort('HTTP_CLIENT_DISCONNECTED'),
+      { once: true },
+    );
+    const result = await devicesService.accountRemote.dispatchAccountRemoteAction({
+      actorUserId: auth.actorUserId,
+      deviceId: c.req.param('id'),
+      action: body.action,
+      leaseId: body.leaseId,
+      publicKey: body.publicKey,
+      signal: abortController.signal,
+    });
+    return okJson(c, result);
   });
 
   router.get('/:id', (c) => {

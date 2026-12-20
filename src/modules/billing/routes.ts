@@ -122,8 +122,22 @@ export function createBillingRoutes(
       identityService: options.identityService,
     });
   const subService = options.subscriptionService;
+  const billingEnabled = options.config ? options.config.billingEnabled : false;
   const enforceSubscriptions = options.config?.subscriptionEnforce ?? false;
-  const requireWalletMutationAuth = enforceSubscriptions ? requireAdmin : requireAuth;
+  const requireAdminWalletMutation =
+    enforceSubscriptions || options.config?.serverMode === 'official';
+  const requireWalletMutationAuth = requireAdminWalletMutation ? requireAdmin : requireAuth;
+
+  router.use('*', async (_c, next) => {
+    if (!billingEnabled) {
+      throw new AppError({
+        code: 'BILLING_DISABLED',
+        status: 404,
+        message: 'Billing and paid subscriptions are disabled on this server',
+      });
+    }
+    await next();
+  });
 
   // Public subscription catalog (no auth required)
   router.get('/plans', (c) => {
@@ -202,7 +216,7 @@ export function createBillingRoutes(
 
   router.post('/topup', requireWalletMutationAuth, async (c) => {
     const body = await parseJsonBody(c, TopupSchema);
-    if (enforceSubscriptions) {
+    if (requireAdminWalletMutation) {
       const actor = c.get('adminActor');
       const result = billingService.adminTopup(
         body,
@@ -254,7 +268,7 @@ export function createBillingRoutes(
 
   router.post('/usage', requireWalletMutationAuth, async (c) => {
     const body = await parseJsonBody(c, UsageSchema);
-    if (enforceSubscriptions) {
+    if (requireAdminWalletMutation) {
       const actor = c.get('adminActor');
       const result = billingService.adminRecordUsage(
         body,
@@ -304,7 +318,7 @@ export function createBillingRoutes(
 
   router.post('/quota', requireWalletMutationAuth, async (c) => {
     const body = await parseJsonBody(c, QuotaSchema);
-    if (enforceSubscriptions) {
+    if (requireAdminWalletMutation) {
       const actor = c.get('adminActor');
       const result = billingService.adminUpdateQuota(
         body,

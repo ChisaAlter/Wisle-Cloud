@@ -439,6 +439,7 @@ export class FailoverAndImGatewayService {
     assertSafeId(spaceId, 'spaceId');
     assertSafeId(botId, 'botId');
     this.identity.resolveExecutionContext(actorUserId, spaceId, { requireWrite: true });
+    this.runtimeService.assertExecutionModeAllowed('cloud_sandbox');
 
     if (input.allowOfflineAuthoritativeExecution === true) {
       throw new AppError({

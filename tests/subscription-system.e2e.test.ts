@@ -398,7 +398,9 @@ describe('Wisle-Cloud Subscription System, Machine Specs, Codes, Anti-Abuse Gate
     expect(selfHostedDefault.adminApiToken).toBeUndefined();
 
     const officialDefault = createConfig({ serverMode: 'official' }, {});
-    expect(officialDefault.subscriptionEnforce).toBe(true);
+    expect(officialDefault.billingEnabled).toBe(false);
+    expect(officialDefault.cloudSandboxEnabled).toBe(false);
+    expect(officialDefault.subscriptionEnforce).toBe(false);
     expect(officialDefault.defaultExecutionMode).toBe('cloud_sandbox');
 
     const officialOverride = createConfig(
@@ -456,8 +458,8 @@ describe('Wisle-Cloud Subscription System, Machine Specs, Codes, Anti-Abuse Gate
   });
 
   it('serves public /plans, enforces fail-closed admin token, and runs code generation/redeem/upgrade/extend/downgrade-reject/expiry lifecycle', async () => {
-    // 1. Fail-closed 403 AUTH_FORBIDDEN when adminApiToken is unset
-    await withTempCloudServer({}, async ({ server }) => {
+    // 1. Fail-closed 403 AUTH_FORBIDDEN when adminApiToken is unset (when billingEnabled is explicitly enabled)
+    await withTempCloudServer({ config: { billingEnabled: true } }, async ({ server }) => {
       const plansRes = await apiJson(server.baseUrl, '/api/v1/billing/plans');
       expect(plansRes.status).toBe(200);
       expect(plansRes.json.data.enforcementEnabled).toBe(false);
@@ -1640,7 +1642,9 @@ describe('Wisle-Cloud Subscription System, Machine Specs, Codes, Anti-Abuse Gate
       `);
       raw.close();
 
-      await withTempCloudServer({ config: { sqlitePath: legacySqlite } }, async ({ server }) => {
+      await withTempCloudServer(
+        { config: { sqlitePath: legacySqlite, billingEnabled: true } },
+        async ({ server }) => {
         const reg = await apiJson(server.baseUrl, '/api/v1/auth/register', {
           method: 'POST',
           body: { username: 'mig_user', email: 'mig@example.com', password: 'password123' },

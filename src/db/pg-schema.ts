@@ -1008,3 +1008,61 @@ export const pgBotReconcileConflicts = pgTable(
     ),
   ],
 );
+
+export const pgAccountRemoteInvitations = pgTable(
+  'account_remote_invitations',
+  {
+    id: text('id').primaryKey(),
+    ownerUserId: text('owner_user_id')
+      .notNull()
+      .references(() => pgUsers.id, { onDelete: 'cascade' }),
+    deviceId: text('device_id').references(() => pgDevices.id, { onDelete: 'cascade' }),
+    targetIdentifier: text('target_identifier'),
+    codeHash: text('code_hash').notNull(),
+    codeHint: text('code_hint').notNull(),
+    note: text('note'),
+    grantExpiresInDays: integer('grant_expires_in_days'),
+    status: text('status').notNull().default('pending'),
+    expiresAtMs: bigint('expires_at_ms', { mode: 'number' }).notNull(),
+    acceptedByUserId: text('accepted_by_user_id').references(() => pgUsers.id, {
+      onDelete: 'set null',
+    }),
+    acceptedAtMs: bigint('accepted_at_ms', { mode: 'number' }),
+    revokedAtMs: bigint('revoked_at_ms', { mode: 'number' }),
+    createdAtMs: bigint('created_at_ms', { mode: 'number' }).notNull(),
+    updatedAtMs: bigint('updated_at_ms', { mode: 'number' }).notNull(),
+  },
+  (t) => [
+    uniqueIndex('account_remote_invitations_code_hash_uq').on(t.codeHash),
+    index('account_remote_invitations_owner_idx').on(t.ownerUserId, t.status, t.createdAtMs),
+  ],
+);
+
+export const pgAccountRemoteGrants = pgTable(
+  'account_remote_grants',
+  {
+    id: text('id').primaryKey(),
+    ownerUserId: text('owner_user_id')
+      .notNull()
+      .references(() => pgUsers.id, { onDelete: 'cascade' }),
+    granteeUserId: text('grantee_user_id')
+      .notNull()
+      .references(() => pgUsers.id, { onDelete: 'cascade' }),
+    deviceId: text('device_id').references(() => pgDevices.id, { onDelete: 'cascade' }),
+    invitationId: text('invitation_id').references(() => pgAccountRemoteInvitations.id, {
+      onDelete: 'set null',
+    }),
+    note: text('note'),
+    expiresAtMs: bigint('expires_at_ms', { mode: 'number' }),
+    revokedAtMs: bigint('revoked_at_ms', { mode: 'number' }),
+    revokedReason: text('revoked_reason'),
+    lastUsedAtMs: bigint('last_used_at_ms', { mode: 'number' }),
+    createdAtMs: bigint('created_at_ms', { mode: 'number' }).notNull(),
+    updatedAtMs: bigint('updated_at_ms', { mode: 'number' }).notNull(),
+  },
+  (t) => [
+    index('account_remote_grants_owner_idx').on(t.ownerUserId, t.revokedAtMs, t.createdAtMs),
+    index('account_remote_grants_grantee_idx').on(t.granteeUserId, t.revokedAtMs, t.createdAtMs),
+    index('account_remote_grants_device_idx').on(t.deviceId, t.revokedAtMs),
+  ],
+);

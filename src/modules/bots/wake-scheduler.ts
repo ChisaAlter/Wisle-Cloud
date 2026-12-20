@@ -75,7 +75,7 @@ export class BotWakeScheduler {
   private readonly fetchImpl: typeof fetch;
 
   constructor(
-    private readonly config: Pick<WisleCloudConfig, 'jwtSecret'>,
+    private readonly config: Pick<WisleCloudConfig, 'jwtSecret' | 'cloudSandboxEnabled'>,
     private readonly db: SqliteDb,
     private readonly identity: IdentityService,
     private readonly runtimeService: SpaceRuntimeService,
@@ -190,6 +190,18 @@ export class BotWakeScheduler {
     const spaceId = assertSafeId(input.spaceId, 'spaceId');
     this.identity.resolveExecutionContext(input.actorUserId, spaceId, { requireWrite: true });
     const nowMs = input.nowMs ?? this.now();
+    if (!this.config.cloudSandboxEnabled) {
+      return {
+        spaceId,
+        nowMs,
+        scanned: 0,
+        executed: 0,
+        duplicates: 0,
+        skipped: 0,
+        failed: 0,
+        results: [],
+      };
+    }
 
     interface ClaimedDueTask {
       botId: string;

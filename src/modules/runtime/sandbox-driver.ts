@@ -777,7 +777,7 @@ export class SpaceRuntimeService {
           this.dockerDriver?.rebindPeriodStart(ownerUserId, newPeriodStartMs),
       });
     }
-    if (this.dockerDriver) {
+    if (this.dockerDriver && this.config.cloudSandboxEnabled) {
       void this.reconcilePersistedCloudRuntimes();
     }
   }
@@ -1576,6 +1576,15 @@ export class SpaceRuntimeService {
   }
 
   assertExecutionModeAllowed(mode: ExecutionMode): void {
+    if (mode === 'cloud_sandbox' && !this.config.cloudSandboxEnabled) {
+      throw new AppError({
+        code: 'CLOUD_SANDBOX_DISABLED',
+        status: 503,
+        message:
+          'Hosted cloud sandboxes are currently paused on this server. Self-host Wisle-Cloud to run cloud sandboxes.',
+        details: { executionMode: mode },
+      });
+    }
     if (
       mode === 'self_hosted_process' &&
       (this.config.serverMode === 'official' || this.config.subscriptionEnforce)
@@ -1860,6 +1869,18 @@ export class SpaceRuntimeService {
     const stopped = await this.drivers[mode].stop(spaceId);
     this.persistDescriptor(stopped);
     return stopped;
+  }
+
+  resolveWakeExecutionMode(actorUserId: string, spaceId: string): ExecutionMode {
+    this.identity.resolveExecutionContext(actorUserId, spaceId, {
+      requireWrite: true,
+    });
+    const row = this.db
+      .select()
+      .from(spaceRuntimes)
+      .where(eq(spaceRuntimes.spaceId, spaceId))
+      .get();
+    return (row?.executionMode as ExecutionMode | undefined) ?? this.config.defaultExecutionMode;
   }
 
   async wakeRuntime(actorUserId: string, spaceId: string): Promise<SandboxInstanceDescriptor> {

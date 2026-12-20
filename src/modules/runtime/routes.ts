@@ -194,9 +194,10 @@ export function createRuntimeRoutes(deps: {
     const effectiveMode = body.mode ?? deps.config?.defaultExecutionMode ?? 'self_hosted_process';
     deps.runtimeService.assertExecutionModeAllowed(effectiveMode);
     if (
-      effectiveMode !== 'cloud_sandbox' ||
-      !deps.subscriptionService ||
-      !deps.config?.subscriptionEnforce
+      deps.config?.billingEnabled === true &&
+      (effectiveMode !== 'cloud_sandbox' ||
+        !deps.subscriptionService ||
+        !deps.config?.subscriptionEnforce)
     ) {
       deps.billingService?.assertSpaceQuotaForActor(auth.actorUserId, spaceId);
     }
@@ -216,7 +217,14 @@ export function createRuntimeRoutes(deps: {
   router.post('/:spaceId/runtime/wake', async (c) => {
     const auth = c.get('auth');
     const spaceId = c.req.param('spaceId');
-    if (!deps.subscriptionService || !deps.config?.subscriptionEnforce) {
+    const effectiveMode = deps.runtimeService.resolveWakeExecutionMode(auth.actorUserId, spaceId);
+    deps.runtimeService.assertExecutionModeAllowed(effectiveMode);
+    if (
+      deps.config?.billingEnabled === true &&
+      (effectiveMode !== 'cloud_sandbox' ||
+        !deps.subscriptionService ||
+        !deps.config?.subscriptionEnforce)
+    ) {
       deps.billingService?.assertSpaceQuotaForActor(auth.actorUserId, spaceId);
     }
     const descriptor = await deps.runtimeService.wakeRuntime(auth.actorUserId, spaceId);

@@ -243,7 +243,10 @@ export function createWisleCloudApp(options: CreateAppOptions = {}): WisleCloudA
   const bundle = new BundleService(config, serviceDb, identity, session, billing, {
     subscriptionService: subscription,
   });
-  const botPlacements = new BotPlacementService(serviceDb, identity, { now: options.now });
+  const botPlacements = new BotPlacementService(serviceDb, identity, {
+    now: options.now,
+    cloudSandboxEnabled: config.cloudSandboxEnabled,
+  });
   confirmation.setBotPlacements(botPlacements);
   const botWakeScheduler = new BotWakeScheduler(
     config,

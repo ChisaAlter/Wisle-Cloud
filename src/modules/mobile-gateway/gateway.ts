@@ -795,6 +795,16 @@ export class MobileGatewayService {
     requireWrite: boolean,
   ): Promise<SandboxInstanceDescriptor> {
     const runtime = this.deps.runtimeService.getRuntimeStatus(actorUserId, spaceId);
+    if (!this.deps.config.cloudSandboxEnabled) {
+      if (runtime.executionMode === 'cloud_sandbox' || this.deps.config.serverMode === 'official') {
+        return {
+          ...runtime,
+          state: 'stopped',
+          upstreamBaseUrl: undefined,
+        };
+      }
+      return runtime;
+    }
     const officialOrEnforced =
       this.deps.config.subscriptionEnforce || this.deps.config.serverMode === 'official';
     const enforceCloudGate = officialOrEnforced || runtime.executionMode === 'cloud_sandbox';
@@ -1218,11 +1228,12 @@ export class MobileGatewayService {
       cloudRuntime = await this.resolveCloudUpstreamRuntime(actorUserId, spaceId, false);
     } catch (err) {
       const canDegradeControlPlaneOnly =
-        hasOnlineDevice &&
         err instanceof AppError &&
-        (err.code === 'SUBSCRIPTION_REQUIRED' ||
-          err.code === 'PLAN_LIMIT_EXCEEDED' ||
-          err.code === 'QUOTA_EXCEEDED');
+        (err.code === 'CLOUD_SANDBOX_DISABLED' ||
+          (hasOnlineDevice &&
+            (err.code === 'SUBSCRIPTION_REQUIRED' ||
+              err.code === 'PLAN_LIMIT_EXCEEDED' ||
+              err.code === 'QUOTA_EXCEEDED')));
       if (!canDegradeControlPlaneOnly) {
         throw err;
       }

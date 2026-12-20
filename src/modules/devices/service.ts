@@ -10,6 +10,7 @@ import { AppError } from '../../shared/errors.js';
 import { sha256Hex } from '../auth/crypto.js';
 import { IdentityService, newId } from '../identity/service.js';
 import type { AdminAuditTx } from '../admin/audit.js';
+import { AccountRemoteService } from './account-remote-service.js';
 import {
   DeviceTunnelRegistry,
   type ActiveRpcInfo,
@@ -94,6 +95,10 @@ const TunnelFrameSchema = z.discriminatedUnion('type', [
     sealIntact: z.boolean(),
   }),
   z.object({
+    type: z.literal('device.account_remote'),
+    enabled: z.boolean(),
+  }),
+  z.object({
     type: z.literal('rpc.response'),
     rpcId: z.string().min(1),
     ok: z.boolean(),
@@ -120,6 +125,7 @@ export interface DevicesServiceOptions {
 
 export class DevicesService {
   readonly registry: DeviceTunnelRegistry;
+  readonly accountRemote: AccountRemoteService;
   private readonly now: () => number;
   private hooks: DevicesServiceHooks = {};
 
@@ -131,6 +137,9 @@ export class DevicesService {
   ) {
     this.now = options.registryOptions?.now ?? (() => Date.now());
     this.registry = new DeviceTunnelRegistry(options.registryOptions);
+    this.accountRemote = new AccountRemoteService(this.db, this.identity, this.registry, {
+      now: this.now,
+    });
   }
 
   setHooks(hooks: DevicesServiceHooks): void {
@@ -355,6 +364,7 @@ export class DevicesService {
     }
 
     this.registry.closeForRevoke(deviceId, 'DEVICE_REVOKED');
+    this.accountRemote.onDeviceDisconnected(deviceId);
     const updated = this.db.select().from(devices).where(eq(devices.id, deviceId)).get()!;
     try {
       this.hooks.onDeviceRevoked?.({
@@ -546,6 +556,13 @@ export class DevicesService {
     signal?: AbortSignal;
     onStream?: (frame: RpcStreamFrame) => void;
   }): Promise<unknown> {
+    if (input.method.trim() === 'account.remote') {
+      throw new AppError({
+        code: 'DEVICE_TRUST_DENIED',
+        status: 403,
+        message: 'account.remote must be invoked via /api/v1/devices/:id/account-remote',
+      });
+    }
     const row = this.db.select().from(devices).where(eq(devices.id, input.deviceId)).get();
     if (!row) {
       throw new AppError({
@@ -811,6 +828,15 @@ export class DevicesService {
           })
           .where(eq(devices.id, authenticatedDeviceId))
           .run();
+      } else if (frame.type === 'device.account_remote') {
+        const updated = this.registry.setAccountRemoteEnabled(
+          authenticatedDeviceId,
+          socket,
+          frame.enabled,
+        );
+        if (updated) {
+          this.accountRemote.onDeviceStateChanged(authenticatedDeviceId, frame.enabled);
+        }
       } else if (frame.type === 'rpc.stream') {
         this.registry.handleRpcStream({
           rpcId: frame.rpcId,
@@ -826,7 +852,11 @@ export class DevicesService {
     socket.on('close', () => {
       clearTimeout(handshakeTimer);
       if (authenticatedDeviceId) {
+        const wasCurrent = this.registry.getConnection(authenticatedDeviceId)?.socket === socket;
         this.registry.unregisterConnection(authenticatedDeviceId, socket);
+        if (wasCurrent) {
+          this.accountRemote.onDeviceDisconnected(authenticatedDeviceId);
+        }
       }
     });
   }

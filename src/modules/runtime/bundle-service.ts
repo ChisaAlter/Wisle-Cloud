@@ -1549,14 +1549,16 @@ export class BundleService {
     const execCtx = this.identity.resolveExecutionContext(actorUserId, spaceId, {
       requireWrite: true,
     });
-    this.subscriptionService?.assertBundleAllowed(execCtx.executionOwnerId, 0);
-    const allowIncludedZeroBalance = Boolean(
-      this.config.subscriptionEnforce &&
-        this.subscriptionService?.hasActiveIncludedMinutes(execCtx.executionOwnerId),
-    );
-    this.billingService?.assertQuotaAvailable(execCtx.executionOwnerId, 0, {
-      allowZeroBalanceForIncludedPlan: allowIncludedZeroBalance,
-    });
+    if (this.config.billingEnabled) {
+      this.subscriptionService?.assertBundleAllowed(execCtx.executionOwnerId, 0);
+      const allowIncludedZeroBalance = Boolean(
+        this.config.subscriptionEnforce &&
+          this.subscriptionService?.hasActiveIncludedMinutes(execCtx.executionOwnerId),
+      );
+      this.billingService?.assertQuotaAvailable(execCtx.executionOwnerId, 0, {
+        allowZeroBalanceForIncludedPlan: allowIncludedZeroBalance,
+      });
+    }
 
     const expectedBundleSha = assertSafeSha256(input.bundleSha256, 'bundleSha256');
     const manifest = ManifestSchema.parse(input.manifest) as BundleManifestV1;

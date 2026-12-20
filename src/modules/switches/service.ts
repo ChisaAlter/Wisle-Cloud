@@ -248,7 +248,7 @@ export class ExecutionSwitchService {
   private readonly fetchImpl?: typeof fetch;
 
   constructor(
-    private readonly config: Pick<WisleCloudConfig, 'jwtSecret'>,
+    private readonly config: Pick<WisleCloudConfig, 'jwtSecret' | 'cloudSandboxEnabled'>,
     private readonly db: SqliteDb,
     private readonly identity: IdentityService,
     private readonly runtimeService: SpaceRuntimeService,
@@ -346,6 +346,14 @@ export class ExecutionSwitchService {
 
     const sourceHost = normalizeHost(input.sourceHost);
     const targetHost = normalizeHost(input.targetHost);
+    if (targetHost.kind === 'cloud-sandbox' && !this.config.cloudSandboxEnabled) {
+      throw new AppError({
+        code: 'CLOUD_SANDBOX_DISABLED',
+        status: 503,
+        message:
+          'Hosted cloud sandboxes are currently paused on this server. Self-host Wisle-Cloud to run cloud sandboxes.',
+      });
+    }
     const resolvedSourceEpoch =
       typeof input.sourceEpoch === 'number' && Number.isInteger(input.sourceEpoch) && input.sourceEpoch >= 1
         ? input.sourceEpoch

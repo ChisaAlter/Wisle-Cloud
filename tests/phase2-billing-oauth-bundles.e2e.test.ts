@@ -23,7 +23,7 @@ function makeJsonResponse(body: unknown, status = 200): Response {
 
 describe('Wisle-Cloud Wave 3: Billing, External OAuth/OIDC & Portable Session Bundle v1', () => {
   it('supports idempotent topup, usage deduction, ledger pagination, RBAC, and fail-closed 402 QUOTA_EXCEEDED', async () => {
-    await withTempCloudServer({}, async ({ server, tmpDir }) => {
+    await withTempCloudServer({ config: { billingEnabled: true } }, async ({ server, tmpDir }) => {
       const ownerReg = await apiJson(server.baseUrl, '/api/v1/auth/register', {
         method: 'POST',
         body: { username: 'billowner', email: 'billowner@example.com', password: 'password123' },
