@@ -1552,8 +1552,9 @@ export class BundleService {
     if (this.config.billingEnabled) {
       this.subscriptionService?.assertBundleAllowed(execCtx.executionOwnerId, 0);
       const allowIncludedZeroBalance = Boolean(
-        this.config.subscriptionEnforce &&
-          this.subscriptionService?.hasActiveIncludedMinutes(execCtx.executionOwnerId),
+        !this.config.paidBillingEnabled ||
+          (this.config.subscriptionEnforce &&
+            this.subscriptionService?.hasActiveIncludedMinutes(execCtx.executionOwnerId)),
       );
       this.billingService?.assertQuotaAvailable(execCtx.executionOwnerId, 0, {
         allowZeroBalanceForIncludedPlan: allowIncludedZeroBalance,

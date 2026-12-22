@@ -1613,8 +1613,16 @@ export class SpaceRuntimeService {
       : null;
     if (this.config.subscriptionEnforce) {
       const ownerSub = this.subscriptionService?.getSubscriptionForOwner(executionOwnerId);
+      const allowedExplicit =
+        explicitSize &&
+        (!ownerSub ||
+          this.config.paidBillingEnabled ||
+          ownerSub.allowedMachineSizes.length === 0 ||
+          ownerSub.allowedMachineSizes.includes(explicitSize))
+          ? explicitSize
+          : null;
       const gateMachineSize: SandboxMachineSize =
-        explicitSize ?? fallbackMachineSize ?? ownerSub?.defaultMachineSize ?? 's_1c2g';
+        allowedExplicit ?? fallbackMachineSize ?? ownerSub?.defaultMachineSize ?? 's_1c2g';
       return {
         gateMachineSize,
         driverMachineSize: gateMachineSize,

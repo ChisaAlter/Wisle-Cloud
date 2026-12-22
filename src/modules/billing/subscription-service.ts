@@ -23,13 +23,15 @@ import { IdentityService, newId } from '../identity/service.js';
 import {
   computeOverageDeltaCents,
   computeSandboxNormalizedMinutes,
-  getSubscriptionPlan,
+  getMachineSpec,
   listMachineSpecs,
   listPublicPlans,
   normalizeMachineSize,
   normalizePlanId,
   PLAN_TIER_RANK,
+  resolveSubscriptionPlan,
   SANDBOX_MACHINE_SPECS,
+  type FreeBetaPlanOverride,
   type SandboxMachineSize,
   type SandboxMachineSpec,
   type SubscriptionPlanId,
@@ -64,6 +66,7 @@ export interface SubscriptionSummaryView {
   allowBundleSync: boolean;
   maxSyncedCredentials: number;
   enforcementEnabled: boolean;
+  paidBillingEnabled: boolean;
 }
 
 export interface RedemptionCodeMetaView {
@@ -412,15 +415,58 @@ export class SubscriptionService {
     }
   }
 
+  private isFreeBetaActive(): boolean {
+    return this.config.freeCloudSandboxMinutes > 0;
+  }
+
+  private getFreeBetaCycleMs(): number {
+    return Math.max(1, this.config.freeCloudSandboxCycleDays) * MS_PER_DAY;
+  }
+
+  private resolveFreeBetaOverride(): FreeBetaPlanOverride | undefined {
+    return this.isFreeBetaActive()
+      ? {
+          includedComputeMinutes: this.config.freeCloudSandboxMinutes,
+          machineSize: this.config.freeCloudSandboxMachineSize,
+        }
+      : undefined;
+  }
+
+  private resolvePlanSpec(planId: SubscriptionPlanId): SubscriptionPlanSpec {
+    return resolveSubscriptionPlan(planId, this.resolveFreeBetaOverride());
+  }
+
+  private resolveNextCycleWindow(boundaryEndMs: number, nowMs: number): {
+    nextStart: number;
+    nextEnd: number;
+  } {
+    const cycleMs = this.getFreeBetaCycleMs();
+    const offsetCycles = nowMs > boundaryEndMs ? Math.floor((nowMs - boundaryEndMs) / cycleMs) : 0;
+    const nextStart = boundaryEndMs + offsetCycles * cycleMs;
+    return { nextStart, nextEnd: nextStart + cycleMs };
+  }
+
   getPublicCatalog(): {
     plans: SubscriptionPlanSpec[];
     machineSizes: SandboxMachineSpec[];
     enforcementEnabled: boolean;
+    paidBillingEnabled: boolean;
   } {
+    if (!this.config.paidBillingEnabled && this.isFreeBetaActive()) {
+      return {
+        plans: [this.resolvePlanSpec('free')],
+        machineSizes: [getMachineSpec(this.config.freeCloudSandboxMachineSize)],
+        enforcementEnabled: this.config.subscriptionEnforce,
+        paidBillingEnabled: false,
+      };
+    }
     return {
-      plans: listPublicPlans(),
+      plans: listPublicPlans().map((plan) =>
+        plan.id === 'free' ? this.resolvePlanSpec('free') : plan,
+      ),
       machineSizes: listMachineSpecs(),
       enforcementEnabled: this.config.subscriptionEnforce,
+      paidBillingEnabled: this.config.paidBillingEnabled,
     };
   }
 
@@ -451,7 +497,7 @@ export class SubscriptionService {
 
   private toSummaryView(row: typeof subscriptions.$inferSelect): SubscriptionSummaryView {
     const planId = normalizePlanId(row.planId);
-    const plan = getSubscriptionPlan(planId);
+    const plan = this.resolvePlanSpec(planId);
     const included = Math.max(0, row.includedComputeMinutes);
     const used = Math.max(0, row.usedComputeMinutes);
     return {
@@ -478,6 +524,7 @@ export class SubscriptionService {
       allowBundleSync: plan.allowBundleSync,
       maxSyncedCredentials: plan.maxSyncedCredentials,
       enforcementEnabled: this.config.subscriptionEnforce,
+      paidBillingEnabled: this.config.paidBillingEnabled,
     };
   }
 
@@ -528,20 +575,21 @@ export class SubscriptionService {
           message: 'Subscription owner account does not exist',
         });
       }
+      const freeBeta = this.isFreeBetaActive();
       tx.insert(subscriptions)
         .values({
           id: newId('sub'),
           ownerUserId,
           planId: 'free',
           status: 'active',
-          billingCycle: 'none',
-          source: 'default',
-          includedComputeMinutes: 0,
+          billingCycle: freeBeta ? 'monthly' : 'none',
+          source: freeBeta ? 'free_beta_trial' : 'default',
+          includedComputeMinutes: freeBeta ? this.config.freeCloudSandboxMinutes : 0,
           usedComputeMinutes: 0,
           overageMinutesInPeriod: 0,
           overageBilledCentsInPeriod: 0,
           currentPeriodStartMs: nowMs,
-          currentPeriodEndMs: null,
+          currentPeriodEndMs: freeBeta ? nowMs + this.getFreeBetaCycleMs() : null,
           externalOrderId: null,
           note: null,
           createdAtMs: nowMs,
@@ -561,6 +609,7 @@ export class SubscriptionService {
     const isExpired =
       existing.status === 'expired' ||
       (isPaid && existing.currentPeriodEndMs !== null && existing.currentPeriodEndMs <= nowMs);
+    const freeBeta = this.isFreeBetaActive();
 
     if (isPaid && isExpired) {
       const boundaryEndMs =
@@ -574,18 +623,19 @@ export class SubscriptionService {
         archivedAtMs: nowMs,
       });
 
+      const cycle = freeBeta ? this.resolveNextCycleWindow(boundaryEndMs, nowMs) : null;
       tx.update(subscriptions)
         .set({
           planId: 'free',
           status: 'active',
-          billingCycle: 'none',
-          source: 'expired_downgrade',
-          includedComputeMinutes: 0,
+          billingCycle: freeBeta ? 'monthly' : 'none',
+          source: freeBeta ? 'free_beta_trial' : 'expired_downgrade',
+          includedComputeMinutes: freeBeta ? this.config.freeCloudSandboxMinutes : 0,
           usedComputeMinutes: 0,
           overageMinutesInPeriod: 0,
           overageBilledCentsInPeriod: 0,
-          currentPeriodStartMs: boundaryEndMs,
-          currentPeriodEndMs: null,
+          currentPeriodStartMs: cycle ? cycle.nextStart : boundaryEndMs,
+          currentPeriodEndMs: cycle ? cycle.nextEnd : null,
           updatedAtMs: nowMs,
         })
         .where(eq(subscriptions.id, existing.id))
@@ -596,6 +646,93 @@ export class SubscriptionService {
         .from(subscriptions)
         .where(eq(subscriptions.id, existing.id))
         .get()!;
+    } else if (!isPaid) {
+      if (freeBeta) {
+        if (existing.includedComputeMinutes <= 0 || existing.currentPeriodEndMs === null) {
+          tx.update(subscriptions)
+            .set({
+              status: 'active',
+              billingCycle: 'monthly',
+              source: 'free_beta_trial',
+              includedComputeMinutes: this.config.freeCloudSandboxMinutes,
+              usedComputeMinutes: 0,
+              overageMinutesInPeriod: 0,
+              overageBilledCentsInPeriod: 0,
+              currentPeriodStartMs: nowMs,
+              currentPeriodEndMs: nowMs + this.getFreeBetaCycleMs(),
+              updatedAtMs: nowMs,
+            })
+            .where(eq(subscriptions.id, existing.id))
+            .run();
+
+          existing = tx
+            .select()
+            .from(subscriptions)
+            .where(eq(subscriptions.id, existing.id))
+            .get()!;
+        } else if (existing.currentPeriodEndMs <= nowMs) {
+          const boundaryEndMs = Math.max(existing.currentPeriodStartMs, existing.currentPeriodEndMs);
+          this.archivePeriodInTx(tx, existing, {
+            periodEndMs: boundaryEndMs,
+            usedComputeMinutes: existing.usedComputeMinutes,
+            archivedAtMs: nowMs,
+          });
+          const { nextStart, nextEnd } = this.resolveNextCycleWindow(boundaryEndMs, nowMs);
+          tx.update(subscriptions)
+            .set({
+              status: 'active',
+              billingCycle: 'monthly',
+              source: 'free_beta_trial',
+              includedComputeMinutes: this.config.freeCloudSandboxMinutes,
+              usedComputeMinutes: 0,
+              overageMinutesInPeriod: 0,
+              overageBilledCentsInPeriod: 0,
+              currentPeriodStartMs: nextStart,
+              currentPeriodEndMs: nextEnd,
+              updatedAtMs: nowMs,
+            })
+            .where(eq(subscriptions.id, existing.id))
+            .run();
+
+          existing = tx
+            .select()
+            .from(subscriptions)
+            .where(eq(subscriptions.id, existing.id))
+            .get()!;
+        }
+      } else if (
+        existing.source === 'free_beta_trial' &&
+        existing.currentPeriodEndMs !== null &&
+        existing.currentPeriodEndMs <= nowMs
+      ) {
+        const boundaryEndMs = Math.max(existing.currentPeriodStartMs, existing.currentPeriodEndMs);
+        this.archivePeriodInTx(tx, existing, {
+          periodEndMs: boundaryEndMs,
+          usedComputeMinutes: existing.usedComputeMinutes,
+          archivedAtMs: nowMs,
+        });
+        tx.update(subscriptions)
+          .set({
+            status: 'active',
+            billingCycle: 'none',
+            source: 'default',
+            includedComputeMinutes: 0,
+            usedComputeMinutes: 0,
+            overageMinutesInPeriod: 0,
+            overageBilledCentsInPeriod: 0,
+            currentPeriodStartMs: boundaryEndMs,
+            currentPeriodEndMs: null,
+            updatedAtMs: nowMs,
+          })
+          .where(eq(subscriptions.id, existing.id))
+          .run();
+
+        existing = tx
+          .select()
+          .from(subscriptions)
+          .where(eq(subscriptions.id, existing.id))
+          .get()!;
+      }
     }
 
     return existing;
@@ -622,22 +759,33 @@ export class SubscriptionService {
         (row.status === 'expired' ||
           (isPaid && row.currentPeriodEndMs !== null && row.currentPeriodEndMs <= nowMs)),
     );
+    const freeBeta = this.isFreeBetaActive();
 
     if (!row || (isPaid && isExpired)) {
-      const freePlan = getSubscriptionPlan('free');
+      const freePlan = this.resolvePlanSpec('free');
+      const boundaryEndMs = row
+        ? row.currentPeriodEndMs !== null
+          ? Math.max(row.currentPeriodStartMs, row.currentPeriodEndMs)
+          : Math.max(row.currentPeriodStartMs, nowMs)
+        : nowMs;
+      const cycle = freeBeta
+        ? row
+          ? this.resolveNextCycleWindow(boundaryEndMs, nowMs)
+          : { nextStart: nowMs, nextEnd: nowMs + this.getFreeBetaCycleMs() }
+        : null;
       return {
         subscriptionId: row?.id ?? '',
         ownerUserId,
         planId: 'free',
         planName: freePlan.name,
         status: 'active',
-        billingCycle: 'none',
-        source: row ? 'expired_downgrade' : 'default',
-        includedComputeMinutes: 0,
+        billingCycle: freeBeta ? 'monthly' : 'none',
+        source: freeBeta ? 'free_beta_trial' : (row ? 'expired_downgrade' : 'default'),
+        includedComputeMinutes: freeBeta ? this.config.freeCloudSandboxMinutes : 0,
         usedComputeMinutes: 0,
-        remainingComputeMinutes: 0,
-        currentPeriodStartMs: row?.currentPeriodEndMs ?? row?.currentPeriodStartMs ?? 0,
-        currentPeriodEndMs: null,
+        remainingComputeMinutes: freeBeta ? this.config.freeCloudSandboxMinutes : 0,
+        currentPeriodStartMs: cycle ? cycle.nextStart : (row?.currentPeriodEndMs ?? row?.currentPeriodStartMs ?? 0),
+        currentPeriodEndMs: cycle ? cycle.nextEnd : null,
         activeSandboxes: this.getActiveSandboxCount(ownerUserId),
         maxConcurrentSandboxes: freePlan.maxConcurrentSandboxes,
         allowedMachineSizes: freePlan.allowedMachineSizes,
@@ -649,6 +797,45 @@ export class SubscriptionService {
         allowBundleSync: freePlan.allowBundleSync,
         maxSyncedCredentials: freePlan.maxSyncedCredentials,
         enforcementEnabled: this.config.subscriptionEnforce,
+        paidBillingEnabled: this.config.paidBillingEnabled,
+      };
+    }
+
+    if (
+      row.planId === 'free' &&
+      freeBeta &&
+      (row.includedComputeMinutes <= 0 || row.currentPeriodEndMs === null || row.currentPeriodEndMs <= nowMs)
+    ) {
+      const freePlan = this.resolvePlanSpec('free');
+      const cycle =
+        row.includedComputeMinutes <= 0 || row.currentPeriodEndMs === null
+          ? { nextStart: nowMs, nextEnd: nowMs + this.getFreeBetaCycleMs() }
+          : this.resolveNextCycleWindow(Math.max(row.currentPeriodStartMs, row.currentPeriodEndMs), nowMs);
+      return {
+        subscriptionId: row.id,
+        ownerUserId,
+        planId: 'free',
+        planName: freePlan.name,
+        status: 'active',
+        billingCycle: 'monthly',
+        source: 'free_beta_trial',
+        includedComputeMinutes: this.config.freeCloudSandboxMinutes,
+        usedComputeMinutes: 0,
+        remainingComputeMinutes: this.config.freeCloudSandboxMinutes,
+        currentPeriodStartMs: cycle.nextStart,
+        currentPeriodEndMs: cycle.nextEnd,
+        activeSandboxes: this.getActiveSandboxCount(ownerUserId),
+        maxConcurrentSandboxes: freePlan.maxConcurrentSandboxes,
+        allowedMachineSizes: freePlan.allowedMachineSizes,
+        defaultMachineSize: freePlan.defaultMachineSize,
+        sandboxDiskGb: freePlan.sandboxDiskGb,
+        bundleStorageGb: freePlan.bundleStorageGb,
+        allowCloudSandbox: freePlan.allowCloudSandbox,
+        allowHandoff: freePlan.allowHandoff,
+        allowBundleSync: freePlan.allowBundleSync,
+        maxSyncedCredentials: freePlan.maxSyncedCredentials,
+        enforcementEnabled: this.config.subscriptionEnforce,
+        paidBillingEnabled: this.config.paidBillingEnabled,
       };
     }
 
@@ -752,7 +939,7 @@ export class SubscriptionService {
 
   hasActiveIncludedMinutes(ownerUserId: string): boolean {
     const sub = this.getSubscriptionForOwner(ownerUserId);
-    return sub.planId !== 'free' && sub.remainingComputeMinutes > 0;
+    return sub.allowCloudSandbox && sub.remainingComputeMinutes > 0;
   }
 
   assertMachineSizeAllowed(ownerUserId: string, machineSize: SandboxMachineSize): void {
@@ -838,6 +1025,23 @@ export class SubscriptionService {
         allowExhaustedWalletForActiveIncludedMinutes: true,
       });
       return;
+    }
+
+    if (!this.config.paidBillingEnabled || sub.planId === 'free') {
+      throw new AppError({
+        code: 'QUOTA_EXCEEDED',
+        status: 402,
+        message:
+          'Cloud sandbox compute quota exhausted for this 30-day cycle; paid overage is disabled during beta.',
+        details: {
+          planId: sub.planId,
+          spaceId: input.spaceId,
+          includedComputeMinutes: sub.includedComputeMinutes,
+          usedComputeMinutes: sub.usedComputeMinutes,
+          remainingComputeMinutes: sub.remainingComputeMinutes,
+          currentPeriodEndMs: sub.currentPeriodEndMs,
+        },
+      });
     }
 
     const nextDelta = computeOverageDeltaCents(
@@ -1258,8 +1462,8 @@ export class SubscriptionService {
       const subRow = this.ensureAndNormalizeInTx(tx, ownerUserId, now);
       const currentPlanId = normalizePlanId(subRow.planId);
       const targetPlanId: 'pro' | 'max' = codeRow.planId === 'max' ? 'max' : 'pro';
-      const currentPlan = getSubscriptionPlan(currentPlanId);
-      const targetPlan = getSubscriptionPlan(targetPlanId);
+      const currentPlan = this.resolvePlanSpec(currentPlanId);
+      const targetPlan = this.resolvePlanSpec(targetPlanId);
 
       const isActivePaid =
         currentPlanId !== 'free' &&
@@ -1499,7 +1703,7 @@ export class SubscriptionService {
       });
     }
 
-    const targetPlan = getSubscriptionPlan(input.planId);
+    const targetPlan = this.resolvePlanSpec(input.planId);
     const note = input.note?.trim() || null;
     const ledgerActorType = actor?.kind === 'admin_user' ? 'admin_user' : 'admin_token';
     const actorMeta =
@@ -1534,6 +1738,7 @@ export class SubscriptionService {
           let nextUsed = 0;
           let nextEnd: number | null = null;
           let nextCycle = 'none';
+          let nextSource = 'admin_grant';
 
           if (input.planId !== 'free') {
             const durationDays = Math.max(1, input.durationDays ?? 30);
@@ -1542,6 +1747,12 @@ export class SubscriptionService {
             nextUsed = input.resetUsage === false ? subRow.usedComputeMinutes : 0;
             nextEnd = now + durationDays * MS_PER_DAY;
             nextCycle = durationDays >= 360 ? 'annual' : 'monthly';
+          } else if (this.isFreeBetaActive()) {
+            nextIncluded = this.config.freeCloudSandboxMinutes;
+            nextUsed = input.resetUsage === false ? subRow.usedComputeMinutes : 0;
+            nextEnd = now + this.getFreeBetaCycleMs();
+            nextCycle = 'monthly';
+            nextSource = 'free_beta_trial';
           }
 
           tx.update(subscriptions)
@@ -1549,7 +1760,7 @@ export class SubscriptionService {
               planId: input.planId,
               status: 'active',
               billingCycle: nextCycle,
-              source: 'admin_grant',
+              source: nextSource,
               includedComputeMinutes: nextIncluded,
               usedComputeMinutes: nextUsed,
               overageMinutesInPeriod: 0,
@@ -1845,6 +2056,11 @@ export class SubscriptionService {
             committedEndedAtMs,
             nowMs: now,
           });
+          let exhausted = account.status !== 'active';
+          if (!this.config.paidBillingEnabled) {
+            const subNow = this.ensureAndNormalizeInTx(tx, canonical.ownerUserId, now);
+            exhausted = Math.max(0, subNow.includedComputeMinutes - subNow.usedComputeMinutes) <= 0;
+          }
           return {
             normalizedMinutes,
             deductedIncludedMinutes: 0,
@@ -1852,7 +2068,7 @@ export class SubscriptionService {
             overageCostCents: existingUsage.costCents,
             currency: account.currency,
             committedEndedAtMs,
-            exhausted: account.status !== 'active',
+            exhausted,
             replayed: true,
           };
         }
@@ -1988,16 +2204,18 @@ export class SubscriptionService {
           if (segNormMin <= 0) continue;
 
           if (piece.kind === 'standalone') {
-            totalOverageMinutes += segNormMin;
-            const d = computeOverageDeltaCents(
-              lastStandaloneOverage,
-              segNormMin,
-              lastStandaloneBilled,
-              currency,
-            );
-            rawDeltaSum += d.deltaCents;
-            lastStandaloneOverage = d.nextOverageMinutes;
-            lastStandaloneBilled += d.deltaCents;
+            if (this.config.paidBillingEnabled) {
+              totalOverageMinutes += segNormMin;
+              const d = computeOverageDeltaCents(
+                lastStandaloneOverage,
+                segNormMin,
+                lastStandaloneBilled,
+                currency,
+              );
+              rawDeltaSum += d.deltaCents;
+              lastStandaloneOverage = d.nextOverageMinutes;
+              lastStandaloneBilled += d.deltaCents;
+            }
             endedInStandalone = true;
             continue;
           }
@@ -2008,16 +2226,18 @@ export class SubscriptionService {
             canonical.entitlementPeriodStartMs != null &&
             win.periodStartMs > canonical.entitlementPeriodStartMs;
           if (isNewerIsolatedPaidPeriod) {
-            totalOverageMinutes += segNormMin;
-            const d = computeOverageDeltaCents(
-              lastStandaloneOverage,
-              segNormMin,
-              lastStandaloneBilled,
-              currency,
-            );
-            rawDeltaSum += d.deltaCents;
-            lastStandaloneOverage = d.nextOverageMinutes;
-            lastStandaloneBilled += d.deltaCents;
+            if (this.config.paidBillingEnabled) {
+              totalOverageMinutes += segNormMin;
+              const d = computeOverageDeltaCents(
+                lastStandaloneOverage,
+                segNormMin,
+                lastStandaloneBilled,
+                currency,
+              );
+              rawDeltaSum += d.deltaCents;
+              lastStandaloneOverage = d.nextOverageMinutes;
+              lastStandaloneBilled += d.deltaCents;
+            }
             endedInStandalone = true;
             continue;
           }
@@ -2025,7 +2245,7 @@ export class SubscriptionService {
           endedInStandalone = false;
           lastWindowState = win;
           const remainingIncluded =
-            win.planId !== 'free'
+            win.includedComputeMinutes > 0
               ? Math.max(0, win.includedComputeMinutes - win.usedComputeMinutes)
               : 0;
           const deducted = Math.min(remainingIncluded, segNormMin);
@@ -2035,7 +2255,7 @@ export class SubscriptionService {
             win.dirtyIncluded = true;
             totalDeductedIncluded += deducted;
           }
-          if (overage > 0) {
+          if (overage > 0 && this.config.paidBillingEnabled) {
             const d = computeOverageDeltaCents(
               win.overageMinutes,
               overage,
@@ -2051,7 +2271,7 @@ export class SubscriptionService {
         }
 
         const next1MinDeltaOverride =
-          totalOverageMinutes > 0 || rawDeltaSum > 0
+          this.config.paidBillingEnabled && (totalOverageMinutes > 0 || rawDeltaSum > 0)
             ? endedInStandalone || !lastWindowState
               ? computeOverageDeltaCents(
                   lastStandaloneOverage,
@@ -2099,9 +2319,9 @@ export class SubscriptionService {
           machineSize: canonical.machineSize,
           durationSeconds: canonical.durationSeconds,
           normalizedMinutes,
-          overageMinutes: totalOverageMinutes,
-          overrideRawDeltaCents: rawDeltaSum,
-          overrideNext1MinDeltaCents: next1MinDeltaOverride,
+          overageMinutes: this.config.paidBillingEnabled ? totalOverageMinutes : 0,
+          overrideRawDeltaCents: this.config.paidBillingEnabled ? rawDeltaSum : 0,
+          overrideNext1MinDeltaCents: this.config.paidBillingEnabled ? next1MinDeltaOverride : 0,
           idempotencyKey: effectiveIdempotencyKey,
           sliceEndedAtMs: canonical.endedAtMs,
           nowMs: now,
@@ -2115,14 +2335,22 @@ export class SubscriptionService {
           nowMs: now,
         });
 
+        const currentWindow = windows.find((w) => w.kind === 'current');
+        const currentRemaining = currentWindow
+          ? Math.max(0, currentWindow.includedComputeMinutes - currentWindow.usedComputeMinutes)
+          : 0;
+        const exhausted = this.config.paidBillingEnabled
+          ? settled.exhausted
+          : currentRemaining <= 0;
+
         return {
           normalizedMinutes,
           deductedIncludedMinutes: totalDeductedIncluded,
-          overageMinutes: totalOverageMinutes,
+          overageMinutes: this.config.paidBillingEnabled ? totalOverageMinutes : 0,
           overageCostCents: settled.costCents,
           currency: settled.currency,
           committedEndedAtMs: canonical.endedAtMs,
-          exhausted: settled.exhausted,
+          exhausted,
           replayed: false,
         };
       },

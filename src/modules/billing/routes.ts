@@ -148,6 +148,7 @@ export function createBillingRoutes(
       plans: listPublicPlans(),
       machineSizes: listMachineSpecs(),
       enforcementEnabled: options.config?.subscriptionEnforce ?? false,
+      paidBillingEnabled: options.config?.paidBillingEnabled ?? false,
     });
   });
 
@@ -174,6 +175,13 @@ export function createBillingRoutes(
   });
 
   router.post('/redeem', requireAuth, async (c) => {
+    if (options.config && !options.config.paidBillingEnabled) {
+      throw new AppError({
+        code: 'PAID_BILLING_DISABLED',
+        status: 403,
+        message: 'Paid plans and redemption codes are disabled during beta testing',
+      });
+    }
     if (!subService) {
       throw new AppError({
         code: 'RUNTIME_UNAVAILABLE',

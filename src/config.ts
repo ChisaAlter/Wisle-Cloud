@@ -1,6 +1,7 @@
 import { randomBytes } from 'node:crypto';
 import { dirname, join, resolve } from 'node:path';
 import { z } from 'zod';
+import type { SandboxMachineSize } from './modules/billing/plans.js';
 
 export type ServerMode = 'official' | 'self-hosted';
 export type AuthMethod = 'pkce' | 'password' | 'github' | 'google' | 'oidc';
@@ -88,8 +89,12 @@ export interface WisleCloudConfig {
   adminExternalSubjects: string[];
   siteDir?: string;
   billingEnabled: boolean;
+  paidBillingEnabled: boolean;
   cloudSandboxEnabled: boolean;
   subscriptionEnforce: boolean;
+  freeCloudSandboxMinutes: number;
+  freeCloudSandboxMachineSize: SandboxMachineSize;
+  freeCloudSandboxCycleDays: number;
   oidcIdpEnabled: boolean;
   maxProxyBodyBytes: number;
   avatarStorageRoot: string;
@@ -161,8 +166,12 @@ export interface ConfigOverrides {
   adminExternalSubjects?: string[];
   siteDir?: string;
   billingEnabled?: boolean;
+  paidBillingEnabled?: boolean;
   cloudSandboxEnabled?: boolean;
   subscriptionEnforce?: boolean;
+  freeCloudSandboxMinutes?: number;
+  freeCloudSandboxMachineSize?: SandboxMachineSize;
+  freeCloudSandboxCycleDays?: number;
   maxProxyBodyBytes?: number;
   avatarStorageRoot?: string;
   oauthAuthorizePath?: string;
@@ -267,8 +276,12 @@ const EnvSchema = z.object({
   WISLE_ADMIN_EXTERNAL_SUBJECTS: z.string().optional(),
   WISLE_SITE_DIR: z.string().min(1).optional(),
   WISLE_BILLING_ENABLED: z.enum(['true', 'false', '1', '0']).optional(),
+  WISLE_PAID_BILLING_ENABLED: z.enum(['true', 'false', '1', '0']).optional(),
   WISLE_CLOUD_SANDBOX_ENABLED: z.enum(['true', 'false', '1', '0']).optional(),
   WISLE_SUBSCRIPTION_ENFORCE: z.enum(['true', 'false', '1', '0']).optional(),
+  WISLE_FREE_CLOUD_SANDBOX_MINUTES: z.coerce.number().int().min(0).optional(),
+  WISLE_FREE_CLOUD_SANDBOX_MACHINE_SIZE: z.enum(['s_1c2g', 's_2c2g', 'm_2c4g']).optional(),
+  WISLE_FREE_CLOUD_SANDBOX_CYCLE_DAYS: z.coerce.number().int().min(1).optional(),
   WISLE_OIDC_IDP_ENABLED: z.enum(['true', 'false', '1', '0']).optional(),
   WISLE_MAX_PROXY_BODY_BYTES: z.coerce.number().int().positive().optional(),
   WISLE_AVATAR_STORAGE_ROOT: z.string().min(1).optional(),
@@ -522,6 +535,22 @@ export function createConfig(
   );
   const rawSiteDir = overrides.siteDir ?? parsedEnv.WISLE_SITE_DIR;
   const siteDir = rawSiteDir?.trim() ? resolve(rawSiteDir.trim()) : undefined;
+  const freeCloudSandboxMinutes = Math.max(
+    0,
+    Math.trunc(
+      overrides.freeCloudSandboxMinutes ?? parsedEnv.WISLE_FREE_CLOUD_SANDBOX_MINUTES ?? 0,
+    ),
+  );
+  const freeCloudSandboxMachineSize: SandboxMachineSize =
+    overrides.freeCloudSandboxMachineSize ??
+    parsedEnv.WISLE_FREE_CLOUD_SANDBOX_MACHINE_SIZE ??
+    's_2c2g';
+  const freeCloudSandboxCycleDays = Math.max(
+    1,
+    Math.trunc(
+      overrides.freeCloudSandboxCycleDays ?? parsedEnv.WISLE_FREE_CLOUD_SANDBOX_CYCLE_DAYS ?? 30,
+    ),
+  );
   const requestedSubscriptionEnforce =
     overrides.subscriptionEnforce !== undefined
       ? overrides.subscriptionEnforce
@@ -544,6 +573,14 @@ export function createConfig(
           parsedEnv.WISLE_CLOUD_SANDBOX_ENABLED === '1'
         : serverMode === 'self-hosted' || requestedSubscriptionEnforce;
   const subscriptionEnforce = billingEnabled ? requestedSubscriptionEnforce : false;
+  const requestedPaidBillingEnabled =
+    overrides.paidBillingEnabled !== undefined
+      ? overrides.paidBillingEnabled
+      : parsedEnv.WISLE_PAID_BILLING_ENABLED !== undefined
+        ? parsedEnv.WISLE_PAID_BILLING_ENABLED === 'true' ||
+          parsedEnv.WISLE_PAID_BILLING_ENABLED === '1'
+        : billingEnabled && freeCloudSandboxMinutes === 0;
+  const paidBillingEnabled = billingEnabled ? requestedPaidBillingEnabled : false;
   const oidcIdpEnabled =
     overrides.oidcIdpEnabled !== undefined
       ? overrides.oidcIdpEnabled
@@ -694,8 +731,12 @@ export function createConfig(
     adminExternalSubjects,
     siteDir,
     billingEnabled,
+    paidBillingEnabled,
     cloudSandboxEnabled,
     subscriptionEnforce,
+    freeCloudSandboxMinutes,
+    freeCloudSandboxMachineSize,
+    freeCloudSandboxCycleDays,
     oidcIdpEnabled,
     maxProxyBodyBytes:
       overrides.maxProxyBodyBytes ?? parsedEnv.WISLE_MAX_PROXY_BODY_BYTES ?? 10 * 1024 * 1024,

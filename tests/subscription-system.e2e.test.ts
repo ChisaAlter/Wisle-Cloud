@@ -464,7 +464,11 @@ describe('Wisle-Cloud Subscription System, Machine Specs, Codes, Anti-Abuse Gate
       expect(plansRes.status).toBe(200);
       expect(plansRes.json.data.enforcementEnabled).toBe(false);
       expect(plansRes.json.data.plans.map((p: any) => p.id)).toEqual(['free', 'pro', 'max']);
-      expect(plansRes.json.data.machineSizes.map((m: any) => m.id)).toEqual(['s_1c2g', 'm_2c4g']);
+      expect(plansRes.json.data.machineSizes.map((m: any) => m.id)).toEqual([
+        's_1c2g',
+        's_2c2g',
+        'm_2c4g',
+      ]);
 
       const unsetAdmin = await apiJson(server.baseUrl, '/api/v1/billing/admin/codes', {
         method: 'POST',

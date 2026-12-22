@@ -1,4 +1,4 @@
-export type SandboxMachineSize = 's_1c2g' | 'm_2c4g';
+export type SandboxMachineSize = 's_1c2g' | 's_2c2g' | 'm_2c4g';
 export type SubscriptionPlanId = 'free' | 'pro' | 'max';
 
 export interface SandboxMachineSpec {
@@ -33,7 +33,7 @@ export interface SubscriptionPlanSpec {
   maxSyncedCredentials: number;
 }
 
-export const SANDBOX_MACHINE_SIZES: readonly SandboxMachineSize[] = ['s_1c2g', 'm_2c4g'];
+export const SANDBOX_MACHINE_SIZES: readonly SandboxMachineSize[] = ['s_1c2g', 's_2c2g', 'm_2c4g'];
 export const SUBSCRIPTION_PLAN_IDS: readonly SubscriptionPlanId[] = ['free', 'pro', 'max'];
 
 export const SANDBOX_MACHINE_SPECS: Readonly<Record<SandboxMachineSize, SandboxMachineSpec>> = {
@@ -45,6 +45,18 @@ export const SANDBOX_MACHINE_SPECS: Readonly<Record<SandboxMachineSize, SandboxM
     memoryGb: 2,
     memoryLimit: '2g',
     pidsLimit: 256,
+    minuteMultiplier: 1,
+    overageUsdCentsPerHour: 5,
+    overageCnyCentsPerHour: 35,
+  },
+  s_2c2g: {
+    id: 's_2c2g',
+    label: '2 vCPU · 2 GB',
+    vcpu: 2,
+    cpuLimit: '2',
+    memoryGb: 2,
+    memoryLimit: '2g',
+    pidsLimit: 512,
     minuteMultiplier: 1,
     overageUsdCentsPerHour: 5,
     overageCnyCentsPerHour: 35,
@@ -91,7 +103,7 @@ export const SUBSCRIPTION_PLANS: Readonly<Record<SubscriptionPlanId, Subscriptio
     annualMonthlyCnyCents: 4150,
     includedComputeMinutes: 18000,
     maxConcurrentSandboxes: 1,
-    allowedMachineSizes: ['s_1c2g', 'm_2c4g'],
+    allowedMachineSizes: ['s_1c2g', 's_2c2g', 'm_2c4g'],
     defaultMachineSize: 's_1c2g',
     allowCloudSandbox: true,
     allowHandoff: true,
@@ -109,7 +121,7 @@ export const SUBSCRIPTION_PLANS: Readonly<Record<SubscriptionPlanId, Subscriptio
     annualMonthlyCnyCents: 8200,
     includedComputeMinutes: 45000,
     maxConcurrentSandboxes: 3,
-    allowedMachineSizes: ['s_1c2g', 'm_2c4g'],
+    allowedMachineSizes: ['s_1c2g', 's_2c2g', 'm_2c4g'],
     defaultMachineSize: 'm_2c4g',
     allowCloudSandbox: true,
     allowHandoff: true,
@@ -127,7 +139,7 @@ export const PLAN_TIER_RANK: Readonly<Record<SubscriptionPlanId, number>> = {
 };
 
 export function isValidMachineSize(value: unknown): value is SandboxMachineSize {
-  return value === 's_1c2g' || value === 'm_2c4g';
+  return value === 's_1c2g' || value === 's_2c2g' || value === 'm_2c4g';
 }
 
 export function normalizeMachineSize(value: unknown): SandboxMachineSize {
@@ -148,6 +160,38 @@ export function getSubscriptionPlan(planId: SubscriptionPlanId): SubscriptionPla
     ...spec,
     allowedMachineSizes: [...spec.allowedMachineSizes],
   };
+}
+
+export interface FreeBetaPlanOverride {
+  includedComputeMinutes: number;
+  machineSize: SandboxMachineSize;
+}
+
+export function resolveSubscriptionPlan(
+  planId: SubscriptionPlanId,
+  freeBeta?: FreeBetaPlanOverride,
+): SubscriptionPlanSpec {
+  if (planId === 'free' && freeBeta && freeBeta.includedComputeMinutes > 0) {
+    return {
+      id: 'free',
+      name: 'Free Beta',
+      priceUsdCents: 0,
+      priceCnyCents: 0,
+      annualMonthlyUsdCents: 0,
+      annualMonthlyCnyCents: 0,
+      includedComputeMinutes: Math.trunc(freeBeta.includedComputeMinutes),
+      maxConcurrentSandboxes: 1,
+      allowedMachineSizes: [freeBeta.machineSize],
+      defaultMachineSize: freeBeta.machineSize,
+      allowCloudSandbox: true,
+      allowHandoff: true,
+      allowBundleSync: true,
+      sandboxDiskGb: 10,
+      bundleStorageGb: 2,
+      maxSyncedCredentials: 50,
+    };
+  }
+  return getSubscriptionPlan(planId);
 }
 
 export function getMachineSpec(machineSize: SandboxMachineSize): SandboxMachineSpec {

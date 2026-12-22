@@ -99,13 +99,17 @@ export class IdentityService {
     const explicit = explicitSize !== null;
     const enforce = this.config?.subscriptionEnforce ?? false;
     const cloudSandboxEnabled = this.config ? this.config.cloudSandboxEnabled : true;
-    let effectiveSize: SandboxMachineSize = explicitSize ?? 's_1c2g';
+    const freeBetaDefaultSize: SandboxMachineSize =
+      this.config && this.config.freeCloudSandboxMinutes > 0
+        ? this.config.freeCloudSandboxMachineSize
+        : 's_1c2g';
+    let effectiveSize: SandboxMachineSize = explicitSize ?? freeBetaDefaultSize;
     let sandboxConfigAllowed = cloudSandboxEnabled && (role === 'owner' || role === 'admin');
 
     if (enforce && this.subscriptionService) {
       if (options.isUncommittedNewUser) {
         if (!explicit) {
-          effectiveSize = 's_1c2g';
+          effectiveSize = freeBetaDefaultSize;
         }
         sandboxConfigAllowed = false;
       } else {
@@ -113,7 +117,14 @@ export class IdentityService {
           ? this.subscriptionService.projectSubscriptionSnapshot(space.ownerUserId)
           : this.subscriptionService.getSubscriptionForOwner(space.ownerUserId);
         if (!explicit) {
-          effectiveSize = ownerSub.defaultMachineSize ?? 's_1c2g';
+          effectiveSize = ownerSub.defaultMachineSize ?? freeBetaDefaultSize;
+        } else if (
+          this.config &&
+          !this.config.paidBillingEnabled &&
+          ownerSub.allowedMachineSizes.length > 0 &&
+          !ownerSub.allowedMachineSizes.includes(explicitSize!)
+        ) {
+          effectiveSize = ownerSub.defaultMachineSize ?? ownerSub.allowedMachineSizes[0]!;
         }
         sandboxConfigAllowed = sandboxConfigAllowed && ownerSub.allowCloudSandbox;
       }
@@ -871,7 +882,7 @@ const UpsertMemberSchema = z.object({
 });
 
 const SandboxConfigSchema = z.object({
-  machineSize: z.enum(['s_1c2g', 'm_2c4g']),
+  machineSize: z.enum(['s_1c2g', 's_2c2g', 'm_2c4g']),
 });
 
 export function createIdentityRoutes(

@@ -4,6 +4,7 @@ import { promisify } from 'node:util';
 import type { WisleCloudConfig } from '../../config.js';
 import { AppError } from '../../shared/errors.js';
 import {
+  isValidMachineSize,
   normalizeMachineSize,
   SANDBOX_MACHINE_SPECS,
   type SandboxMachineSize,
@@ -704,8 +705,7 @@ class CliDockerBackend implements DockerBackend {
       const stateStr = String(obj.State ?? obj.Status ?? '').toLowerCase();
       const running = stateStr === 'running' || stateStr.startsWith('up ');
       const rawSize = labels['wisle.machine_size'];
-      const machineSize =
-        rawSize === 's_1c2g' || rawSize === 'm_2c4g' ? (rawSize as SandboxMachineSize) : undefined;
+      const machineSize = isValidMachineSize(rawSize) ? rawSize : undefined;
       items.push({
         containerName,
         containerId: typeof (obj.ID ?? obj.Id) === 'string' ? String(obj.ID ?? obj.Id) : undefined,
@@ -896,8 +896,7 @@ class HttpDockerEngineBackend implements DockerBackend {
         if (!containerName) continue;
         const rawState = String(obj.State ?? '').toLowerCase();
         const rawSize = labels['wisle.machine_size'];
-        const machineSize =
-          rawSize === 's_1c2g' || rawSize === 'm_2c4g' ? (rawSize as SandboxMachineSize) : undefined;
+        const machineSize = isValidMachineSize(rawSize) ? rawSize : undefined;
         let hostPort: number | undefined;
         if (Array.isArray(obj.Ports)) {
           for (const p of obj.Ports) {

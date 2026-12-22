@@ -272,6 +272,7 @@ export class AuthService {
         mobileGateway: true,
         cloudSandbox: this.config.cloudSandboxEnabled,
         billing: this.config.billingEnabled,
+        paidBilling: this.config.paidBillingEnabled,
         accountRemote: true,
         crossAccountRemote: true,
         githubApp: true,
