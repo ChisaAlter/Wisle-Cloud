@@ -11,6 +11,7 @@ export const users = sqliteTable(
     passwordHash: text('password_hash'),
     authProvider: text('auth_provider').notNull(), // 'password' | 'github' | 'oauth'
     externalSubject: text('external_subject'),
+    authEpoch: integer('auth_epoch').notNull().default(1),
     createdAtMs: integer('created_at_ms').notNull(),
     updatedAtMs: integer('updated_at_ms').notNull(),
   },
@@ -133,6 +134,11 @@ export const credentials = sqliteTable('credentials', {
   ciphertext: text('ciphertext').notNull(),
   iv: text('iv').notNull(),
   authTag: text('auth_tag').notNull(),
+  envKeysJson: text('env_keys_json').notNull().default('[]'),
+  dekWrapped: text('dek_wrapped'),
+  dekIv: text('dek_iv'),
+  dekAuthTag: text('dek_auth_tag'),
+  keyVersion: integer('key_version').notNull().default(1),
   status: text('status').notNull().default('active'), // 'active' | 'reauth_required'
   expiresAtMs: integer('expires_at_ms'),
   refreshVersion: integer('refresh_version').notNull().default(1),
@@ -142,29 +148,40 @@ export const credentials = sqliteTable('credentials', {
   updatedAtMs: integer('updated_at_ms').notNull(),
 });
 
-export const devices = sqliteTable('devices', {
-  id: text('id').primaryKey(),
-  spaceId: text('space_id')
-    .notNull()
-    .references(() => spaces.id, { onDelete: 'cascade' }),
-  ownerUserId: text('owner_user_id')
-    .notNull()
-    .references(() => users.id, { onDelete: 'cascade' }),
-  name: text('name').notNull(),
-  platform: text('platform').notNull(),
-  arch: text('arch').notNull(),
-  clientVersion: text('client_version').notNull(),
-  protocolVersion: text('protocol_version').notNull(),
-  secretHash: text('secret_hash').notNull(),
-  capabilitiesJson: text('capabilities_json').notNull(),
-  trustMode: text('trust_mode').notNull().default('enforce'),
-  sealIntact: integer('seal_intact', { mode: 'boolean' }).notNull().default(true),
-  lastSeenAtMs: integer('last_seen_at_ms'),
-  revokedAtMs: integer('revoked_at_ms'),
-  tombstoneReason: text('tombstone_reason'),
-  createdAtMs: integer('created_at_ms').notNull(),
-  updatedAtMs: integer('updated_at_ms').notNull(),
-});
+export const devices = sqliteTable(
+  'devices',
+  {
+    id: text('id').primaryKey(),
+    spaceId: text('space_id')
+      .notNull()
+      .references(() => spaces.id, { onDelete: 'cascade' }),
+    ownerUserId: text('owner_user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    name: text('name').notNull(),
+    machineId: text('machine_id'),
+    cloudShareEnabled: integer('cloud_share_enabled', { mode: 'boolean' }).notNull().default(false),
+    shareCapabilitiesJson: text('share_capabilities_json')
+      .notNull()
+      .default('["conversations","workspaces","bots","streams"]'),
+    hostname: text('hostname'),
+    alias: text('alias'),
+    platform: text('platform').notNull(),
+    arch: text('arch').notNull(),
+    clientVersion: text('client_version').notNull(),
+    protocolVersion: text('protocol_version').notNull(),
+    secretHash: text('secret_hash').notNull(),
+    capabilitiesJson: text('capabilities_json').notNull(),
+    trustMode: text('trust_mode').notNull().default('enforce'),
+    sealIntact: integer('seal_intact', { mode: 'boolean' }).notNull().default(true),
+    lastSeenAtMs: integer('last_seen_at_ms'),
+    revokedAtMs: integer('revoked_at_ms'),
+    tombstoneReason: text('tombstone_reason'),
+    createdAtMs: integer('created_at_ms').notNull(),
+    updatedAtMs: integer('updated_at_ms').notNull(),
+  },
+  (t) => [index('devices_owner_machine_idx').on(t.ownerUserId, t.machineId)],
+);
 
 export const spaceRuntimes = sqliteTable('space_runtimes', {
   spaceId: text('space_id')
@@ -1065,5 +1082,195 @@ export const accountRemoteGrants = sqliteTable(
     index('account_remote_grants_owner_idx').on(t.ownerUserId, t.revokedAtMs, t.createdAtMs),
     index('account_remote_grants_grantee_idx').on(t.granteeUserId, t.revokedAtMs, t.createdAtMs),
     index('account_remote_grants_device_idx').on(t.deviceId, t.revokedAtMs),
+  ],
+);
+
+export const accountProfileDomains = sqliteTable(
+  'account_profile_domains',
+  {
+    spaceId: text('space_id')
+      .notNull()
+      .references(() => spaces.id, { onDelete: 'cascade' }),
+    domain: text('domain').notNull(),
+    ownerUserId: text('owner_user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    version: integer('version').notNull().default(1),
+    etag: text('etag').notNull(),
+    schemaVersion: integer('schema_version').notNull().default(1),
+    payloadJson: text('payload_json').notNull(),
+    byteSize: integer('byte_size').notNull(),
+    createdAtMs: integer('created_at_ms').notNull(),
+    updatedAtMs: integer('updated_at_ms').notNull(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.spaceId, t.domain] }),
+    index('account_profile_domains_owner_domain_idx').on(t.ownerUserId, t.domain),
+  ],
+);
+
+export const spaceDriveArtifacts = sqliteTable(
+  'space_drive_artifacts',
+  {
+    spaceId: text('space_id')
+      .notNull()
+      .references(() => spaces.id, { onDelete: 'cascade' }),
+    artifactPath: text('artifact_path').notNull(),
+    ownerUserId: text('owner_user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    sha256: text('sha256').notNull(),
+    byteSize: integer('byte_size').notNull(),
+    version: integer('version').notNull().default(1),
+    etag: text('etag').notNull(),
+    contentType: text('content_type').notNull().default('application/octet-stream'),
+    storagePath: text('storage_path').notNull(),
+    createdAtMs: integer('created_at_ms').notNull(),
+    updatedAtMs: integer('updated_at_ms').notNull(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.spaceId, t.artifactPath] }),
+    index('space_drive_artifacts_owner_space_idx').on(t.ownerUserId, t.spaceId),
+  ],
+);
+
+export const accountE2eeVaults = sqliteTable(
+  'account_e2ee_vaults',
+  {
+    spaceId: text('space_id')
+      .primaryKey()
+      .references(() => spaces.id, { onDelete: 'cascade' }),
+    ownerUserId: text('owner_user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    version: integer('version').notNull().default(1),
+    etag: text('etag').notNull(),
+    envelopeJson: text('envelope_json').notNull(),
+    byteSize: integer('byte_size').notNull(),
+    createdAtMs: integer('created_at_ms').notNull(),
+    updatedAtMs: integer('updated_at_ms').notNull(),
+  },
+  (t) => [uniqueIndex('account_e2ee_vaults_owner_uq').on(t.ownerUserId)],
+);
+
+export const credentialUnsealAuditLogs = sqliteTable(
+  'credential_unseal_audit_logs',
+  {
+    id: text('id').primaryKey(),
+    actorUserId: text('actor_user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    deviceId: text('device_id'),
+    credentialId: text('credential_id').notNull(),
+    spaceId: text('space_id'),
+    outcome: text('outcome').notNull(),
+    errorCode: text('error_code'),
+    ip: text('ip'),
+    createdAtMs: integer('created_at_ms').notNull(),
+  },
+  (t) => [
+    index('credential_unseal_audit_logs_actor_created_idx').on(t.actorUserId, t.createdAtMs),
+    index('credential_unseal_audit_logs_cred_created_idx').on(t.credentialId, t.createdAtMs),
+  ],
+);
+
+export const deviceCloudShareAuditLogs = sqliteTable(
+  'device_cloud_share_audit_logs',
+  {
+    id: text('id').primaryKey(),
+    actorUserId: text('actor_user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    spaceId: text('space_id')
+      .notNull()
+      .references(() => spaces.id, { onDelete: 'cascade' }),
+    deviceId: text('device_id').notNull(),
+    machineId: text('machine_id'),
+    enabled: integer('enabled', { mode: 'boolean' }).notNull(),
+    shareCapabilitiesJson: text('share_capabilities_json').notNull().default('[]'),
+    createdAtMs: integer('created_at_ms').notNull(),
+  },
+  (t) => [
+    index('device_cloud_share_audit_logs_actor_created_idx').on(t.actorUserId, t.createdAtMs),
+  ],
+);
+
+export const workspaceLocations = sqliteTable(
+  'workspace_locations',
+  {
+    spaceId: text('space_id')
+      .notNull()
+      .references(() => spaces.id, { onDelete: 'cascade' }),
+    workspaceKey: text('workspace_key').notNull(),
+    ownerUserId: text('owner_user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    hostId: text('host_id').notNull(),
+    generation: integer('generation').notNull().default(1),
+    authEpoch: integer('auth_epoch').notNull().default(1),
+    metadataJson: text('metadata_json').notNull().default('{}'),
+    updatedAtMs: integer('updated_at_ms').notNull(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.spaceId, t.workspaceKey] }),
+    index('workspace_locations_owner_space_idx').on(t.ownerUserId, t.spaceId),
+  ],
+);
+
+export const workspaceLocationCasOps = sqliteTable('workspace_location_cas_ops', {
+  idempotencyKey: text('idempotency_key').primaryKey(),
+  spaceId: text('space_id')
+    .notNull()
+    .references(() => spaces.id, { onDelete: 'cascade' }),
+  workspaceKey: text('workspace_key').notNull(),
+  ownerUserId: text('owner_user_id')
+    .notNull()
+    .references(() => users.id, { onDelete: 'cascade' }),
+  requestHash: text('request_hash').notNull(),
+  statusCode: integer('status_code').notNull(),
+  responseJson: text('response_json').notNull(),
+  createdAtMs: integer('created_at_ms').notNull(),
+});
+
+export const spaceInvitations = sqliteTable(
+  'space_invitations',
+  {
+    id: text('id').primaryKey(),
+    spaceId: text('space_id')
+      .notNull()
+      .references(() => spaces.id, { onDelete: 'cascade' }),
+    inviterUserId: text('inviter_user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    codeHash: text('code_hash').notNull(),
+    role: text('role').notNull().default('member'),
+    maxUses: integer('max_uses').notNull().default(1),
+    usedCount: integer('used_count').notNull().default(0),
+    expiresAtMs: integer('expires_at_ms').notNull(),
+    revokedAtMs: integer('revoked_at_ms'),
+    createdAtMs: integer('created_at_ms').notNull(),
+  },
+  (t) => [
+    uniqueIndex('space_invitations_code_hash_uq').on(t.codeHash),
+    index('space_invitations_space_created_idx').on(t.spaceId, t.createdAtMs),
+  ],
+);
+
+export const spaceWorkspaces = sqliteTable(
+  'space_workspaces',
+  {
+    spaceId: text('space_id')
+      .notNull()
+      .references(() => spaces.id, { onDelete: 'cascade' }),
+    workspaceId: text('workspace_id').notNull(),
+    title: text('title').notNull(),
+    path: text('path').notNull(),
+    gitRemoteKey: text('git_remote_key'),
+    createdAtMs: integer('created_at_ms').notNull(),
+    updatedAtMs: integer('updated_at_ms').notNull(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.spaceId, t.workspaceId] }),
+    index('space_workspaces_space_updated_idx').on(t.spaceId, t.updatedAtMs),
   ],
 );

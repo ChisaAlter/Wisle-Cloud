@@ -75,8 +75,21 @@ export interface MetricsJsonSnapshot {
 }
 
 const KNOWN_ID_SEGMENT_RE =
-  /^(?:usr|spc|spm|ses|sse|dev|cred|hnd|apr|grn|bnd|sbx|proc|mcps|ext|sub|rcd|red|aud|scfg|subp|qta|grt)_[A-Za-z0-9_-]+$/;
+  /^(?:usr|spc|spm|ses|sse|dev|mch|cred|crd|hnd|apr|grn|grt|sg|bnd|sbx|proc|mcps|ext|sub|subp|rcd|red|rdm|aud|admop|scfg|qta|bot|dsp|disp|inv|arinv|argrt|sw|run|tsk|led|usg|ba|lsrv|eid|att|evt|req|move|wks)_[A-Za-z0-9_-]+$/;
+const PEER_ID_SEGMENT_RE = /^(?:peer|ws)(?:~|%7e)[A-Za-z0-9._~:%-]+$/i;
 const HEX_OR_UUID_RE = /^[0-9a-f]{16,}$|^[0-9a-f]{8}-[0-9a-f-]{27,}$/i;
+
+function normalizePathSegment(seg: string): string {
+  if (!seg) return seg;
+  if (
+    KNOWN_ID_SEGMENT_RE.test(seg) ||
+    PEER_ID_SEGMENT_RE.test(seg) ||
+    HEX_OR_UUID_RE.test(seg)
+  ) {
+    return ':id';
+  }
+  return seg;
+}
 
 export function normalizeMetricPath(pathname: string): string {
   if (pathname.startsWith('/spaces/')) {
@@ -87,15 +100,10 @@ export function normalizeMetricPath(pathname: string): string {
     if (sub === '/api' || sub.startsWith('/api/')) {
       return '/spaces/:spaceId/api/*';
     }
-    return `/spaces/:spaceId${sub}`;
+    const normalizedSub = sub.split('/').map(normalizePathSegment).join('/');
+    return `/spaces/:spaceId${normalizedSub}`;
   }
-  const segments = pathname.split('/').map((seg) => {
-    if (!seg) return seg;
-    if (KNOWN_ID_SEGMENT_RE.test(seg) || HEX_OR_UUID_RE.test(seg)) {
-      return ':id';
-    }
-    return seg;
-  });
+  const segments = pathname.split('/').map(normalizePathSegment);
   return segments.join('/') || '/';
 }
 

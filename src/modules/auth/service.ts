@@ -1,8 +1,15 @@
 import { randomBytes, timingSafeEqual } from 'node:crypto';
-import { and, desc, eq, gt, inArray, isNull, lte, or } from 'drizzle-orm';
+import { and, desc, eq, gt, inArray, isNotNull, isNull, lte, notInArray, or } from 'drizzle-orm';
 import type { WisleCloudConfig } from '../../config.js';
 import type { SqliteDb } from '../../db/index.js';
-import { authPkceCodes, authRefreshRotations, authSessions } from '../../db/schema.js';
+import {
+  authPkceCodes,
+  authRefreshRotations,
+  authSessions,
+  externalOAuthStates,
+  mcpOAuthStates,
+  oidcIdpCodes,
+} from '../../db/schema.js';
 import { AppError } from '../../shared/errors.js';
 import type { AuthMethod, AuthProvenance } from '../../shared/http.js';
 import {
@@ -25,8 +32,21 @@ export interface TokenPairResult {
   accessToken: string;
   refreshToken: string;
   expiresInSec: number;
+  expiresAtMs: number;
+  accountHubSpaceId: string | null;
   user: UserSummary;
   defaultSpace: SpaceSummary;
+  spaces?: SpaceSummary[];
+}
+
+export interface AuthGcResult {
+  externalOAuthStates: number;
+  mcpOAuthStates: number;
+  pkceCodes: number;
+  oidcIdpCodes: number;
+  refreshRotations: number;
+  authSessions: number;
+  total: number;
 }
 
 export interface GithubProfile {
@@ -143,6 +163,9 @@ export function isRunnerSessionId(sessionId: string | undefined | null): boolean
   return typeof sessionId === 'string' && sessionId.startsWith('rses_');
 }
 
+const ALLOWED_LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]', '::1']);
+const ALLOWED_LOOPBACK_PATHS = new Set(['/auth/callback', '/callback', '/oauth/callback']);
+
 /**
  * Normalize and validate OAuth2 redirect_uri against strict Wisle allowlist (no open redirect).
  * Rejects leading/trailing whitespace, '?' or '#' delimiters (including empty trailing '?'/'#'),
@@ -170,8 +193,8 @@ export function normalizeAllowedRedirectUri(raw: unknown, allowedOrigin?: string
     }
     if (
       parsed.protocol === 'http:' &&
-      parsed.hostname === '127.0.0.1' &&
-      parsed.pathname === '/auth/callback'
+      ALLOWED_LOOPBACK_HOSTS.has(parsed.hostname.toLowerCase()) &&
+      ALLOWED_LOOPBACK_PATHS.has(parsed.pathname)
     ) {
       const portNum = Number(parsed.port);
       if (parsed.port === '' || !Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
@@ -251,6 +274,43 @@ export class AuthService {
     return Boolean(session && session.revokedAtMs === null && session.expiresAtMs > Date.now());
   }
 
+  getGithubOAuthClientId(): string | null {
+    const direct = this.config.githubClientId?.trim();
+    if (direct) return direct;
+    const provider = this.config.externalOAuthProviders.find(
+      (p) => p.kind === 'github' || p.id === 'github',
+    );
+    const providerClientId = provider?.clientId?.trim();
+    return providerClientId || null;
+  }
+
+  assertFreshAuthEpoch(userId: string, tokenAuthEpoch?: number): number {
+    const dbEpoch = this.identity.getUserAuthEpoch(userId);
+    if (dbEpoch === null) {
+      throw new AppError({
+        code: 'AUTH_INVALID_CREDENTIALS',
+        status: 401,
+        message: 'User not found',
+      });
+    }
+    if (
+      typeof tokenAuthEpoch !== 'number' ||
+      !Number.isInteger(tokenAuthEpoch) ||
+      tokenAuthEpoch < dbEpoch
+    ) {
+      throw new AppError({
+        code: 'AUTH_EPOCH_STALE',
+        status: 401,
+        message: 'Access token authEpoch is missing or stale; please refresh or re-authenticate',
+        details: {
+          currentAuthEpoch: dbEpoch,
+          tokenAuthEpoch: tokenAuthEpoch ?? null,
+        },
+      });
+    }
+    return dbEpoch;
+  }
+
   getServerInfo() {
     return {
       serverId: this.config.serverId,
@@ -264,12 +324,21 @@ export class AuthService {
         apiAuthorizationEndpoint: '/api/v1/auth/oauth/authorize',
         tokenEndpoint: '/api/v1/auth/oauth/token',
         codeChallengeMethodsSupported: ['S256'] as const,
-        redirectUriAllowlist: ['wisle://auth/callback', 'http://127.0.0.1:<port>/auth/callback'],
+        redirectUriAllowlist: [
+          'wisle://auth/callback',
+          'http://127.0.0.1:<port>/auth/callback',
+          'http://127.0.0.1:<port>/callback',
+          'http://127.0.0.1:<port>/oauth/callback',
+          'http://localhost:<port>/auth/callback',
+          'http://localhost:<port>/callback',
+          'http://localhost:<port>/oauth/callback',
+        ],
       },
       capabilities: {
         credentialsVault: true,
         deviceTunnel: true,
         mobileGateway: true,
+        cloudSharing: this.config.cloudSharingEnabled === true,
         cloudSandbox: this.config.cloudSandboxEnabled,
         billing: this.config.billingEnabled,
         paidBilling: this.config.paidBillingEnabled,
@@ -425,6 +494,9 @@ export class AuthService {
 
     const familyIds = Array.from(new Set(candidateRows.map((row) => row.familyId))).sort();
     if (familyIds.length === 0) {
+      if (this.identity.getUserById(userId)) {
+        this.identity.incrementUserAuthEpoch(userId);
+      }
       return 0;
     }
 
@@ -455,6 +527,9 @@ export class AuthService {
       wrapped = () => this.runWithFamilyLock(fid, next);
     }
     await wrapped();
+    if (this.identity.getUserById(userId)) {
+      this.identity.incrementUserAuthEpoch(userId);
+    }
     return revokedCount;
   }
 
@@ -525,21 +600,26 @@ export class AuthService {
       .run();
 
     const accessToken = await signAccessJwt(
-      { userId, sessionId, spaceId },
+      { userId, sessionId, spaceId, authEpoch: userRow.authEpoch ?? 1 },
       {
         secret: this.config.jwtSecret,
         issuer: this.config.jwtIssuer,
         ttlSec: this.config.accessTokenTtlSec,
       },
     );
+    const accountHubSpaceId = this.identity.resolveVerifiedAccountHubSpaceId(userId);
+    const spacesList = this.identity.listUserSpaces(userId);
 
     return {
       tokenType: 'Bearer',
       accessToken,
       refreshToken,
       expiresInSec: this.config.accessTokenTtlSec,
+      expiresAtMs: now + this.config.accessTokenTtlSec * 1000,
+      accountHubSpaceId,
       user: toUserSummary(userRow),
       defaultSpace,
+      spaces: spacesList,
     };
   }
 
@@ -575,8 +655,9 @@ export class AuthService {
       })
       .run();
 
+    const authEpoch = this.identity.getUserAuthEpoch(input.userId) ?? 1;
     const token = await signAccessJwt(
-      { userId: input.userId, sessionId, spaceId: input.spaceId },
+      { userId: input.userId, sessionId, spaceId: input.spaceId, authEpoch },
       {
         secret: this.config.jwtSecret,
         issuer: this.config.jwtIssuer,
@@ -854,13 +935,18 @@ export class AuthService {
     if (!userRow || !defaultSpace) {
       return null;
     }
+    const accountHubSpaceId = this.identity.resolveVerifiedAccountHubSpaceId(session.userId);
+    const spacesList = this.identity.listUserSpaces(session.userId);
     return {
       tokenType: 'Bearer',
       accessToken: pair.accessToken,
       refreshToken: pair.refreshToken,
       expiresInSec: this.config.accessTokenTtlSec,
+      expiresAtMs: rot.createdAtMs + this.config.accessTokenTtlSec * 1000,
+      accountHubSpaceId,
       user: toUserSummary(userRow),
       defaultSpace,
+      spaces: spacesList,
     };
   }
 
@@ -990,7 +1076,12 @@ export class AuthService {
       const newRefreshToken = `rt_${randomBytes(32).toString('base64url')}`;
       const newRefreshTokenHash = sha256Hex(newRefreshToken);
       const newAccessToken = await signAccessJwt(
-        { userId: session.userId, sessionId: newSessionId, spaceId: session.spaceId },
+        {
+          userId: session.userId,
+          sessionId: newSessionId,
+          spaceId: session.spaceId,
+          authEpoch: userRow.authEpoch ?? 1,
+        },
         {
           secret: this.config.jwtSecret,
           issuer: this.config.jwtIssuer,
@@ -1095,13 +1186,18 @@ export class AuthService {
         this.revokeFamilyOnReplay(session.familyId, txNow);
       }
 
+      const accountHubSpaceId = this.identity.resolveVerifiedAccountHubSpaceId(session.userId);
+      const spacesList = this.identity.listUserSpaces(session.userId);
       return {
         tokenType: 'Bearer',
         accessToken: newAccessToken,
         refreshToken: newRefreshToken,
         expiresInSec: this.config.accessTokenTtlSec,
+        expiresAtMs: txNow + this.config.accessTokenTtlSec * 1000,
+        accountHubSpaceId,
         user: toUserSummary(userRow),
         defaultSpace,
+        spaces: spacesList,
       };
     });
   }
@@ -1397,6 +1493,79 @@ export class AuthService {
     await wrapped();
   }
 
+  pruneExpiredRecords(nowMs: number = Date.now()): AuthGcResult {
+    const revokedCutoffMs = nowMs - REFRESH_IDEMPOTENCY_GRACE_MS;
+    return this.db.transaction(
+      (tx) => {
+        const extStates = tx
+          .delete(externalOAuthStates)
+          .where(lte(externalOAuthStates.expiresAtMs, nowMs))
+          .run().changes;
+        const mcpStates = tx
+          .delete(mcpOAuthStates)
+          .where(lte(mcpOAuthStates.expiresAtMs, nowMs))
+          .run().changes;
+        const pkceCodes = tx
+          .delete(authPkceCodes)
+          .where(lte(authPkceCodes.expiresAtMs, nowMs))
+          .run().changes;
+        const idpCodes = tx
+          .delete(oidcIdpCodes)
+          .where(lte(oidcIdpCodes.expiresAtMs, nowMs))
+          .run().changes;
+        const refreshRotations = tx
+          .delete(authRefreshRotations)
+          .where(lte(authRefreshRotations.expiresAtMs, nowMs))
+          .run().changes;
+
+        // Preserve revoked parent sessions belonging to families that still have an active session
+        // so refresh-token replay detection continues to revoke live families.
+        const activeFamilyRows = tx
+          .select({ familyId: authSessions.familyId })
+          .from(authSessions)
+          .where(and(isNull(authSessions.revokedAtMs), gt(authSessions.expiresAtMs, nowMs)))
+          .all();
+        const activeFamilyIds = Array.from(new Set(activeFamilyRows.map((row) => row.familyId)));
+
+        const expiredSessions = tx
+          .delete(authSessions)
+          .where(lte(authSessions.expiresAtMs, nowMs))
+          .run().changes;
+
+        const deadRevokedCondition =
+          activeFamilyIds.length > 0
+            ? and(
+                isNotNull(authSessions.revokedAtMs),
+                lte(authSessions.revokedAtMs, revokedCutoffMs),
+                notInArray(authSessions.familyId, activeFamilyIds),
+              )
+            : and(
+                isNotNull(authSessions.revokedAtMs),
+                lte(authSessions.revokedAtMs, revokedCutoffMs),
+              );
+        const deadRevokedSessions = tx
+          .delete(authSessions)
+          .where(deadRevokedCondition)
+          .run().changes;
+
+        const sessionsDeleted = expiredSessions + deadRevokedSessions;
+        const total =
+          extStates + mcpStates + pkceCodes + idpCodes + refreshRotations + sessionsDeleted;
+
+        return {
+          externalOAuthStates: extStates,
+          mcpOAuthStates: mcpStates,
+          pkceCodes,
+          oidcIdpCodes: idpCodes,
+          refreshRotations,
+          authSessions: sessionsDeleted,
+          total,
+        };
+      },
+      { behavior: 'immediate' },
+    );
+  }
+
   async verifyBearerToken(
     token: string,
     opts?: { allowRunner?: boolean },
@@ -1406,6 +1575,7 @@ export class AuthService {
     activeSpaceId: string;
     sessionKind: SessionKind;
     authProvenance: AuthProvenance;
+    authEpoch?: number;
   }> {
     try {
       const claims = await verifyAccessJwt(token, {
@@ -1442,6 +1612,7 @@ export class AuthService {
         activeSpaceId: claims.spaceId,
         sessionKind,
         authProvenance,
+        ...(claims.ae !== undefined ? { authEpoch: claims.ae } : {}),
       };
     } catch (err) {
       if (err instanceof AppError) {

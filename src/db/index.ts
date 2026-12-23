@@ -62,6 +62,7 @@ CREATE TABLE IF NOT EXISTS users (
   password_hash TEXT,
   auth_provider TEXT NOT NULL,
   external_subject TEXT,
+  auth_epoch INTEGER NOT NULL DEFAULT 1,
   created_at_ms INTEGER NOT NULL,
   updated_at_ms INTEGER NOT NULL
 );
@@ -150,6 +151,11 @@ CREATE TABLE IF NOT EXISTS credentials (
   ciphertext TEXT NOT NULL,
   iv TEXT NOT NULL,
   auth_tag TEXT NOT NULL,
+  env_keys_json TEXT NOT NULL DEFAULT '[]',
+  dek_wrapped TEXT,
+  dek_iv TEXT,
+  dek_auth_tag TEXT,
+  key_version INTEGER NOT NULL DEFAULT 1,
   status TEXT NOT NULL DEFAULT 'active',
   expires_at_ms INTEGER,
   refresh_version INTEGER NOT NULL DEFAULT 1,
@@ -164,6 +170,11 @@ CREATE TABLE IF NOT EXISTS devices (
   space_id TEXT NOT NULL REFERENCES spaces(id) ON DELETE CASCADE,
   owner_user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
   name TEXT NOT NULL,
+  machine_id TEXT,
+  cloud_share_enabled INTEGER NOT NULL DEFAULT 0,
+  share_capabilities_json TEXT NOT NULL DEFAULT '["conversations","workspaces","bots","streams"]',
+  hostname TEXT,
+  alias TEXT,
   platform TEXT NOT NULL,
   arch TEXT NOT NULL,
   client_version TEXT NOT NULL,
@@ -854,12 +865,175 @@ CREATE TABLE IF NOT EXISTS account_remote_grants (
 CREATE INDEX IF NOT EXISTS account_remote_grants_owner_idx ON account_remote_grants(owner_user_id, revoked_at_ms, created_at_ms);
 CREATE INDEX IF NOT EXISTS account_remote_grants_grantee_idx ON account_remote_grants(grantee_user_id, revoked_at_ms, created_at_ms);
 CREATE INDEX IF NOT EXISTS account_remote_grants_device_idx ON account_remote_grants(device_id, revoked_at_ms);
+
+CREATE TABLE IF NOT EXISTS account_profile_domains (
+  space_id TEXT NOT NULL REFERENCES spaces(id) ON DELETE CASCADE,
+  domain TEXT NOT NULL,
+  owner_user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  version INTEGER NOT NULL DEFAULT 1,
+  etag TEXT NOT NULL,
+  schema_version INTEGER NOT NULL DEFAULT 1,
+  payload_json TEXT NOT NULL,
+  byte_size INTEGER NOT NULL,
+  created_at_ms INTEGER NOT NULL,
+  updated_at_ms INTEGER NOT NULL,
+  PRIMARY KEY (space_id, domain)
+);
+CREATE INDEX IF NOT EXISTS account_profile_domains_owner_domain_idx ON account_profile_domains(owner_user_id, domain);
+
+CREATE TABLE IF NOT EXISTS space_drive_artifacts (
+  space_id TEXT NOT NULL REFERENCES spaces(id) ON DELETE CASCADE,
+  artifact_path TEXT NOT NULL,
+  owner_user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  sha256 TEXT NOT NULL,
+  byte_size INTEGER NOT NULL,
+  version INTEGER NOT NULL DEFAULT 1,
+  etag TEXT NOT NULL,
+  content_type TEXT NOT NULL DEFAULT 'application/octet-stream',
+  storage_path TEXT NOT NULL,
+  created_at_ms INTEGER NOT NULL,
+  updated_at_ms INTEGER NOT NULL,
+  PRIMARY KEY (space_id, artifact_path)
+);
+CREATE INDEX IF NOT EXISTS space_drive_artifacts_owner_space_idx ON space_drive_artifacts(owner_user_id, space_id);
+
+CREATE TABLE IF NOT EXISTS account_e2ee_vaults (
+  space_id TEXT PRIMARY KEY NOT NULL REFERENCES spaces(id) ON DELETE CASCADE,
+  owner_user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  version INTEGER NOT NULL DEFAULT 1,
+  etag TEXT NOT NULL,
+  envelope_json TEXT NOT NULL,
+  byte_size INTEGER NOT NULL,
+  created_at_ms INTEGER NOT NULL,
+  updated_at_ms INTEGER NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS account_e2ee_vaults_owner_uq ON account_e2ee_vaults(owner_user_id);
+
+CREATE TABLE IF NOT EXISTS credential_unseal_audit_logs (
+  id TEXT PRIMARY KEY NOT NULL,
+  actor_user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  device_id TEXT,
+  credential_id TEXT NOT NULL,
+  space_id TEXT,
+  outcome TEXT NOT NULL,
+  error_code TEXT,
+  ip TEXT,
+  created_at_ms INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS credential_unseal_audit_logs_actor_created_idx ON credential_unseal_audit_logs(actor_user_id, created_at_ms);
+CREATE INDEX IF NOT EXISTS credential_unseal_audit_logs_cred_created_idx ON credential_unseal_audit_logs(credential_id, created_at_ms);
+
+CREATE TABLE IF NOT EXISTS device_cloud_share_audit_logs (
+  id TEXT PRIMARY KEY NOT NULL,
+  actor_user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  space_id TEXT NOT NULL REFERENCES spaces(id) ON DELETE CASCADE,
+  device_id TEXT NOT NULL,
+  machine_id TEXT,
+  enabled INTEGER NOT NULL,
+  share_capabilities_json TEXT NOT NULL DEFAULT '[]',
+  created_at_ms INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS device_cloud_share_audit_logs_actor_created_idx ON device_cloud_share_audit_logs(actor_user_id, created_at_ms);
+
+CREATE TABLE IF NOT EXISTS workspace_locations (
+  space_id TEXT NOT NULL REFERENCES spaces(id) ON DELETE CASCADE,
+  workspace_key TEXT NOT NULL,
+  owner_user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  host_id TEXT NOT NULL,
+  generation INTEGER NOT NULL DEFAULT 1,
+  auth_epoch INTEGER NOT NULL DEFAULT 1,
+  metadata_json TEXT NOT NULL DEFAULT '{}',
+  updated_at_ms INTEGER NOT NULL,
+  PRIMARY KEY (space_id, workspace_key)
+);
+CREATE INDEX IF NOT EXISTS workspace_locations_owner_space_idx ON workspace_locations(owner_user_id, space_id);
+
+CREATE TABLE IF NOT EXISTS workspace_location_cas_ops (
+  idempotency_key TEXT PRIMARY KEY NOT NULL,
+  space_id TEXT NOT NULL REFERENCES spaces(id) ON DELETE CASCADE,
+  workspace_key TEXT NOT NULL,
+  owner_user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  request_hash TEXT NOT NULL,
+  status_code INTEGER NOT NULL,
+  response_json TEXT NOT NULL,
+  created_at_ms INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS space_invitations (
+  id TEXT PRIMARY KEY NOT NULL,
+  space_id TEXT NOT NULL REFERENCES spaces(id) ON DELETE CASCADE,
+  inviter_user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  code_hash TEXT NOT NULL,
+  role TEXT NOT NULL DEFAULT 'member',
+  max_uses INTEGER NOT NULL DEFAULT 1,
+  used_count INTEGER NOT NULL DEFAULT 0,
+  expires_at_ms INTEGER NOT NULL,
+  revoked_at_ms INTEGER,
+  created_at_ms INTEGER NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS space_invitations_code_hash_uq ON space_invitations(code_hash);
+CREATE INDEX IF NOT EXISTS space_invitations_space_created_idx ON space_invitations(space_id, created_at_ms);
+
+CREATE TABLE IF NOT EXISTS space_workspaces (
+  space_id TEXT NOT NULL REFERENCES spaces(id) ON DELETE CASCADE,
+  workspace_id TEXT NOT NULL,
+  title TEXT NOT NULL,
+  path TEXT NOT NULL,
+  git_remote_key TEXT,
+  created_at_ms INTEGER NOT NULL,
+  updated_at_ms INTEGER NOT NULL,
+  PRIMARY KEY (space_id, workspace_id)
+);
+CREATE INDEX IF NOT EXISTS space_workspaces_space_updated_idx ON space_workspaces(space_id, updated_at_ms);
 `;
 
 function ensureSqliteColumns(rawSqlite: Database.Database): void {
   const userColumns = rawSqlite.prepare('PRAGMA table_info(users)').all() as Array<{ name?: string }>;
   if (!userColumns.some((col) => col.name === 'avatar_url')) {
     rawSqlite.exec('ALTER TABLE users ADD COLUMN avatar_url TEXT');
+  }
+  if (!userColumns.some((col) => col.name === 'auth_epoch')) {
+    rawSqlite.exec('ALTER TABLE users ADD COLUMN auth_epoch INTEGER NOT NULL DEFAULT 1');
+  }
+  const deviceColumns = rawSqlite
+    .prepare('PRAGMA table_info(devices)')
+    .all() as Array<{ name?: string }>;
+  if (deviceColumns.length > 0) {
+    const missingDeviceCols: Array<[string, string]> = [
+      ['machine_id', 'TEXT'],
+      ['cloud_share_enabled', 'INTEGER NOT NULL DEFAULT 0'],
+      [
+        'share_capabilities_json',
+        `TEXT NOT NULL DEFAULT '["conversations","workspaces","bots","streams"]'`,
+      ],
+      ['hostname', 'TEXT'],
+      ['alias', 'TEXT'],
+    ];
+    for (const [colName, colDef] of missingDeviceCols) {
+      if (!deviceColumns.some((col) => col.name === colName)) {
+        rawSqlite.exec(`ALTER TABLE devices ADD COLUMN ${colName} ${colDef}`);
+      }
+    }
+    rawSqlite.exec(
+      'CREATE INDEX IF NOT EXISTS devices_owner_machine_idx ON devices(owner_user_id, machine_id)',
+    );
+  }
+  const credentialColumns = rawSqlite
+    .prepare('PRAGMA table_info(credentials)')
+    .all() as Array<{ name?: string }>;
+  if (credentialColumns.length > 0) {
+    const missingCredentialCols: Array<[string, string]> = [
+      ['env_keys_json', "TEXT NOT NULL DEFAULT '[]'"],
+      ['dek_wrapped', 'TEXT'],
+      ['dek_iv', 'TEXT'],
+      ['dek_auth_tag', 'TEXT'],
+      ['key_version', 'INTEGER NOT NULL DEFAULT 1'],
+    ];
+    for (const [colName, colDef] of missingCredentialCols) {
+      if (!credentialColumns.some((col) => col.name === colName)) {
+        rawSqlite.exec(`ALTER TABLE credentials ADD COLUMN ${colName} ${colDef}`);
+      }
+    }
   }
   const spaceColumns = rawSqlite.prepare('PRAGMA table_info(spaces)').all() as Array<{ name?: string }>;
   if (!spaceColumns.some((col) => col.name === 'sandbox_machine_size')) {

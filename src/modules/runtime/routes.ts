@@ -1,12 +1,17 @@
+import { createHash } from 'node:crypto';
+import { and, eq } from 'drizzle-orm';
 import { Hono, type Context, type MiddlewareHandler } from 'hono';
 import { z } from 'zod';
 import type { WisleCloudConfig } from '../../config.js';
+import type { SqliteDb } from '../../db/index.js';
+import { botPlacements, botWorkerReceipts, spaceSessions } from '../../db/schema.js';
 import { AppError } from '../../shared/errors.js';
-import { okJson, parseJsonBody, readBodyWithLimit, type AppEnv } from '../../shared/http.js';
+import { getRequestId, okJson, parseJsonBody, readBodyWithLimit, type AppEnv } from '../../shared/http.js';
 import { isStrictBase64 } from '../../shared/base64.js';
 import type { BillingService } from '../billing/service.js';
 import type { BotPlacementService } from '../bots/placement-service.js';
 import type { SubscriptionService } from '../billing/subscription-service.js';
+import type { IdentityService } from '../identity/service.js';
 import type { BundleService } from './bundle-service.js';
 import type { ConfirmationService } from './confirmation-service.js';
 import type { HandoffService } from './handoff-service.js';
@@ -16,9 +21,15 @@ import {
   exportBotStateFromSandbox,
   materializeSessionIntoUpstream,
   resolveCloudExecutionTarget,
+  SANDBOX_INTERNAL_TOKEN_HEADER,
+  SANDBOX_SPACE_ID_HEADER,
 } from './session-materializer.js';
 import type { SpaceSessionService } from './session-service.js';
 import { markSessionMaterializedOnUpstream } from './space-proxy.js';
+import type {
+  WorkspaceLocationCasOutcome,
+  WorkspaceLocationService,
+} from './workspace-location-service.js';
 export { createSpaceProxyRoutes } from './space-proxy.js';
 
 const StartRuntimeSchema = z.object({
@@ -169,6 +180,178 @@ const ProbeAttachmentsSchema = z.object({
   ),
 });
 
+const WorkspaceLocationCasSchema = z.object({
+  spaceId: z.string().min(1).max(128).optional(),
+  workspaceKey: z.string().min(1).max(512).optional(),
+  workspaceRef: z.unknown().optional(),
+  targetWorkspaceRef: z.unknown().optional(),
+  moveId: z.string().min(1).max(128).optional(),
+  requestId: z.string().min(1).max(128).optional(),
+  sourceMachineRef: z.string().min(1).max(160).optional(),
+  targetMachineRef: z.string().min(1).max(160).optional(),
+  expectedHostId: z.string().max(160).nullable().optional(),
+  targetHostId: z.string().min(1).max(160),
+  expectedGeneration: z.number().int().min(0).optional(),
+  nextGeneration: z.number().int().min(1).optional(),
+  authEpoch: z.number().int().min(0).optional(),
+  manifestSha256: z.string().min(1).max(128).optional(),
+});
+
+const WorkerStopBodySchema = z.object({
+  dispatchId: z.string().min(1).max(128).optional(),
+  sessionId: z.string().min(1).max(160).nullable().optional(),
+  spaceId: z.string().min(1).max(128).optional(),
+  machineRef: z.string().min(1).max(160).nullable().optional(),
+  reason: z.string().min(1).max(256).optional(),
+  actualUsd: z.number().finite().min(0).optional(),
+  hardCapUsd: z.number().finite().min(0).optional(),
+  usageEventId: z.string().min(1).max(128).optional(),
+});
+
+interface StopIdempotencyEntry {
+  requestHash: string;
+  data: Record<string, unknown>;
+}
+
+const MAX_STOP_IDEMPOTENCY_ENTRIES = 4096;
+
+class StopIdempotencyCache {
+  private readonly entries = new Map<string, StopIdempotencyEntry>();
+
+  get(key: string): StopIdempotencyEntry | undefined {
+    return this.entries.get(key);
+  }
+
+  set(key: string, entry: StopIdempotencyEntry): void {
+    if (this.entries.size >= MAX_STOP_IDEMPOTENCY_ENTRIES && !this.entries.has(key)) {
+      const oldestKey = this.entries.keys().next().value;
+      if (oldestKey !== undefined) {
+        this.entries.delete(oldestKey);
+      }
+    }
+    this.entries.set(key, entry);
+  }
+}
+
+function hashStopRequest(payload: Record<string, unknown>): string {
+  return createHash('sha256').update(JSON.stringify(payload), 'utf8').digest('hex');
+}
+
+async function parseOptionalStopBody(
+  c: Context<AppEnv>,
+): Promise<z.infer<typeof WorkerStopBodySchema>> {
+  const rawText = await c.req.text();
+  if (!rawText.trim()) return {};
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch {
+    throw new AppError({
+      code: 'VALIDATION_ERROR',
+      status: 400,
+      message: 'Malformed JSON body',
+    });
+  }
+  return WorkerStopBodySchema.parse(parsed);
+}
+
+function readTokenAuthEpoch(auth: AppEnv['Variables']['auth']): number | undefined {
+  const candidate = (auth as { authEpoch?: unknown }).authEpoch;
+  return typeof candidate === 'number' && Number.isInteger(candidate) ? candidate : undefined;
+}
+
+function formatLocationCasResponse(
+  c: Context<AppEnv>,
+  outcome: WorkspaceLocationCasOutcome,
+) {
+  if (outcome.ok) {
+    return okJson(c, outcome.data, 200);
+  }
+  return c.json(
+    {
+      ok: false as const,
+      error: {
+        code: outcome.code,
+        message: outcome.message,
+        retryable: false,
+        details: outcome.currentLocation ?? { currentLocation: null },
+        requestId: getRequestId(c),
+      },
+      currentLocation: outcome.currentLocation,
+    },
+    409,
+  );
+}
+
+async function cancelUpstreamSessionBestEffort(params: {
+  runtimeService: SpaceRuntimeService;
+  actorUserId: string;
+  spaceId: string;
+  sessionId?: string | null;
+  dispatchId?: string;
+  reason?: string;
+  config?: WisleCloudConfig;
+  fetchImpl?: typeof fetch;
+}): Promise<boolean> {
+  if (!params.sessionId) return false;
+  let runtimeStatus: ReturnType<SpaceRuntimeService['getRuntimeStatus']>;
+  try {
+    runtimeStatus = params.runtimeService.getRuntimeStatus(params.actorUserId, params.spaceId);
+  } catch {
+    return false;
+  }
+  if (runtimeStatus.state !== 'running' || !runtimeStatus.upstreamBaseUrl) {
+    return false;
+  }
+
+  const fetchImpl = params.fetchImpl ?? fetch;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 5_000);
+  try {
+    const headers: Record<string, string> = {
+      'content-type': 'application/json; charset=utf-8',
+      [SANDBOX_SPACE_ID_HEADER]: params.spaceId,
+      'x-wisle-actor-user-id': params.actorUserId,
+      'x-wisle-execution-owner-id': runtimeStatus.executionOwnerId,
+    };
+    if (params.config) {
+      headers[SANDBOX_INTERNAL_TOKEN_HEADER] = deriveSandboxInternalToken(
+        params.config,
+        params.spaceId,
+      );
+    }
+    const endpoint = `${runtimeStatus.upstreamBaseUrl.replace(/\/+$/, '')}/api/session/cancel`;
+    const res = await fetchImpl(endpoint, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        sessionId: params.sessionId,
+        ...(params.dispatchId ? { dispatchId: params.dispatchId } : {}),
+        reason: params.reason ?? 'hard_stop',
+      }),
+      signal: controller.signal,
+    });
+    return res.ok;
+  } catch {
+    // Best-effort upstream cancellation: safe when upstream session is already idle/stopped.
+    return false;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function assertWriteAccessToSpace(
+  deps: { identityService?: IdentityService; runtimeService: SpaceRuntimeService },
+  actorUserId: string,
+  spaceId: string,
+): void {
+  if (deps.identityService) {
+    deps.identityService.resolveExecutionContext(actorUserId, spaceId, { requireWrite: true });
+  } else {
+    deps.runtimeService.resolveWakeExecutionMode(actorUserId, spaceId);
+  }
+}
+
 export function createRuntimeRoutes(deps: {
   runtimeService: SpaceRuntimeService;
   handoffService: HandoffService;
@@ -178,11 +361,16 @@ export function createRuntimeRoutes(deps: {
   billingService?: BillingService;
   subscriptionService?: SubscriptionService;
   botPlacements?: BotPlacementService;
+  workspaceLocationService?: WorkspaceLocationService;
+  identityService?: IdentityService;
+  db?: SqliteDb;
+  fetchImpl?: typeof fetch;
   config?: WisleCloudConfig;
   maxBundleBytes?: number;
   requireAuth: MiddlewareHandler<AppEnv>;
 }): Hono<AppEnv> {
   const router = new Hono<AppEnv>();
+  const stopIdempotencyCache = new StopIdempotencyCache();
   router.use('*', deps.requireAuth);
 
   // Space Runtime lifecycle
@@ -325,6 +513,140 @@ export function createRuntimeRoutes(deps: {
       { includeManagedBots: isManagedScopeRequested(c) },
     );
     return okJson(c, evt, 201);
+  });
+
+  // Cloud worker & session hard-stop (idempotent, safe when already idle/stopped)
+  router.post('/:spaceId/sessions/:sessionId/stop', async (c) => {
+    const auth = c.get('auth');
+    const spaceId = c.req.param('spaceId');
+    const sessionId = c.req.param('sessionId');
+    assertWriteAccessToSpace(deps, auth.actorUserId, spaceId);
+
+    const body = await parseOptionalStopBody(c);
+    if (body.sessionId && body.sessionId !== sessionId) {
+      throw new AppError({
+        code: 'VALIDATION_ERROR',
+        status: 400,
+        message: 'Body sessionId does not match route sessionId',
+      });
+    }
+
+    const idempotencyKey = c.req.header('idempotency-key')?.trim() || undefined;
+    const cacheKey = idempotencyKey
+      ? `session:${auth.actorUserId}:${spaceId}:${idempotencyKey}`
+      : undefined;
+    const requestHash = hashStopRequest({
+      kind: 'session_stop',
+      spaceId,
+      sessionId,
+      dispatchId: body.dispatchId ?? null,
+      reason: body.reason ?? null,
+    });
+
+    if (cacheKey) {
+      const cached = stopIdempotencyCache.get(cacheKey);
+      if (cached) {
+        if (cached.requestHash !== requestHash) {
+          throw new AppError({
+            code: 'IDEMPOTENCY_DIGEST_MISMATCH',
+            status: 409,
+            message: 'Idempotency-Key was already used with a different session stop payload',
+          });
+        }
+        return okJson(c, { ...cached.data, idempotentReplay: true }, 200);
+      }
+    }
+
+    const upstreamCancelled = await cancelUpstreamSessionBestEffort({
+      runtimeService: deps.runtimeService,
+      actorUserId: auth.actorUserId,
+      spaceId,
+      sessionId,
+      dispatchId: body.dispatchId,
+      reason: body.reason,
+      config: deps.config,
+      fetchImpl: deps.fetchImpl,
+    });
+
+    if (deps.db) {
+      try {
+        deps.db
+          .update(spaceSessions)
+          .set({ running: false, updatedAtMs: Date.now() })
+          .where(and(eq(spaceSessions.id, sessionId), eq(spaceSessions.spaceId, spaceId)))
+          .run();
+      } catch {
+        // Best-effort state sync; session may exist only in upstream runtime or already be stopped.
+      }
+    }
+
+    deps.sessionService.emitMuxPayload(spaceId, {
+      type: 'session/stopped',
+      sessionId,
+      ...(body.dispatchId ? { dispatchId: body.dispatchId } : {}),
+      reason: body.reason ?? 'hard_stop',
+    });
+
+    const responseData: Record<string, unknown> = {
+      ok: true,
+      stopped: true,
+      state: 'stopped',
+      sessionId,
+      spaceId,
+      ...(body.dispatchId ? { dispatchId: body.dispatchId } : {}),
+      upstreamCancelled,
+      idempotentReplay: false,
+    };
+
+    if (cacheKey) {
+      stopIdempotencyCache.set(cacheKey, { requestHash, data: responseData });
+    }
+
+    return okJson(c, responseData, 200);
+  });
+
+  // Multi-host workspace move location CAS (Space-scoped route)
+  router.post('/:spaceId/workspaces/location-cas', async (c) => {
+    if (!deps.workspaceLocationService) {
+      throw new AppError({
+        code: 'RUNTIME_UNAVAILABLE',
+        status: 501,
+        message: 'Workspace location CAS service is not enabled',
+      });
+    }
+    const auth = c.get('auth');
+    const spaceId = c.req.param('spaceId');
+    const body = await parseJsonBody(c, WorkspaceLocationCasSchema);
+    if (body.spaceId && body.spaceId !== spaceId) {
+      throw new AppError({
+        code: 'SPACE_MISMATCH',
+        status: 403,
+        message: 'Body spaceId does not match route spaceId',
+      });
+    }
+
+    const idempotencyKey = c.req.header('idempotency-key')?.trim() || undefined;
+    const outcome = deps.workspaceLocationService.commitLocationCas({
+      actorUserId: auth.actorUserId,
+      spaceId,
+      workspaceRef: body.workspaceRef,
+      workspaceKey: body.workspaceKey,
+      targetWorkspaceRef: body.targetWorkspaceRef,
+      moveId: body.moveId,
+      requestId: body.requestId,
+      sourceMachineRef: body.sourceMachineRef,
+      targetMachineRef: body.targetMachineRef,
+      expectedHostId: body.expectedHostId,
+      targetHostId: body.targetHostId,
+      expectedGeneration: body.expectedGeneration,
+      nextGeneration: body.nextGeneration,
+      authEpoch: body.authEpoch,
+      tokenAuthEpoch: readTokenAuthEpoch(auth),
+      manifestSha256: body.manifestSha256,
+      idempotencyKey,
+    });
+
+    return formatLocationCasResponse(c, outcome);
   });
 
   const maybeAttachBotWhaleDomain = async <T extends object>(params: {
@@ -920,6 +1242,242 @@ export function createHandoffPackRoutes(deps: {
       c.req.query('spaceId')?.trim() || c.req.header('x-wisle-space-id')?.trim() || undefined;
     const res = deps.handoffService.deletePack(auth.actorUserId, handoffId, requestedSpaceId);
     return okJson(c, res);
+  });
+
+  return router;
+}
+
+export function createWorkspaceLocationRoutes(deps: {
+  workspaceLocationService: WorkspaceLocationService;
+  requireAuth: MiddlewareHandler<AppEnv>;
+}): Hono<AppEnv> {
+  const router = new Hono<AppEnv>();
+  router.use('*', deps.requireAuth);
+
+  router.post('/location-cas', async (c) => {
+    const auth = c.get('auth');
+    const body = await parseJsonBody(c, WorkspaceLocationCasSchema);
+    const spaceId =
+      body.spaceId?.trim() || c.req.header('x-wisle-space-id')?.trim() || auth.activeSpaceId;
+    if (!spaceId) {
+      throw new AppError({
+        code: 'VALIDATION_ERROR',
+        status: 400,
+        message: 'spaceId is required for workspace location CAS',
+      });
+    }
+
+    const idempotencyKey = c.req.header('idempotency-key')?.trim() || undefined;
+    const outcome = deps.workspaceLocationService.commitLocationCas({
+      actorUserId: auth.actorUserId,
+      spaceId,
+      workspaceRef: body.workspaceRef,
+      workspaceKey: body.workspaceKey,
+      targetWorkspaceRef: body.targetWorkspaceRef,
+      moveId: body.moveId,
+      requestId: body.requestId,
+      sourceMachineRef: body.sourceMachineRef,
+      targetMachineRef: body.targetMachineRef,
+      expectedHostId: body.expectedHostId,
+      targetHostId: body.targetHostId,
+      expectedGeneration: body.expectedGeneration,
+      nextGeneration: body.nextGeneration,
+      authEpoch: body.authEpoch,
+      tokenAuthEpoch: readTokenAuthEpoch(auth),
+      manifestSha256: body.manifestSha256,
+      idempotencyKey,
+    });
+
+    return formatLocationCasResponse(c, outcome);
+  });
+
+  return router;
+}
+
+export interface WorkerStopRoutesDeps {
+  runtimeService: SpaceRuntimeService;
+  sessionService?: SpaceSessionService;
+  identityService?: IdentityService;
+  db?: SqliteDb;
+  config?: WisleCloudConfig;
+  fetchImpl?: typeof fetch;
+  requireAuth: MiddlewareHandler<AppEnv>;
+}
+
+export function createWorkerStopRoutes(deps: WorkerStopRoutesDeps): Hono<AppEnv> {
+  const router = new Hono<AppEnv>();
+  const stopIdempotencyCache = new StopIdempotencyCache();
+  router.use('*', deps.requireAuth);
+
+  router.post('/:dispatchId/stop', async (c) => {
+    const auth = c.get('auth');
+    const dispatchId = c.req.param('dispatchId').trim();
+    if (!dispatchId) {
+      throw new AppError({
+        code: 'VALIDATION_ERROR',
+        status: 400,
+        message: 'dispatchId is required',
+      });
+    }
+
+    const body = await parseOptionalStopBody(c);
+    if (body.dispatchId && body.dispatchId !== dispatchId) {
+      throw new AppError({
+        code: 'VALIDATION_ERROR',
+        status: 400,
+        message: 'Body dispatchId does not match route dispatchId',
+      });
+    }
+
+    const requestedSpaceId =
+      body.spaceId?.trim() || c.req.header('x-wisle-space-id')?.trim() || undefined;
+    let resolvedSpaceId: string | undefined;
+    let resolvedSessionId: string | undefined = body.sessionId ?? undefined;
+
+    if (deps.db) {
+      const receiptRows = deps.db
+        .select()
+        .from(botWorkerReceipts)
+        .where(eq(botWorkerReceipts.dispatchId, dispatchId))
+        .all();
+
+      if (receiptRows.length > 0) {
+        const candidates = requestedSpaceId
+          ? receiptRows.filter((row) => row.spaceId === requestedSpaceId)
+          : receiptRows;
+        let authorizedRow: (typeof receiptRows)[number] | undefined;
+        let lastAuthError: unknown;
+        for (const row of candidates) {
+          try {
+            assertWriteAccessToSpace(deps, auth.actorUserId, row.spaceId);
+            authorizedRow = row;
+            break;
+          } catch (err) {
+            lastAuthError = err;
+          }
+        }
+        if (!authorizedRow) {
+          if (lastAuthError instanceof AppError) {
+            throw lastAuthError;
+          }
+          throw new AppError({
+            code: 'RBAC_SPACE_ACCESS_DENIED',
+            status: 403,
+            message: `Actor ${auth.actorUserId} cannot stop dispatch ${dispatchId}`,
+          });
+        }
+        resolvedSpaceId = authorizedRow.spaceId;
+        if (!resolvedSessionId) {
+          const placement = deps.db
+            .select({ activeRawSessionId: botPlacements.activeRawSessionId })
+            .from(botPlacements)
+            .where(
+              and(
+                eq(botPlacements.spaceId, authorizedRow.spaceId),
+                eq(botPlacements.botId, authorizedRow.botId),
+              ),
+            )
+            .get();
+          if (placement?.activeRawSessionId) {
+            resolvedSessionId = placement.activeRawSessionId;
+          }
+        }
+      }
+    }
+
+    if (!resolvedSpaceId) {
+      const machineSpace =
+        typeof body.machineRef === 'string' && body.machineRef.startsWith('cloud:')
+          ? body.machineRef.slice('cloud:'.length).trim()
+          : undefined;
+      resolvedSpaceId = requestedSpaceId || auth.activeSpaceId || machineSpace;
+      if (!resolvedSpaceId) {
+        throw new AppError({
+          code: 'VALIDATION_ERROR',
+          status: 400,
+          message: 'Unable to resolve target spaceId for worker stop',
+        });
+      }
+      assertWriteAccessToSpace(deps, auth.actorUserId, resolvedSpaceId);
+    }
+
+    const idempotencyKey = c.req.header('idempotency-key')?.trim() || undefined;
+    const cacheKey = idempotencyKey
+      ? `worker:${auth.actorUserId}:${resolvedSpaceId}:${idempotencyKey}`
+      : undefined;
+    const requestHash = hashStopRequest({
+      kind: 'worker_stop',
+      dispatchId,
+      spaceId: resolvedSpaceId,
+      sessionId: resolvedSessionId ?? null,
+      reason: body.reason ?? null,
+    });
+
+    if (cacheKey) {
+      const cached = stopIdempotencyCache.get(cacheKey);
+      if (cached) {
+        if (cached.requestHash !== requestHash) {
+          throw new AppError({
+            code: 'IDEMPOTENCY_DIGEST_MISMATCH',
+            status: 409,
+            message: 'Idempotency-Key was already used with a different worker stop payload',
+          });
+        }
+        return okJson(c, { ...cached.data, idempotentReplay: true }, 200);
+      }
+    }
+
+    const upstreamCancelled = await cancelUpstreamSessionBestEffort({
+      runtimeService: deps.runtimeService,
+      actorUserId: auth.actorUserId,
+      spaceId: resolvedSpaceId,
+      sessionId: resolvedSessionId,
+      dispatchId,
+      reason: body.reason,
+      config: deps.config,
+      fetchImpl: deps.fetchImpl,
+    });
+
+    if (deps.db && resolvedSessionId) {
+      try {
+        deps.db
+          .update(spaceSessions)
+          .set({ running: false, updatedAtMs: Date.now() })
+          .where(
+            and(
+              eq(spaceSessions.id, resolvedSessionId),
+              eq(spaceSessions.spaceId, resolvedSpaceId),
+            ),
+          )
+          .run();
+      } catch {
+        // Best-effort state sync; session may exist only in upstream runtime or already be stopped.
+      }
+    }
+
+    deps.sessionService?.emitMuxPayload(resolvedSpaceId, {
+      type: 'worker/stopped',
+      dispatchId,
+      ...(resolvedSessionId ? { sessionId: resolvedSessionId } : {}),
+      reason: body.reason ?? 'hard_stop',
+    });
+
+    const responseData: Record<string, unknown> = {
+      ok: true,
+      stopped: true,
+      state: 'stopped',
+      dispatchId,
+      ...(resolvedSessionId ? { sessionId: resolvedSessionId } : {}),
+      spaceId: resolvedSpaceId,
+      upstreamCancelled,
+      idempotentReplay: false,
+    };
+
+    if (cacheKey) {
+      stopIdempotencyCache.set(cacheKey, { requestHash, data: responseData });
+    }
+
+    return okJson(c, responseData, 200);
   });
 
   return router;

@@ -2,23 +2,50 @@ import type { IncomingMessage } from 'node:http';
 import WebSocket from 'ws';
 import { z } from 'zod';
 import type { WisleCloudConfig } from '../../config.js';
-import { AppError } from '../../shared/errors.js';
+import { AppError, type ErrorCode } from '../../shared/errors.js';
+import {
+  classifyPeerBotMethod,
+  findPeerIdInParams,
+  LIVE_PEER_DELETE_SOURCE_ONLY_CODE,
+} from '../../shared/peer-id.js';
 import type { AuthService } from '../auth/service.js';
+import type { BotPlacementService } from '../bots/placement-service.js';
 import type { CredentialsService } from '../credentials/service.js';
 import type { DevicesService } from '../devices/service.js';
 import type { IdentityService, SpaceRole } from '../identity/service.js';
+import {
+  LIVE_SHARE_QUOTAS,
+  type CredentialRevokedEventPayload,
+  type DeviceEventBroadcaster,
+  type DeviceEventPayload,
+  type DeviceSnapshotItem,
+  type LiveShareGateway,
+  type PeerBotSummary,
+  type PeerSessionSummary,
+  type PeerWorkspaceSummary,
+} from '../live-share/types.js';
 import type { ConfirmationService } from '../runtime/confirmation-service.js';
 import type {
   SandboxInstanceDescriptor,
   SpaceRuntimeService,
 } from '../runtime/sandbox-driver.js';
-import type { SpaceSessionService } from '../runtime/session-service.js';
 import {
+  deriveSandboxInternalToken,
+  SANDBOX_INTERNAL_TOKEN_HEADER,
+  SANDBOX_SPACE_ID_HEADER,
+} from '../runtime/session-materializer.js';
+import type { SpaceSessionService } from '../runtime/session-service.js';
+import { G1_WHALE_CONTRACT } from '../switches/contract.js';
+import {
+  BOT_LIST_AGGREGATION_METHODS,
   GIT_TUNNEL_ACTIONS,
   GIT_WRITE_ACTIONS,
   HOST_RPC_METHODS,
   HOST_WRITE_METHODS,
+  isLivePeerDeleteMethod,
   mapGitActionToDeviceMethod,
+  MOBILE_BOT_RPC_ALLOWED_METHODS,
+  MOBILE_BOT_RPC_READONLY_METHODS,
   slimSessionListItems,
 } from './whitelist.js';
 
@@ -50,6 +77,18 @@ export interface SpaceUpstreamBridge {
     action: string;
     cwd: string;
     payload?: unknown;
+  }): Promise<unknown>;
+  invokeBotRpc?(input: {
+    upstreamBaseUrl: string;
+    spaceId: string;
+    actorUserId: string;
+    executionOwnerId: string;
+    role: SpaceRole;
+    botMethod: string;
+    params?: Record<string, unknown>;
+    internalToken?: string;
+    placementEpoch?: number;
+    snapshotRevision?: number;
   }): Promise<unknown>;
   subscribeMux(input: {
     upstreamBaseUrl: string;
@@ -104,6 +143,16 @@ const InboundFrameSchema = z.discriminatedUnion('type', [
     type: z.literal('dshd.host.mux.unsubscribe'),
     requestId: z.string().min(1),
   }),
+  z.object({
+    type: z.literal('dshBots.events.subscribe'),
+    requestId: z.string().min(1),
+    spaceId: z.string().min(1).optional(),
+  }),
+  z.object({
+    type: z.literal('dshBots.events.unsubscribe'),
+    requestId: z.string().min(1),
+    spaceId: z.string().min(1).optional(),
+  }),
 ]);
 
 export interface MobileGatewayDeps {
@@ -115,6 +164,10 @@ export interface MobileGatewayDeps {
   runtimeService: SpaceRuntimeService;
   confirmationService: ConfirmationService;
   sessionService: SpaceSessionService;
+  botPlacements?: BotPlacementService;
+  liveShare?: LiveShareGateway;
+  resolveVerifiedAccountHubSpaceId?: (userId: string) => string | null;
+  listOwnerDevices?: (userId: string, spaceId?: string) => DeviceSnapshotItem[];
   cloudGitExecutor?: CloudGitExecutor;
   upstreamBridge?: SpaceUpstreamBridge;
 }
@@ -485,6 +538,74 @@ function createDefaultSpaceUpstreamBridge(): SpaceUpstreamBridge {
       return parsed;
     },
 
+    async invokeBotRpc(input) {
+      const targetUrl = `${input.upstreamBaseUrl.replace(/\/+$/, '')}/dsh-bots/rpc`;
+      const headers: Record<string, string> = {
+        'content-type': 'application/json; charset=utf-8',
+        accept: 'application/json',
+        [SANDBOX_SPACE_ID_HEADER]: input.spaceId,
+        [G1_WHALE_CONTRACT.botProxyRoutes.trustedActorHeader]: input.actorUserId,
+        [G1_WHALE_CONTRACT.botProxyRoutes.trustedOwnerHeader]: input.executionOwnerId,
+        'x-wisle-role': input.role,
+        [G1_WHALE_CONTRACT.botProxyRoutes.placementEpochHeader]: String(
+          input.placementEpoch ?? 1,
+        ),
+        [G1_WHALE_CONTRACT.botProxyRoutes.snapshotRevisionHeader]: String(
+          input.snapshotRevision ?? 1,
+        ),
+      };
+      if (input.internalToken) {
+        headers[SANDBOX_INTERNAL_TOKEN_HEADER] = input.internalToken;
+      }
+      const res = await fetch(targetUrl, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          method: input.botMethod,
+          params: input.params ?? {},
+        }),
+        redirect: 'manual',
+      });
+      const parsed = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+      if (!res.ok) {
+        const errObj = isPlainRecord(parsed.error) ? parsed.error : null;
+        const errCode =
+          typeof errObj?.code === 'string' ? errObj.code : 'RUNTIME_UNAVAILABLE';
+        const errMsg =
+          typeof errObj?.message === 'string'
+            ? errObj.message
+            : typeof parsed.error === 'string'
+              ? parsed.error
+              : `Upstream Bot RPC '${input.botMethod}' failed (${res.status})`;
+        throw new AppError({
+          code: errCode as ErrorCode,
+          status: res.status >= 400 ? res.status : 502,
+          message: errMsg,
+          ...(isPlainRecord(errObj?.details) ? { details: errObj.details } : {}),
+        });
+      }
+      if ('ok' in parsed) {
+        if (parsed.ok === false) {
+          const errObj = isPlainRecord(parsed.error) ? parsed.error : null;
+          const errCode = typeof errObj?.code === 'string' ? errObj.code : 'INTERNAL_ERROR';
+          const errMsg =
+            typeof errObj?.message === 'string'
+              ? errObj.message
+              : typeof parsed.error === 'string'
+                ? parsed.error
+                : `Upstream Bot RPC '${input.botMethod}' returned error`;
+          throw new AppError({
+            code: errCode as ErrorCode,
+            status: 400,
+            message: errMsg,
+            ...(isPlainRecord(errObj?.details) ? { details: errObj.details } : {}),
+          });
+        }
+        return 'result' in parsed ? parsed.result : 'value' in parsed ? parsed.value : parsed;
+      }
+      return parsed;
+    },
+
     subscribeMux(input) {
       const wsUrl = `${toWsBaseUrl(input.upstreamBaseUrl)}/api/remote.mux`;
       const ws = new WebSocket(wsUrl, {
@@ -629,11 +750,254 @@ function sanitizeGatewayHostResult(method: string, value: unknown): unknown {
   return value;
 }
 
-export class MobileGatewayService {
+const STRUCTURED_PEER_ERROR_CODES = new Set<string>([
+  'peer/offline',
+  'PEER_OFFLINE',
+  'LIVE_PEER_DELETE_SOURCE_ONLY',
+  'DSH_BOTS_METHOD_FORBIDDEN',
+  'CLOUD_SHARE_DISABLED',
+  'CLOUD_SHARE_SPACE_MISMATCH',
+  'CLOUD_SHARE_ACTOR_MISMATCH',
+  'EXCLUDED_LOCAL_ONLY',
+  'SENSITIVE_PATH_BLOCKED',
+  'TUNNEL_BACKPRESSURE',
+  'BACKPRESSURE_OVERFLOW',
+  'STREAM_LIMIT_EXCEEDED',
+  'STREAM_ENDPOINT_FORBIDDEN',
+]);
+
+function resolveGatewayAccountHubSpaceId(
+  userId: string,
+  overrideFn: ((userId: string) => string | null) | undefined,
+  identityService: IdentityService,
+): string | null {
+  if (overrideFn) {
+    return overrideFn(userId);
+  }
+  const maybeDirect = (
+    identityService as IdentityService & {
+      resolveVerifiedAccountHubSpaceId?: (uid: string) => string | null;
+    }
+  ).resolveVerifiedAccountHubSpaceId;
+  if (typeof maybeDirect === 'function') {
+    return maybeDirect.call(identityService, userId);
+  }
+  const spaces = identityService.listUserSpaces(userId);
+  const personal = spaces.find(
+    (s) => s.kind === 'personal' && s.ownerUserId === userId && s.role === 'owner',
+  );
+  return personal?.id ?? null;
+}
+
+function hasGatewayActiveLivePeers(
+  liveShare: LiveShareGateway | undefined,
+  ownerUserId: string,
+  spaceId: string,
+): boolean {
+  if (!liveShare) return false;
+  if (liveShare.listAggregatedWorkspaces(ownerUserId, spaceId).length > 0) return true;
+  if (liveShare.listAggregatedSessions(ownerUserId, spaceId).sessions.length > 0) return true;
+  if (liveShare.listAggregatedBots(ownerUserId, spaceId).length > 0) return true;
+  return false;
+}
+
+function stripGatewayClientActor(params: Record<string, unknown>): Record<string, unknown> {
+  const copy: Record<string, unknown> = { ...params };
+  delete copy.actorUserId;
+  delete copy.executionOwnerId;
+  return copy;
+}
+
+function mapMobileMethodToPeerRpc(method: string): string {
+  switch (method) {
+    case 'session.history':
+    case 'subagent.history':
+    case 'session.page':
+      return 'host.session.page';
+    case 'session.projections':
+      return 'host.session.projections';
+    case 'session.models':
+    case 'llm.models':
+      return 'host.session.catalog';
+    case 'session.create':
+      return 'host.session.create';
+    case 'session.prompt':
+      return 'host.session.prompt';
+    case 'session.cancel':
+      return 'host.session.cancel';
+    case 'workspaceFiles.list':
+      return 'host.workspaceFiles.list';
+    case 'workspaceFiles.stat':
+      return 'host.workspaceFiles.stat';
+    case 'workspaceFiles.read':
+      return 'host.workspaceFiles.read';
+    case 'workspaceFiles.readImage':
+      return 'host.workspaceFiles.readImage';
+    case 'workspaceFiles.changes':
+      return 'host.workspaceFiles.changes';
+    case 'respond':
+      return 'host.events.result';
+    default:
+      if (method.startsWith('host.')) return method;
+      return `host.${method.replace(/\//g, '.')}`;
+  }
+}
+
+function adaptPeerRpcValueForMobileSpa(method: string, value: unknown): unknown {
+  if (
+    (method === 'session.history' || method === 'subagent.history') &&
+    isPlainRecord(value) &&
+    Array.isArray(value.records) &&
+    !Array.isArray(value.events)
+  ) {
+    return { ...value, events: value.records };
+  }
+  return value;
+}
+
+function mergeMobileBotsResult(cloudResult: unknown, peerBots: PeerBotSummary[]): unknown {
+  const dedupe = (existing: unknown[]): Record<string, unknown>[] => {
+    const out: Record<string, unknown>[] = [];
+    const seen = new Set<string>();
+    for (const item of existing) {
+      if (!isPlainRecord(item)) continue;
+      const id =
+        (typeof item.id === 'string' && item.id) ||
+        (typeof item.botId === 'string' && item.botId) ||
+        '';
+      if (id) seen.add(id);
+      out.push(item);
+    }
+    for (const peer of peerBots) {
+      const id = peer.id || peer.botId || '';
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      out.push({
+        ...peer,
+        id,
+        botId: peer.botId ?? id,
+        hostKind: peer.hostKind ?? 'device-shared',
+        shareSource: 'live-peer',
+      });
+    }
+    return out;
+  };
+
+  if (Array.isArray(cloudResult)) {
+    return dedupe(cloudResult);
+  }
+  if (isPlainRecord(cloudResult)) {
+    if (Array.isArray(cloudResult.bots)) {
+      return { ...cloudResult, bots: dedupe(cloudResult.bots) };
+    }
+    if (Array.isArray(cloudResult.items)) {
+      return { ...cloudResult, items: dedupe(cloudResult.items) };
+    }
+    return { ...cloudResult, bots: dedupe([]) };
+  }
+  return { bots: dedupe([]) };
+}
+
+function mergeMobileWorkspacesResult(
+  cloudResult: unknown,
+  peerWorkspaces: PeerWorkspaceSummary[],
+): Record<string, unknown> {
+  const baseObj = isPlainRecord(cloudResult) ? { ...cloudResult } : {};
+  const cloudItems = Array.isArray(baseObj.items)
+    ? baseObj.items
+    : Array.isArray(cloudResult)
+      ? cloudResult
+      : [];
+  const seen = new Set<string>();
+  const merged: unknown[] = [];
+  for (const item of cloudItems) {
+    if (isPlainRecord(item) && typeof item.workspaceId === 'string' && item.workspaceId) {
+      seen.add(item.workspaceId);
+    }
+    merged.push(item);
+  }
+  for (const ws of peerWorkspaces) {
+    if (!ws.workspaceId || seen.has(ws.workspaceId)) continue;
+    seen.add(ws.workspaceId);
+    merged.push({ ...ws, shareSource: 'live-peer' });
+  }
+  return { ...baseObj, items: merged };
+}
+
+function mergeMobileSessionsResult(
+  cloudResult: unknown,
+  peerSessions: PeerSessionSummary[],
+): Record<string, unknown> {
+  const baseObj = isPlainRecord(cloudResult) ? { ...cloudResult } : {};
+  const cloudItems = Array.isArray(baseObj.items)
+    ? baseObj.items
+    : Array.isArray(cloudResult)
+      ? cloudResult
+      : [];
+  const seen = new Set<string>();
+  const merged: Record<string, unknown>[] = [];
+  for (const item of cloudItems) {
+    if (!isPlainRecord(item)) continue;
+    if (typeof item.sessionId === 'string' && item.sessionId) {
+      seen.add(item.sessionId);
+    }
+    merged.push(item);
+  }
+  for (const peer of peerSessions) {
+    if (!peer.sessionId || seen.has(peer.sessionId)) continue;
+    seen.add(peer.sessionId);
+    const updatedAtMs =
+      typeof peer.updatedAtMs === 'number'
+        ? peer.updatedAtMs
+        : typeof (peer as Record<string, unknown>).updatedAt === 'number'
+          ? ((peer as Record<string, unknown>).updatedAt as number)
+          : Date.now();
+    merged.push({
+      ...peer,
+      sessionId: peer.sessionId,
+      updatedAtMs,
+      updatedAt: updatedAtMs,
+      shareSource: 'live-peer',
+    });
+  }
+  merged.sort((a, b) => Number(b.updatedAtMs ?? b.updatedAt ?? 0) - Number(a.updatedAtMs ?? a.updatedAt ?? 0));
+  return { ...baseObj, items: slimSessionListItems(merged) };
+}
+
+function formatMobileErrorPayload(requestId: string, err: unknown): Record<string, unknown> {
+  if (err instanceof AppError) {
+    if (STRUCTURED_PEER_ERROR_CODES.has(err.code)) {
+      return {
+        requestId,
+        ok: false,
+        code: err.code,
+        error: {
+          code: err.code,
+          message: err.message,
+          ...(err.details ? { details: err.details } : {}),
+        },
+      };
+    }
+    return {
+      requestId,
+      ok: false,
+      code: err.code,
+      error: err.message,
+    };
+  }
+  return {
+    requestId,
+    ok: false,
+    error: err instanceof Error ? err.message : 'Host RPC failed',
+  };
+}
+
+export class MobileGatewayService implements DeviceEventBroadcaster {
   private readonly activeSockets = new Set<WebSocket>();
   private readonly socketsBySession = new Map<string, Set<WebSocket>>();
   private readonly socketsByUser = new Map<string, Set<WebSocket>>();
   private readonly socketContexts = new Map<WebSocket, { userId: string; spaceId: string }>();
+  private readonly lastDevicesUpdatedAtByUser = new Map<string, number>();
   private readonly connectionEvictors = new Map<
     WebSocket,
     {
@@ -643,20 +1007,12 @@ export class MobileGatewayService {
   >();
   private readonly unsubSessionRevoked: () => void;
   private readonly unsubRuntimeEvicted: () => void;
-  private cloudGitExecutor: CloudGitExecutor;
+  private cloudGitExecutor: CloudGitExecutor | null;
   private upstreamBridge: SpaceUpstreamBridge;
+  private downstreamSeq = 0;
 
   constructor(private readonly deps: MobileGatewayDeps) {
-    this.cloudGitExecutor =
-      deps.cloudGitExecutor ??
-      (async (input) => ({
-        spaceId: input.spaceId,
-        action: input.action,
-        cwd: input.cwd,
-        branch: 'main',
-        clean: true,
-        source: 'cloud_sandbox',
-      }));
+    this.cloudGitExecutor = deps.cloudGitExecutor ?? null;
     this.upstreamBridge = deps.upstreamBridge ?? createDefaultSpaceUpstreamBridge();
 
     this.unsubSessionRevoked = deps.authService.onSessionRevoked((sessionId) => {
@@ -747,14 +1103,148 @@ export class MobileGatewayService {
     return sent;
   }
 
+  broadcastDevicesUpdated(event: DeviceEventPayload): number;
+  broadcastDevicesUpdated(
+    ownerUserId: string,
+    event: Omit<DeviceEventPayload, 'ownerUserId' | 'type'> & {
+      type?: 'devices.updated';
+      ownerUserId?: string;
+    },
+  ): number;
+  broadcastDevicesUpdated(
+    ownerUserIdOrEvent: string | DeviceEventPayload,
+    maybeEvent?: Partial<DeviceEventPayload>,
+  ): number {
+    const ownerUserId =
+      typeof ownerUserIdOrEvent === 'string'
+        ? ownerUserIdOrEvent
+        : ownerUserIdOrEvent.ownerUserId;
+    const rawEvent: Partial<DeviceEventPayload> =
+      typeof ownerUserIdOrEvent === 'string' ? (maybeEvent ?? {}) : ownerUserIdOrEvent;
+    if (!ownerUserId) return 0;
+
+    const nowMs = Date.now();
+    const incomingTs =
+      typeof rawEvent.updatedAtMs === 'number' && Number.isFinite(rawEvent.updatedAtMs)
+        ? rawEvent.updatedAtMs
+        : nowMs;
+    const prevTs = this.lastDevicesUpdatedAtByUser.get(ownerUserId) ?? 0;
+    const updatedAtMs = Math.max(incomingTs, prevTs);
+    this.lastDevicesUpdatedAtByUser.set(ownerUserId, updatedAtMs);
+
+    const devicesSnapshot = Array.isArray(rawEvent.devices)
+      ? rawEvent.devices
+      : this.deps.listOwnerDevices
+        ? this.resolveOwnerDevicesSnapshot(ownerUserId, rawEvent.spaceId ?? undefined)
+        : undefined;
+
+    const frame: Record<string, unknown> = {
+      ...rawEvent,
+      type: 'devices.updated',
+      ownerUserId,
+      updatedAtMs,
+      ...(devicesSnapshot ? { devices: devicesSnapshot } : {}),
+    };
+    return this.broadcastToUser(ownerUserId, frame);
+  }
+
+  broadcastCredentialRevoked(event: CredentialRevokedEventPayload): number {
+    if (!event.ownerUserId) return 0;
+    return this.broadcastToUser(event.ownerUserId, {
+      ...event,
+      type: 'credential.revoked',
+    });
+  }
+
+  private isVerifiedAccountHubSpace(actorUserId: string, spaceId: string): boolean {
+    if (!this.deps.liveShare) return false;
+    return (
+      resolveGatewayAccountHubSpaceId(
+        actorUserId,
+        this.deps.resolveVerifiedAccountHubSpaceId,
+        this.deps.identityService,
+      ) === spaceId
+    );
+  }
+
+  private resolveOwnerDevicesSnapshot(
+    ownerUserId: string,
+    spaceId?: string,
+  ): DeviceSnapshotItem[] {
+    if (this.deps.listOwnerDevices) {
+      try {
+        return this.deps.listOwnerDevices(ownerUserId, spaceId);
+      } catch {
+        return [];
+      }
+    }
+    const targetSpaceId =
+      resolveGatewayAccountHubSpaceId(
+        ownerUserId,
+        this.deps.resolveVerifiedAccountHubSpaceId,
+        this.deps.identityService,
+      ) ?? spaceId;
+    if (!targetSpaceId) return [];
+    try {
+      const views = this.deps.devicesService.listDevices(ownerUserId, targetSpaceId, {
+        includeRevoked: false,
+      });
+      return views
+        .filter((d) => d.ownerUserId === ownerUserId)
+        .map((d) => {
+          const rec = d as unknown as Record<string, unknown>;
+          const revoked = Boolean(d.revokedAtMs || rec.revoked === true);
+          const online =
+            typeof rec.online === 'boolean'
+              ? rec.online
+              : d.status === 'online_idle' || d.status === 'busy';
+          return {
+            id: d.deviceId,
+            deviceId: d.deviceId,
+            machineId: typeof rec.machineId === 'string' ? rec.machineId : null,
+            name: d.name,
+            hostname: typeof rec.hostname === 'string' && rec.hostname ? rec.hostname : d.name,
+            alias: typeof rec.alias === 'string' ? rec.alias : null,
+            platform: d.platform,
+            os: d.platform,
+            arch: d.arch,
+            clientVersion: d.clientVersion,
+            status: d.status,
+            state: typeof rec.state === 'string' ? rec.state : revoked ? 'tombstone' : 'active',
+            online,
+            cloudShareEnabled: Boolean(rec.cloudShareEnabled),
+            shareCapabilities: Array.isArray(rec.shareCapabilities)
+              ? (rec.shareCapabilities as string[])
+              : ['conversations', 'workspaces', 'bots', 'streams'],
+            lastSeenAtMs: d.lastSeenAtMs,
+            updatedAtMs:
+              typeof rec.updatedAtMs === 'number'
+                ? rec.updatedAtMs
+                : d.lastSeenAtMs ?? d.createdAtMs,
+            revoked,
+          };
+        });
+    } catch {
+      return [];
+    }
+  }
+
   private extractJwtFromRequest(req: IncomingMessage): {
     token: string | null;
     spaceIdQuery?: string;
     rejectedQueryToken: boolean;
   } {
     const parsedUrl = new URL(req.url || '/mobile/v2/ws', 'http://localhost');
-    if (parsedUrl.searchParams.has('token') || parsedUrl.searchParams.has('jwt')) {
-      return { token: null, rejectedQueryToken: true };
+    for (const key of parsedUrl.searchParams.keys()) {
+      const lower = key.toLowerCase();
+      if (
+        lower === 'token' ||
+        lower === 'access_token' ||
+        lower === 'jwt' ||
+        lower === 'authorization'
+      ) {
+        return { token: null, rejectedQueryToken: true };
+      }
     }
     const spaceIdQuery = parsedUrl.searchParams.get('spaceId') || undefined;
 
@@ -858,16 +1348,51 @@ export class MobileGatewayService {
     let muxUnsub: (() => void) | null = null;
     let muxSpaceId: string | null = null;
     let muxWanted = false;
+    let botsEventsUnsub: (() => void) | null = null;
+    let botsEventsSpaceId: string | null = null;
+    let botsEventsWanted = false;
     let socketClosed = false;
     let muxEpoch = 0;
+    const downstreamId = `mobile_ws_${++this.downstreamSeq}`;
+
+    const subscribeBotsEventsForSpace = (userId: string, spaceId: string) => {
+      botsEventsUnsub?.();
+      botsEventsUnsub = null;
+      botsEventsSpaceId = null;
+      this.deps.liveShare?.unsubscribeBotEvents(downstreamId);
+      if (this.deps.liveShare && this.isVerifiedAccountHubSpace(userId, spaceId)) {
+        botsEventsUnsub = this.deps.liveShare.subscribeBotEvents(
+          userId,
+          spaceId,
+          downstreamId,
+          (evt) => {
+            if (socketClosed || socket.readyState !== WebSocket.OPEN) return;
+            socket.send(
+              JSON.stringify({
+                type: 'dshBots.events.frame',
+                spaceId,
+                payload: evt,
+              }),
+            );
+          },
+        );
+      }
+      botsEventsSpaceId = spaceId;
+    };
 
     const cleanup = () => {
       socketClosed = true;
       muxWanted = false;
+      botsEventsWanted = false;
       muxEpoch += 1;
       muxUnsub?.();
       muxUnsub = null;
       muxSpaceId = null;
+      botsEventsUnsub?.();
+      botsEventsUnsub = null;
+      botsEventsSpaceId = null;
+      this.deps.liveShare?.unsubscribeBotEvents(downstreamId);
+      this.deps.liveShare?.closeDownstreamSocket(downstreamId, 'downstream-closed');
       this.connectionEvictors.delete(socket);
       this.activeSockets.delete(socket);
       this.socketContexts.delete(socket);
@@ -892,13 +1417,20 @@ export class MobileGatewayService {
     };
 
     this.connectionEvictors.set(socket, {
-      usesSpace: (spaceId) => activeSpaceId === spaceId || muxSpaceId === spaceId,
+      usesSpace: (spaceId) =>
+        activeSpaceId === spaceId || muxSpaceId === spaceId || botsEventsSpaceId === spaceId,
       evict: (code, reason) => {
         muxWanted = false;
+        botsEventsWanted = false;
         muxEpoch += 1;
         muxUnsub?.();
         muxUnsub = null;
         muxSpaceId = null;
+        botsEventsUnsub?.();
+        botsEventsUnsub = null;
+        botsEventsSpaceId = null;
+        this.deps.liveShare?.unsubscribeBotEvents(downstreamId);
+        this.deps.liveShare?.closeDownstreamSocket(downstreamId, reason);
         try {
           if (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING) {
             socket.close(code, reason);
@@ -941,6 +1473,13 @@ export class MobileGatewayService {
         this.socketContexts.set(socket, { userId: actorUserId, spaceId: activeSpaceId });
 
         const runtime = this.deps.runtimeService.getRuntimeStatus(actorUserId, activeSpaceId);
+        const devicesSnapshot = this.resolveOwnerDevicesSnapshot(actorUserId, activeSpaceId);
+        const updatedAtMs = Math.max(
+          Date.now(),
+          this.lastDevicesUpdatedAtByUser.get(actorUserId) ?? 0,
+        );
+        this.lastDevicesUpdatedAtByUser.set(actorUserId, updatedAtMs);
+
         socket.send(
           JSON.stringify({
             type: 'mobile.hello_ack',
@@ -952,6 +1491,8 @@ export class MobileGatewayService {
             runtimeState: runtime.state,
             boundDeviceId: runtime.targetDeviceId,
             protocolVersion: '2.0',
+            updatedAtMs,
+            devices: devicesSnapshot,
           }),
         );
         return true;
@@ -1035,10 +1576,14 @@ export class MobileGatewayService {
             actorUserId,
             frame.spaceId,
           );
+          const prevSpaceId = activeSpaceId;
           activeSpaceId = execCtx.spaceId;
           activeRole = execCtx.role;
           executionOwnerId = execCtx.executionOwnerId;
           this.socketContexts.set(socket, { userId: actorUserId, spaceId: activeSpaceId });
+          if (prevSpaceId !== activeSpaceId) {
+            this.deps.liveShare?.closeDownstreamSocket(downstreamId, 'space-switched');
+          }
           if (muxWanted) {
             const myEpoch = ++muxEpoch;
             muxUnsub?.();
@@ -1050,6 +1595,7 @@ export class MobileGatewayService {
               actorUserId,
               executionOwnerId,
               activeRole,
+              downstreamId,
             );
             if (
               socketClosed ||
@@ -1065,7 +1611,17 @@ export class MobileGatewayService {
           } else {
             muxEpoch += 1;
           }
+          if (botsEventsWanted) {
+            subscribeBotsEventsForSpace(actorUserId, activeSpaceId);
+          }
           const runtime = this.deps.runtimeService.getRuntimeStatus(actorUserId, activeSpaceId);
+          const devicesSnapshot = this.resolveOwnerDevicesSnapshot(actorUserId, activeSpaceId);
+          const updatedAtMs = Math.max(
+            Date.now(),
+            this.lastDevicesUpdatedAtByUser.get(actorUserId) ?? 0,
+          );
+          this.lastDevicesUpdatedAtByUser.set(actorUserId, updatedAtMs);
+
           socket.send(
             JSON.stringify({
               type: 'mobile.hello_ack',
@@ -1077,6 +1633,8 @@ export class MobileGatewayService {
               runtimeState: runtime.state,
               boundDeviceId: runtime.targetDeviceId,
               protocolVersion: '2.0',
+              updatedAtMs,
+              devices: devicesSnapshot,
             }),
           );
         } catch (err) {
@@ -1112,6 +1670,7 @@ export class MobileGatewayService {
             execCtx.actorUserId,
             execCtx.executionOwnerId,
             execCtx.role,
+            downstreamId,
           );
           if (
             socketClosed ||
@@ -1178,10 +1737,57 @@ export class MobileGatewayService {
         muxUnsub?.();
         muxUnsub = null;
         muxSpaceId = null;
+        this.deps.liveShare?.closeDownstreamSocket(downstreamId, 'mux-unsubscribe');
         socket.send(
           JSON.stringify({
             type: 'dshd.host.rpc.response',
             payload: { requestId: frame.requestId, ok: true, value: { unsubscribed: true } },
+          }),
+        );
+        return;
+      }
+
+      if (frame.type === 'dshBots.events.subscribe') {
+        const targetSpaceId = frame.spaceId ?? activeSpaceId;
+        try {
+          this.deps.identityService.resolveExecutionContext(actorUserId, targetSpaceId);
+          botsEventsWanted = true;
+          subscribeBotsEventsForSpace(actorUserId, targetSpaceId);
+          socket.send(
+            JSON.stringify({
+              type: 'dshd.host.rpc.response',
+              payload: {
+                requestId: frame.requestId,
+                ok: true,
+                value: { subscribed: true, spaceId: targetSpaceId },
+              },
+            }),
+          );
+        } catch (err) {
+          socket.send(
+            JSON.stringify({
+              type: 'dshd.host.rpc.response',
+              payload: formatMobileErrorPayload(frame.requestId, err),
+            }),
+          );
+        }
+        return;
+      }
+
+      if (frame.type === 'dshBots.events.unsubscribe') {
+        botsEventsWanted = false;
+        botsEventsUnsub?.();
+        botsEventsUnsub = null;
+        botsEventsSpaceId = null;
+        this.deps.liveShare?.unsubscribeBotEvents(downstreamId);
+        socket.send(
+          JSON.stringify({
+            type: 'dshd.host.rpc.response',
+            payload: {
+              requestId: frame.requestId,
+              ok: true,
+              value: { unsubscribed: true },
+            },
           }),
         );
         return;
@@ -1219,9 +1825,13 @@ export class MobileGatewayService {
     actorUserId: string,
     executionOwnerId: string,
     role: SpaceRole,
+    downstreamId: string,
   ): Promise<() => void> {
     const initialStatus = this.deps.runtimeService.getRuntimeStatus(actorUserId, spaceId);
     const hasOnlineDevice = this.hasOnlineBoundDevice(initialStatus);
+    const accountHubActive = this.isVerifiedAccountHubSpace(actorUserId, spaceId);
+    const hasLivePeers =
+      accountHubActive && hasGatewayActiveLivePeers(this.deps.liveShare, actorUserId, spaceId);
 
     let cloudRuntime: SandboxInstanceDescriptor | null = null;
     try {
@@ -1230,10 +1840,11 @@ export class MobileGatewayService {
       const canDegradeControlPlaneOnly =
         err instanceof AppError &&
         (err.code === 'CLOUD_SANDBOX_DISABLED' ||
-          (hasOnlineDevice &&
+          ((hasOnlineDevice || hasLivePeers) &&
             (err.code === 'SUBSCRIPTION_REQUIRED' ||
               err.code === 'PLAN_LIMIT_EXCEEDED' ||
-              err.code === 'QUOTA_EXCEEDED')));
+              err.code === 'QUOTA_EXCEEDED' ||
+              err.code === 'RUNTIME_UNAVAILABLE')));
       if (!canDegradeControlPlaneOnly) {
         throw err;
       }
@@ -1249,6 +1860,60 @@ export class MobileGatewayService {
         );
       }
     });
+
+    let liveSeq = 0;
+    const unsubLiveCatalog =
+      accountHubActive && this.deps.liveShare
+        ? this.deps.liveShare.subscribeCatalogChanges(
+            actorUserId,
+            spaceId,
+            downstreamId,
+            (evt) => {
+              if (socket.readyState !== 1) return;
+              const emitLiveMux = (payload: Record<string, unknown>) => {
+                liveSeq += 1;
+                const rpcId = `cloud::${spaceId}::peer_${liveSeq}`;
+                socket.send(
+                  JSON.stringify({
+                    type: 'dshd.host.mux.frame',
+                    spaceId,
+                    payload: {
+                      rpcId,
+                      envelope: {
+                        type: 'server-request',
+                        rpcId,
+                        payload,
+                      },
+                    },
+                  }),
+                );
+              };
+
+              if (evt.kind === 'offline') {
+                emitLiveMux({
+                  type: 'peer/offline',
+                  originMachineId: evt.machineId,
+                  originDeviceId: evt.deviceId,
+                  spaceId,
+                });
+              }
+              for (const ses of evt.sessionsUpsert ?? []) {
+                emitLiveMux({
+                  type: 'host/session-added',
+                  ...ses,
+                  shareSource: 'live-peer',
+                });
+              }
+              for (const sid of [...(evt.sessionsRemove ?? []), ...(evt.evictedSessionIds ?? [])]) {
+                emitLiveMux({
+                  type: 'host/session-removed',
+                  sessionId: sid,
+                  originMachineId: evt.machineId,
+                });
+              }
+            },
+          )
+        : null;
 
     let unsubUpstream: (() => void) | null = null;
     let releaseStream: (() => void) | null = null;
@@ -1275,6 +1940,7 @@ export class MobileGatewayService {
         });
       } catch (err) {
         unsubControlPlane();
+        unsubLiveCatalog?.();
         releaseStream?.();
         throw err;
       }
@@ -1282,9 +1948,53 @@ export class MobileGatewayService {
 
     return () => {
       unsubControlPlane();
+      unsubLiveCatalog?.();
       unsubUpstream?.();
       releaseStream?.();
     };
+  }
+
+  private async invokeUpstreamBotRpc(input: {
+    upstreamBaseUrl: string;
+    spaceId: string;
+    actorUserId: string;
+    executionOwnerId: string;
+    role: SpaceRole;
+    botMethod: string;
+    params: Record<string, unknown>;
+  }): Promise<unknown> {
+    const targetBotId =
+      typeof input.params.botId === 'string' && input.params.botId.trim()
+        ? input.params.botId.trim()
+        : null;
+    const placementMeta = this.deps.botPlacements
+      ? this.deps.botPlacements.getSpaceProxyPlacementMeta(input.spaceId, targetBotId)
+      : { leaseEpoch: 1, snapshotRevision: 1 };
+    const internalToken = deriveSandboxInternalToken(this.deps.config, input.spaceId);
+
+    if (typeof this.upstreamBridge.invokeBotRpc === 'function') {
+      return this.upstreamBridge.invokeBotRpc({
+        upstreamBaseUrl: input.upstreamBaseUrl,
+        spaceId: input.spaceId,
+        actorUserId: input.actorUserId,
+        executionOwnerId: input.executionOwnerId,
+        role: input.role,
+        botMethod: input.botMethod,
+        params: input.params,
+        internalToken,
+        placementEpoch: placementMeta.leaseEpoch,
+        snapshotRevision: placementMeta.snapshotRevision,
+      });
+    }
+    return this.upstreamBridge.invokeHostRpc({
+      upstreamBaseUrl: input.upstreamBaseUrl,
+      spaceId: input.spaceId,
+      actorUserId: input.actorUserId,
+      executionOwnerId: input.executionOwnerId,
+      role: input.role,
+      method: 'dshBots.rpc',
+      payload: { method: input.botMethod, params: input.params },
+    });
   }
 
   private async handleHostRpc(
@@ -1312,6 +2022,138 @@ export class MobileGatewayService {
     }
 
     try {
+      const payloadObj =
+        ctx.payload && typeof ctx.payload === 'object' && !Array.isArray(ctx.payload)
+          ? (ctx.payload as Record<string, unknown>)
+          : {};
+
+      // Special-case dshBots.rpc before generic RBAC so read-only bot methods respect read/write tier,
+      // while missing/empty payload preserves strict requireWrite=true (blocking viewers).
+      if (ctx.method === 'dshBots.rpc') {
+        const botMethod = readNonEmptyString(payloadObj.method);
+        const botParams = isPlainRecord(payloadObj.params) ? payloadObj.params : {};
+        const botRequireWrite = botMethod ? !MOBILE_BOT_RPC_READONLY_METHODS.has(botMethod) : true;
+        const execCtx = this.deps.identityService.resolveExecutionContext(
+          ctx.actorUserId,
+          ctx.spaceId,
+          { requireWrite: botRequireWrite },
+        );
+        if (!botMethod) {
+          throw new AppError({
+            code: 'VALIDATION_ERROR',
+            status: 400,
+            message: 'dshBots.rpc requires payload.method',
+          });
+        }
+
+        const accountHubActive = this.isVerifiedAccountHubSpace(execCtx.actorUserId, ctx.spaceId);
+        const peerTarget =
+          findPeerIdInParams(botParams, { mode: 'bot' }) ??
+          findPeerIdInParams(payloadObj, { mode: 'bot' });
+
+        let value: unknown;
+        if (peerTarget) {
+          const peerClass = classifyPeerBotMethod(botMethod);
+          if (peerClass === 'blocked' || peerClass === 'unknown') {
+            throw new AppError({
+              code: 'DSH_BOTS_METHOD_FORBIDDEN',
+              status: 403,
+              message: `Bot RPC method '${botMethod}' is forbidden on live peer targets`,
+              details: { originMachineId: peerTarget.parsed.machineId },
+            });
+          }
+          if (!this.deps.liveShare || !accountHubActive) {
+            throw new AppError({
+              code: 'CLOUD_SHARE_SPACE_MISMATCH',
+              status: 403,
+              message: 'Live shared peer Bot RPC is only permitted in personal Account Hub space',
+            });
+          }
+          const peerRes = await this.deps.liveShare.routePeerBotRpc({
+            actorUserId: execCtx.actorUserId,
+            spaceId: ctx.spaceId,
+            machineId: peerTarget.parsed.machineId,
+            botMethod,
+            params: stripGatewayClientActor(botParams),
+          });
+          if (!peerRes.ok) {
+            throw new AppError({
+              code: peerRes.error.code as ErrorCode,
+              status: 503,
+              message: peerRes.error.message,
+              details: peerRes.error.details,
+            });
+          }
+          value = peerRes.value;
+        } else {
+          if (!MOBILE_BOT_RPC_ALLOWED_METHODS.has(botMethod)) {
+            throw new AppError({
+              code: 'DSH_BOTS_METHOD_FORBIDDEN',
+              status: 403,
+              message: `Bot RPC method '${botMethod}' is not permitted`,
+            });
+          }
+
+          const isAggregatedBotList =
+            accountHubActive &&
+            Boolean(this.deps.liveShare) &&
+            BOT_LIST_AGGREGATION_METHODS.has(botMethod);
+          const peerBots =
+            isAggregatedBotList && this.deps.liveShare
+              ? this.deps.liveShare.listAggregatedBots(execCtx.actorUserId, ctx.spaceId)
+              : [];
+
+          let runtime: SandboxInstanceDescriptor | null = null;
+          try {
+            runtime = await this.resolveCloudUpstreamRuntime(
+              ctx.actorUserId,
+              ctx.spaceId,
+              botRequireWrite,
+            );
+          } catch (err) {
+            if (isAggregatedBotList && peerBots.length > 0) {
+              runtime = null;
+            } else {
+              throw err;
+            }
+          }
+
+          if (runtime && runtime.state === 'running' && runtime.upstreamBaseUrl) {
+            this.deps.runtimeService.touchRuntime(ctx.spaceId);
+            const cloudResult = await this.invokeUpstreamBotRpc({
+              upstreamBaseUrl: runtime.upstreamBaseUrl,
+              spaceId: ctx.spaceId,
+              actorUserId: execCtx.actorUserId,
+              executionOwnerId: execCtx.executionOwnerId,
+              role: execCtx.role,
+              botMethod,
+              params: stripGatewayClientActor(botParams),
+            });
+            value =
+              isAggregatedBotList && peerBots.length > 0
+                ? mergeMobileBotsResult(cloudResult, peerBots)
+                : cloudResult;
+          } else if (isAggregatedBotList) {
+            value = mergeMobileBotsResult({ bots: [] }, peerBots);
+          } else {
+            throw new AppError({
+              code: 'RUNTIME_UNAVAILABLE',
+              status: 503,
+              retryable: true,
+              message: `Space ${ctx.spaceId} runtime is unavailable for Bot RPC '${botMethod}'`,
+            });
+          }
+        }
+
+        socket.send(
+          JSON.stringify({
+            type: 'dshd.host.rpc.response',
+            payload: { requestId: ctx.requestId, ok: true, value },
+          }),
+        );
+        return;
+      }
+
       const requireWrite = HOST_WRITE_METHODS.has(ctx.method);
       const execCtx = this.deps.identityService.resolveExecutionContext(
         ctx.actorUserId,
@@ -1319,14 +2161,54 @@ export class MobileGatewayService {
         { requireWrite },
       );
 
-      const payloadObj =
-        ctx.payload && typeof ctx.payload === 'object'
-          ? (ctx.payload as Record<string, unknown>)
-          : {};
-
+      const accountHubActive = this.isVerifiedAccountHubSpace(execCtx.actorUserId, ctx.spaceId);
       let value: unknown;
 
-      if (ctx.method === 'credentials.describe') {
+      // Check for direct `peer~<machineId>~` entity RPCs (Contract §6).
+      const peerTarget =
+        ctx.method !== 'credentials.describe' && ctx.method !== 'host.describe'
+          ? findPeerIdInParams(payloadObj, { mode: 'all' })
+          : null;
+
+      if (peerTarget) {
+        if (isLivePeerDeleteMethod(ctx.method)) {
+          throw new AppError({
+            code: LIVE_PEER_DELETE_SOURCE_ONLY_CODE,
+            status: 403,
+            message: 'Shared peer sessions and workspaces can only be deleted on their source device',
+            details: {
+              originMachineId: peerTarget.parsed.machineId,
+              targetId: peerTarget.entityId,
+              shareSource: 'live-peer',
+            },
+          });
+        }
+        if (!this.deps.liveShare || !accountHubActive) {
+          throw new AppError({
+            code: 'CLOUD_SHARE_SPACE_MISMATCH',
+            status: 403,
+            message: 'Live shared peer RPC is only permitted in personal Account Hub space',
+          });
+        }
+        const tunnelMethod = mapMobileMethodToPeerRpc(ctx.method);
+        const peerRes = await this.deps.liveShare.routePeerRpc({
+          actorUserId: execCtx.actorUserId,
+          spaceId: ctx.spaceId,
+          machineId: peerTarget.parsed.machineId,
+          method: tunnelMethod,
+          params: stripGatewayClientActor(payloadObj),
+        });
+        if (!peerRes.ok) {
+          throw new AppError({
+            code: peerRes.error.code as ErrorCode,
+            status: 503,
+            message: peerRes.error.message,
+            details: peerRes.error.details,
+          });
+        }
+        const adapted = adaptPeerRpcValueForMobileSpa(ctx.method, peerRes.value);
+        value = sanitizeGatewayHostResult(ctx.method, adapted);
+      } else if (ctx.method === 'credentials.describe') {
         // Pure control-plane vault metadata (never cold-starts sandbox).
         value = {
           items: this.deps.credentialsService.listCredentials(ctx.actorUserId, ctx.spaceId),
@@ -1423,23 +2305,59 @@ export class MobileGatewayService {
               payload: ctx.payload,
             });
             value = sanitizeGatewayHostResult(ctx.method, upstreamValue);
+          } else if (ctx.method === 'host.listDirectory') {
+            value = { currentPath: '.', entries: [] };
           } else {
-            value =
-              ctx.method === 'host.listDirectory'
-                ? { currentPath: '.', entries: [] }
-                : { handled: true, method: ctx.method, spaceId: ctx.spaceId };
+            throw new AppError({
+              code: 'RUNTIME_UNAVAILABLE',
+              status: 503,
+              retryable: true,
+              message: `No active space runtime available for Host RPC method '${ctx.method}'`,
+            });
           }
         }
       } else {
-        // All cloud host RPCs (session.* etc.) unconditionally go through cloud gate (never exempted by online device).
-        const runtime = await this.resolveCloudUpstreamRuntime(
-          ctx.actorUserId,
-          ctx.spaceId,
-          requireWrite,
-        );
-        const hasUpstream = runtime.state === 'running' && Boolean(runtime.upstreamBaseUrl);
+        const isAccountHubAggregated =
+          accountHubActive &&
+          Boolean(this.deps.liveShare) &&
+          (ctx.method === 'workspace.list' ||
+            ctx.method === 'session.list' ||
+            ctx.method === 'session.search');
+        const hasLivePeers =
+          isAccountHubAggregated &&
+          hasGatewayActiveLivePeers(this.deps.liveShare, execCtx.actorUserId, ctx.spaceId);
 
-        if (hasUpstream && runtime.upstreamBaseUrl) {
+        let runtime: SandboxInstanceDescriptor | null = null;
+        try {
+          runtime = await this.resolveCloudUpstreamRuntime(
+            ctx.actorUserId,
+            ctx.spaceId,
+            requireWrite,
+          );
+        } catch (err) {
+          if (hasLivePeers) {
+            runtime = null;
+          } else {
+            throw err;
+          }
+        }
+        const hasUpstream = Boolean(
+          runtime && runtime.state === 'running' && runtime.upstreamBaseUrl,
+        );
+
+        const peerSearchPromise =
+          ctx.method === 'session.search' && hasLivePeers && this.deps.liveShare
+            ? this.deps.liveShare
+                .fanOutSessionSearch({
+                  actorUserId: execCtx.actorUserId,
+                  spaceId: ctx.spaceId,
+                  payload: stripGatewayClientActor(payloadObj),
+                  timeoutMs: LIVE_SHARE_QUOTAS.searchFanOutTimeoutMs,
+                })
+                .catch(() => ({ items: [], partial: true, timedOutDevices: [] }))
+            : null;
+
+        if (hasUpstream && runtime?.upstreamBaseUrl) {
           this.deps.runtimeService.touchRuntime(ctx.spaceId);
           const upstreamValue = await this.upstreamBridge.invokeHostRpc({
             upstreamBaseUrl: runtime.upstreamBaseUrl,
@@ -1451,12 +2369,101 @@ export class MobileGatewayService {
             payload: ctx.payload,
           });
           value = sanitizeGatewayHostResult(ctx.method, upstreamValue);
+
+          if (isAccountHubAggregated && this.deps.liveShare) {
+            if (ctx.method === 'workspace.list') {
+              const peerWs = this.deps.liveShare.listAggregatedWorkspaces(
+                execCtx.actorUserId,
+                ctx.spaceId,
+              );
+              if (peerWs.length > 0) {
+                value = mergeMobileWorkspacesResult(value, peerWs);
+              }
+            } else if (ctx.method === 'session.list') {
+              const peerSessions = this.deps.liveShare.listAggregatedSessions(
+                execCtx.actorUserId,
+                ctx.spaceId,
+              ).sessions;
+              if (peerSessions.length > 0) {
+                value = mergeMobileSessionsResult(value, peerSessions);
+              }
+            } else if (ctx.method === 'session.search' && peerSearchPromise) {
+              const peerSearch = await peerSearchPromise;
+              const baseObj = isPlainRecord(value) ? { ...value } : {};
+              const baseItems = Array.isArray(baseObj.items) ? baseObj.items : [];
+              const seen = new Set<string>();
+              for (const item of baseItems) {
+                if (isPlainRecord(item) && typeof item.sessionId === 'string' && item.sessionId) {
+                  seen.add(item.sessionId);
+                }
+              }
+              const combined = [...baseItems];
+              for (const hit of peerSearch.items) {
+                if (isPlainRecord(hit) && typeof hit.sessionId === 'string' && hit.sessionId) {
+                  if (seen.has(hit.sessionId)) continue;
+                  seen.add(hit.sessionId);
+                }
+                combined.push(hit);
+              }
+              value = {
+                ...baseObj,
+                items: combined,
+                ...(peerSearch.partial
+                  ? { partial: true, timedOutDevices: peerSearch.timedOutDevices }
+                  : {}),
+              };
+            }
+          }
         } else {
           switch (ctx.method) {
             case 'session.list': {
               const items = this.deps.sessionService.listSessions(ctx.actorUserId, ctx.spaceId);
-              value = { items: slimSessionListItems(items) };
+              const base = { items: slimSessionListItems(items) };
+              if (isAccountHubAggregated && this.deps.liveShare) {
+                const peerSessions = this.deps.liveShare.listAggregatedSessions(
+                  execCtx.actorUserId,
+                  ctx.spaceId,
+                ).sessions;
+                value =
+                  peerSessions.length > 0 ? mergeMobileSessionsResult(base, peerSessions) : base;
+              } else {
+                value = base;
+              }
               break;
+            }
+            case 'workspace.list': {
+              if (isAccountHubAggregated && this.deps.liveShare) {
+                const peerWs = this.deps.liveShare.listAggregatedWorkspaces(
+                  execCtx.actorUserId,
+                  ctx.spaceId,
+                );
+                value = mergeMobileWorkspacesResult({ items: [] }, peerWs);
+                break;
+              }
+              throw new AppError({
+                code: 'RUNTIME_UNAVAILABLE',
+                status: 503,
+                retryable: true,
+                message: `No active space runtime available for Host RPC method '${ctx.method}'`,
+              });
+            }
+            case 'session.search': {
+              if (peerSearchPromise) {
+                const peerSearch = await peerSearchPromise;
+                value = {
+                  items: peerSearch.items,
+                  hasMore: false,
+                  partial: peerSearch.partial,
+                  timedOutDevices: peerSearch.timedOutDevices,
+                };
+                break;
+              }
+              throw new AppError({
+                code: 'RUNTIME_UNAVAILABLE',
+                status: 503,
+                retryable: true,
+                message: `No active space runtime available for Host RPC method '${ctx.method}'`,
+              });
             }
             case 'session.create': {
               value = this.deps.sessionService.createSession(ctx.actorUserId, ctx.spaceId, {
@@ -1498,7 +2505,12 @@ export class MobileGatewayService {
               break;
             }
             default: {
-              value = { handled: true, method: ctx.method, spaceId: ctx.spaceId };
+              throw new AppError({
+                code: 'RUNTIME_UNAVAILABLE',
+                status: 503,
+                retryable: true,
+                message: `No active space runtime available for Host RPC method '${ctx.method}'`,
+              });
             }
           }
         }
@@ -1514,12 +2526,7 @@ export class MobileGatewayService {
       socket.send(
         JSON.stringify({
           type: 'dshd.host.rpc.response',
-          payload: {
-            requestId: ctx.requestId,
-            ok: false,
-            ...(err instanceof AppError ? { code: err.code } : {}),
-            error: err instanceof Error ? err.message : 'Host RPC failed',
-          },
+          payload: formatMobileErrorPayload(ctx.requestId, err),
         }),
       );
     }
@@ -1589,7 +2596,7 @@ export class MobileGatewayService {
             cwd: ctx.cwd,
             payload: ctx.payload,
           });
-        } else {
+        } else if (this.cloudGitExecutor) {
           value = await this.cloudGitExecutor({
             spaceId: ctx.spaceId,
             actorUserId: execCtx.actorUserId,
@@ -1597,6 +2604,13 @@ export class MobileGatewayService {
             action: ctx.action,
             cwd: ctx.cwd,
             payload: ctx.payload,
+          });
+        } else {
+          throw new AppError({
+            code: 'RUNTIME_UNAVAILABLE',
+            status: 503,
+            retryable: true,
+            message: `No active space runtime available for Git action '${ctx.action}'`,
           });
         }
       }
@@ -1637,5 +2651,6 @@ export class MobileGatewayService {
     this.socketsBySession.clear();
     this.socketsByUser.clear();
     this.socketContexts.clear();
+    this.lastDevicesUpdatedAtByUser.clear();
   }
 }

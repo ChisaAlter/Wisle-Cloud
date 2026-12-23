@@ -106,6 +106,11 @@ export interface WisleCloudConfig {
   oauthAllowPrivateEndpoints: boolean;
   oauthAllowedPrivateHosts: string[];
   defaultModels: DefaultModelConfig[];
+  cloudSharingEnabled: boolean;
+  driveStorageRoot: string;
+  maxDriveArtifactBytes: number;
+  wakeSchedulerIntervalMs: number;
+  authGcIntervalMs: number;
 }
 
 export interface ConfigOverrides {
@@ -183,6 +188,11 @@ export interface ConfigOverrides {
   oauthAllowPrivateEndpoints?: boolean;
   oauthAllowedPrivateHosts?: string[];
   defaultModels?: DefaultModelConfig[];
+  cloudSharingEnabled?: boolean;
+  driveStorageRoot?: string;
+  maxDriveArtifactBytes?: number;
+  wakeSchedulerIntervalMs?: number;
+  authGcIntervalMs?: number;
 }
 
 const ExternalOAuthProviderSchema = z.object({
@@ -293,6 +303,11 @@ const EnvSchema = z.object({
   WISLE_MCP_OAUTH_ALLOWED_ORIGINS: z.string().optional(),
   WISLE_OAUTH_ALLOW_PRIVATE_ENDPOINTS: z.enum(['true', 'false', '1', '0']).optional(),
   WISLE_OAUTH_ALLOWED_PRIVATE_HOSTS: z.string().optional(),
+  WISLE_CLOUD_SHARING_ENABLED: z.enum(['true', 'false', '1', '0']).optional(),
+  WISLE_DRIVE_STORAGE_ROOT: z.string().min(1).optional(),
+  WISLE_MAX_DRIVE_ARTIFACT_BYTES: z.coerce.number().int().positive().optional(),
+  WISLE_WAKE_SCHEDULER_INTERVAL_MS: z.coerce.number().int().min(0).optional(),
+  WISLE_AUTH_GC_INTERVAL_MS: z.coerce.number().int().min(0).optional(),
 });
 
 const DEFAULT_MODELS: DefaultModelConfig[] = [
@@ -524,6 +539,27 @@ export function createConfig(
     (overrides.runnerWorkspaceRoot || parsedEnv.WISLE_RUNNER_WORKSPACE_ROOT
       ? join(dirname(resolve(runnerWorkspaceRoot)), 'bundles')
       : './data/bundles');
+  const driveStorageRoot =
+    overrides.driveStorageRoot ??
+    parsedEnv.WISLE_DRIVE_STORAGE_ROOT ??
+    (overrides.runnerWorkspaceRoot || parsedEnv.WISLE_RUNNER_WORKSPACE_ROOT
+      ? join(dirname(resolve(runnerWorkspaceRoot)), 'drive')
+      : './data/drive');
+  const cloudSharingEnabled =
+    overrides.cloudSharingEnabled !== undefined
+      ? overrides.cloudSharingEnabled
+      : parsedEnv.WISLE_CLOUD_SHARING_ENABLED !== undefined
+        ? parsedEnv.WISLE_CLOUD_SHARING_ENABLED === 'true' ||
+          parsedEnv.WISLE_CLOUD_SHARING_ENABLED === '1'
+        : true;
+  const maxDriveArtifactBytes =
+    overrides.maxDriveArtifactBytes ??
+    parsedEnv.WISLE_MAX_DRIVE_ARTIFACT_BYTES ??
+    25 * 1024 * 1024;
+  const wakeSchedulerIntervalMs =
+    overrides.wakeSchedulerIntervalMs ?? parsedEnv.WISLE_WAKE_SCHEDULER_INTERVAL_MS ?? 30_000;
+  const authGcIntervalMs =
+    overrides.authGcIntervalMs ?? parsedEnv.WISLE_AUTH_GC_INTERVAL_MS ?? 300_000;
 
   const rawAdminApiToken = overrides.adminApiToken ?? parsedEnv.WISLE_ADMIN_API_TOKEN;
   const adminApiToken = rawAdminApiToken?.trim() ? rawAdminApiToken.trim() : undefined;
@@ -758,5 +794,10 @@ export function createConfig(
     oauthAllowPrivateEndpoints,
     oauthAllowedPrivateHosts,
     defaultModels: overrides.defaultModels ?? DEFAULT_MODELS,
+    cloudSharingEnabled,
+    driveStorageRoot,
+    maxDriveArtifactBytes,
+    wakeSchedulerIntervalMs,
+    authGcIntervalMs,
   };
 }

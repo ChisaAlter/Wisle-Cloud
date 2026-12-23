@@ -735,7 +735,7 @@ export function createAuthRoutes(
       });
     }
     const state = c.req.query('state') || '';
-    const rawRedirectUri = c.req.query('redirectUri');
+    const rawRedirectUri = c.req.query('redirectUri') ?? c.req.query('redirect_uri');
     const candidateRedirectUri = rawRedirectUri === undefined ? 'wisle://auth/callback' : rawRedirectUri;
     const redirectUri = normalizeAllowedRedirectUri(candidateRedirectUri);
     if (!redirectUri) {
@@ -745,8 +745,22 @@ export function createAuthRoutes(
         message: `Disallowed redirectUri: ${candidateRedirectUri}`,
       });
     }
+    const githubClientId = authService.getGithubOAuthClientId();
+    if (!githubClientId) {
+      throw new AppError({
+        code: 'AUTH_FORBIDDEN',
+        status: 501,
+        message: 'GitHub OAuth client_id is not configured on this server',
+      });
+    }
+    const params = new URLSearchParams({
+      client_id: githubClientId,
+      state,
+      redirect_uri: redirectUri,
+      scope: 'read:user user:email',
+    });
     return okJson(c, {
-      authorizeUrl: `https://github.com/login/oauth/authorize?state=${encodeURIComponent(state)}&redirect_uri=${encodeURIComponent(redirectUri)}`,
+      authorizeUrl: `https://github.com/login/oauth/authorize?${params.toString()}`,
     });
   });
 
@@ -768,6 +782,7 @@ export function createAuthRoutes(
     }
     const spacesList = identityService.listUserSpaces(auth.actorUserId);
     const activeSpace = spacesList.find((s) => s.id === auth.activeSpaceId) ?? spacesList[0] ?? null;
+    const accountHubSpaceId = identityService.resolveVerifiedAccountHubSpaceId(auth.actorUserId);
     const externalIdentitiesList = identityService
       .listUserExternalIdentities(auth.actorUserId)
       .map((row) => ({
@@ -780,6 +795,7 @@ export function createAuthRoutes(
     return okJson(c, {
       user: toUserSummary(user),
       activeSpace,
+      accountHubSpaceId,
       spaces: spacesList,
       externalIdentities: externalIdentitiesList,
       isAdmin:

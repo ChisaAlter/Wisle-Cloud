@@ -38,6 +38,7 @@ export function createRequireAuthMiddleware(
       activeSpaceId,
       sessionKind: verified.sessionKind,
       authProvenance: verified.authProvenance,
+      ...(verified.authEpoch !== undefined ? { authEpoch: verified.authEpoch } : {}),
     });
     await next();
   };

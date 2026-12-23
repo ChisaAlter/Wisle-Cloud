@@ -2637,6 +2637,8 @@ describe('Wisle-Cloud Admin Console E2E', () => {
       '0013_phase2_resident',
       '0014_phase3_failover_im_reconcile',
       '0015_account_remote_grants',
+      '0016_cloud_sharing_and_platform',
+      '0017_space_workspaces_cache',
     ]);
 
     // 2a. Upgrading DB that ran original 6-stmt 0006_admin_console

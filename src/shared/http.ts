@@ -21,6 +21,7 @@ export interface AuthContext {
   activeSpaceId: string;
   sessionKind: 'user' | 'runner';
   authProvenance: AuthProvenance;
+  authEpoch?: number;
 }
 
 export type AppEnv = {

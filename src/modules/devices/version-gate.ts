@@ -53,12 +53,42 @@ export function assertDeviceVersionGate(input: {
   }
 }
 
+export const OWNER_LIVE_SHARE_READ_ONLY_METHODS: ReadonlySet<string> = new Set([
+  'fs.readImage',
+  'host.workspaceFiles.list',
+  'host.workspaceFiles.stat',
+  'host.workspaceFiles.read',
+  'host.workspaceFiles.readImage',
+  'host.workspaceFiles.changes',
+  'host.session.page',
+  'host.session.projections',
+  'host.session.catalog',
+  'host.session.search',
+  'host.dshBots.read',
+]);
+
+export const OWNER_LIVE_SHARE_RUN_METHODS: ReadonlySet<string> = new Set([
+  'host.session.create',
+  'host.session.ensureBlank',
+  'host.session.rename',
+  'host.session.prompt',
+  'host.session.cancel',
+  'host.workspace.pinSession',
+  'host.workspace.unpinSession',
+  'host.workspace.archiveSession',
+  'host.workspace.unarchiveSession',
+  'host.sessionStatus.mark',
+  'host.events.result',
+  'host.dshBots.mutate',
+]);
+
 const READ_ONLY_METHODS = new Set([
   'drive_status',
   'folder_browse',
   'fs.stat',
   'fs.list',
   'fs.read',
+  'fs.readImage',
   'git.status',
   'git.diff',
   'git.log',
@@ -67,6 +97,7 @@ const READ_ONLY_METHODS = new Set([
   'handoff_probe',
   'dev_loop_status',
   'ports.list',
+  ...OWNER_LIVE_SHARE_READ_ONLY_METHODS,
 ]);
 
 const RUN_METHODS = new Set([
@@ -75,9 +106,11 @@ const RUN_METHODS = new Set([
   'subprocess.exec',
   'subprocess.kill',
   'pty.open',
+  'pty.spawn',
   'pty.write',
   'pty.resize',
   'pty.close',
+  'pty.kill',
   'worktree_ensure',
   'worktree_archive',
   'worktree_restore',
@@ -93,6 +126,7 @@ const RUN_METHODS = new Set([
   'git.checkout',
   'git.stage_patch',
   'git.unstage_patch',
+  ...OWNER_LIVE_SHARE_RUN_METHODS,
 ]);
 
 const COMPUTER_USE_METHODS = new Set([
@@ -103,6 +137,10 @@ const COMPUTER_USE_METHODS = new Set([
   'window.focus',
   'account.remote',
 ]);
+
+export function isLiveShareRpcMethod(method: string): boolean {
+  return OWNER_LIVE_SHARE_READ_ONLY_METHODS.has(method) || OWNER_LIVE_SHARE_RUN_METHODS.has(method);
+}
 
 export function resolveDeviceMethodTier(method: string): PermissionTier {
   if (READ_ONLY_METHODS.has(method)) return 'read-only';

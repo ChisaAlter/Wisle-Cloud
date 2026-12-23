@@ -642,17 +642,28 @@ describe('Account Sync, Portal Routing, Session Security, Billing RBAC & Realtim
             token,
           });
 
-          // GET /devices?scope=all returns devices across all spaces with spaceName, ordered createdAtMs DESC
+          // GET /devices?scope=all defaults to includeRevoked=false (excludes revoked tombstone d3)
           const allDevs = await apiJson(server.baseUrl, '/api/v1/devices?scope=all', { token });
           expect(allDevs.status).toBe(200);
           expect(allDevs.json.data.items.map((x: { deviceId: string }) => x.deviceId)).toEqual([
-            d3.json.data.deviceId,
             d2.json.data.deviceId,
             d1.json.data.deviceId,
           ]);
-          expect(allDevs.json.data.items[1].spaceName).toBe('Sync Team Space');
+          expect(allDevs.json.data.items[0].spaceName).toBe('Sync Team Space');
 
-          // includeRevoked=false excludes revoked tombstone
+          // Explicit includeRevoked=true returns devices across all spaces including revoked tombstone
+          const allDevsWithRevoked = await apiJson(
+            server.baseUrl,
+            '/api/v1/devices?scope=all&includeRevoked=true',
+            { token },
+          );
+          expect(allDevsWithRevoked.status).toBe(200);
+          expect(
+            allDevsWithRevoked.json.data.items.map((x: { deviceId: string }) => x.deviceId),
+          ).toEqual([d3.json.data.deviceId, d2.json.data.deviceId, d1.json.data.deviceId]);
+          expect(allDevsWithRevoked.json.data.items[1].spaceName).toBe('Sync Team Space');
+
+          // Explicit includeRevoked=false excludes revoked tombstone
           const activeAllDevs = await apiJson(
             server.baseUrl,
             '/api/v1/devices?scope=all&includeRevoked=false',

@@ -5,6 +5,7 @@ import {
   botCronSlotClaims,
   botPlacements,
   botWakeSchedules,
+  spaces,
 } from '../../db/schema.js';
 import { AppError } from '../../shared/errors.js';
 import type { IdentityService } from '../identity/service.js';
@@ -70,9 +71,21 @@ export interface WakeSchedulerTickResult {
   results: WakeTickEntryResult[];
 }
 
+export interface WakeSchedulerAllSpacesTickResult {
+  nowMs: number;
+  spacesScanned: number;
+  executed: number;
+  duplicates: number;
+  skipped: number;
+  failed: number;
+  results: WakeSchedulerTickResult[];
+  errors: Array<{ spaceId: string; error: string }>;
+}
+
 export class BotWakeScheduler {
   private readonly now: () => number;
   private readonly fetchImpl: typeof fetch;
+  private activeLoopStop: (() => void) | null = null;
 
   constructor(
     private readonly config: Pick<WisleCloudConfig, 'jwtSecret' | 'cloudSandboxEnabled'>,
@@ -441,5 +454,142 @@ export class BotWakeScheduler {
       failed,
       results: immediateResults,
     };
+  }
+
+  /**
+   * Tick due schedules for a single Space using the Space owner as the control-plane actor.
+   */
+  async tick(spaceId: string, nowMs?: number): Promise<WakeSchedulerTickResult> {
+    const cleanSpaceId = assertSafeId(spaceId, 'spaceId');
+    const spaceRow = this.db
+      .select({ ownerUserId: spaces.ownerUserId })
+      .from(spaces)
+      .where(eq(spaces.id, cleanSpaceId))
+      .get();
+    if (!spaceRow) {
+      throw new AppError({
+        code: 'SPACE_NOT_FOUND',
+        status: 404,
+        message: `Space ${cleanSpaceId} not found`,
+      });
+    }
+    return this.tickDueSchedules({
+      actorUserId: spaceRow.ownerUserId,
+      spaceId: cleanSpaceId,
+      nowMs,
+    });
+  }
+
+  /**
+   * Scan all distinct Spaces that currently have enabled due wake schedules and tick each safely.
+   * Per-space failures are isolated so one failing Space never blocks others.
+   */
+  async tickAllDueSpaces(nowMs?: number): Promise<WakeSchedulerAllSpacesTickResult> {
+    const effectiveNowMs = nowMs ?? this.now();
+    if (!this.config.cloudSandboxEnabled) {
+      return {
+        nowMs: effectiveNowMs,
+        spacesScanned: 0,
+        executed: 0,
+        duplicates: 0,
+        skipped: 0,
+        failed: 0,
+        results: [],
+        errors: [],
+      };
+    }
+
+    const dueSpaces = this.db
+      .selectDistinct({
+        spaceId: botWakeSchedules.spaceId,
+      })
+      .from(botWakeSchedules)
+      .where(
+        and(
+          eq(botWakeSchedules.enabled, true),
+          lte(botWakeSchedules.nextRunAtMs, effectiveNowMs),
+        ),
+      )
+      .all();
+
+    const results: WakeSchedulerTickResult[] = [];
+    const errors: Array<{ spaceId: string; error: string }> = [];
+    let executed = 0;
+    let duplicates = 0;
+    let skipped = 0;
+    let failed = 0;
+
+    for (const { spaceId } of dueSpaces) {
+      try {
+        const res = await this.tick(spaceId, effectiveNowMs);
+        results.push(res);
+        executed += res.executed;
+        duplicates += res.duplicates;
+        skipped += res.skipped;
+        failed += res.failed;
+      } catch (err) {
+        failed += 1;
+        errors.push({
+          spaceId,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+
+    return {
+      nowMs: effectiveNowMs,
+      spacesScanned: dueSpaces.length,
+      executed,
+      duplicates,
+      skipped,
+      failed,
+      results,
+      errors,
+    };
+  }
+
+  /**
+   * Start a background interval loop that periodically calls `tickAllDueSpaces()`.
+   * Returns a no-op stop function if `intervalMs <= 0`, uses `.unref()`, and guards against overlapping ticks.
+   */
+  startBackgroundLoop(intervalMs: number): () => void {
+    if (!Number.isFinite(intervalMs) || intervalMs <= 0) {
+      return () => {};
+    }
+
+    this.activeLoopStop?.();
+
+    const safeIntervalMs = Math.max(10, Math.trunc(intervalMs));
+    let inFlight = false;
+    let stopped = false;
+
+    const timer = setInterval(() => {
+      if (stopped || inFlight) return;
+      inFlight = true;
+      void this.tickAllDueSpaces()
+        .catch(() => {
+          // Per-space failures are isolated inside tickAllDueSpaces; guard against shutdown/DB errors.
+        })
+        .finally(() => {
+          inFlight = false;
+        });
+    }, safeIntervalMs);
+    timer.unref();
+
+    const stop = () => {
+      if (stopped) return;
+      stopped = true;
+      clearInterval(timer);
+      if (this.activeLoopStop === stop) {
+        this.activeLoopStop = null;
+      }
+    };
+
+    this.activeLoopStop = stop;
+    return stop;
+  }
+
+  stopBackgroundLoop(): void {
+    this.activeLoopStop?.();
   }
 }

@@ -206,19 +206,8 @@ const spaceId = process.env.WISLE_SPACE_ID || '';
 const dshHome = process.env.DSH_HOME || '';
 const isolatedHome = process.env.DSH_CLOUD_ISOLATED_HOME || '0';
 const port = Number(process.env.PORT || '0');
-const spaceCreatedAtIso = new Date().toISOString();
-const defaultWorkspaceId = 'ws_space_' + spaceId;
 const sessions = [];
-const workspaces = [
-  {
-    workspaceId: defaultWorkspaceId,
-    path: '/wisle/spaces/' + spaceId,
-    title: 'Wisle Cloud',
-    sessionIds: [],
-    createdAt: spaceCreatedAtIso,
-    updatedAt: spaceCreatedAtIso,
-  },
-];
+const workspaces = [];
 const wsClients = new Map();
 
 function buildSessionSummary(sessionRecord) {
@@ -291,8 +280,7 @@ function findOrCreateRunnerSession(payload) {
   sessions.push(record);
 
   const targetWs =
-    (record.workspaceId && workspaces.find((w) => w.workspaceId === record.workspaceId)) ||
-    workspaces[0];
+    record.workspaceId ? workspaces.find((w) => w.workspaceId === record.workspaceId) : undefined;
   if (targetWs) {
     if (!targetWs.sessionIds.includes(record.sessionId)) {
       targetWs.sessionIds.push(record.sessionId);
@@ -369,7 +357,7 @@ function materializeRunnerSession(payload) {
       updatedAt,
       asOfSeq: Math.max(1, normalizedEvents.length),
       blank: false,
-      workspaceId: defaultWorkspaceId,
+      workspaceId: typeof input.workspaceId === 'string' && !input.workspaceId.startsWith('ws_space_') ? input.workspaceId : undefined,
       cwd: resolvedCwd,
       agentPreset: typeof lineage.agentPreset === 'string' ? lineage.agentPreset : undefined,
       isSeeded: Boolean(lineage.isSeeded),
@@ -379,7 +367,7 @@ function materializeRunnerSession(payload) {
     sessions.push(existing);
   }
 
-  const targetWs = workspaces[0];
+  const targetWs = existing.workspaceId ? workspaces.find((w) => w.workspaceId === existing.workspaceId) : undefined;
   if (targetWs && !targetWs.sessionIds.includes(sessionId)) {
     targetWs.sessionIds.push(sessionId);
     targetWs.updatedAt = new Date(now).toISOString();
@@ -407,7 +395,7 @@ function findOrCreateRunnerWorkspace(payload) {
     typeof input.title === 'string' && input.title.trim()
       ? input.title.trim()
       : baseName;
-  const customCount = workspaces.filter((w) => w.workspaceId !== defaultWorkspaceId).length;
+  const customCount = workspaces.length;
   const workspace = {
     workspaceId: 'ws_' + (customCount + 1),
     path: rawPath,

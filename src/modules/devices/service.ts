@@ -5,14 +5,34 @@ import type { WebSocket } from 'ws';
 import { z } from 'zod';
 import type { WisleCloudConfig } from '../../config.js';
 import type { SqliteDb } from '../../db/index.js';
-import { devices, spaces, users } from '../../db/schema.js';
+import {
+  deviceCloudShareAuditLogs,
+  devices,
+  spaceMembers,
+  spaces,
+  users,
+} from '../../db/schema.js';
 import { AppError } from '../../shared/errors.js';
+import { isValidMachineId } from '../../shared/peer-id.js';
 import { sha256Hex } from '../auth/crypto.js';
 import { IdentityService, newId } from '../identity/service.js';
 import type { AdminAuditTx } from '../admin/audit.js';
+import {
+  DEFAULT_SHARE_CAPABILITIES,
+  type CredentialRevokedEventPayload,
+  type DeviceEventBroadcaster,
+  type DeviceEventPayload,
+  type DeviceSnapshotItem,
+  type LiveShareGateway,
+  type PeerBotSummary,
+  type PeerSessionSummary,
+  type PeerWorkspaceSummary,
+  type ShareCapability,
+} from '../live-share/types.js';
 import { AccountRemoteService } from './account-remote-service.js';
 import {
   DeviceTunnelRegistry,
+  type ActiveDeviceConnection,
   type ActiveRpcInfo,
   type DeviceTunnelRegistryOptions,
   type RpcStreamFrame,
@@ -26,13 +46,18 @@ import {
 export type ServerDeviceStatus = 'online_idle' | 'busy' | 'paired_offline' | 'revoked';
 
 export interface PublicDeviceView {
+  id: string;
   deviceId: string;
+  machineId: string | null;
   spaceId: string;
   spaceName?: string | null;
   ownerUserId: string;
   serverId: string;
   name: string;
+  hostname: string;
+  alias: string | null;
   platform: string;
+  os: string;
   arch: string;
   clientVersion: string;
   protocolVersion: string;
@@ -40,22 +65,41 @@ export interface PublicDeviceView {
   trustMode: DeviceTrustMode;
   sealIntact: boolean;
   status: ServerDeviceStatus;
+  state: 'active' | 'tombstone';
+  online: boolean;
+  cloudShareEnabled: boolean;
+  cloudSharing: boolean;
+  shareCapabilities: ShareCapability[];
   lastSeenAtMs: number | null;
+  updatedAtMs: number;
   revokedAtMs: number | null;
+  revoked: boolean;
   tombstoneReason: string | null;
   createdAtMs: number;
+}
+
+export interface DeviceCloudShareResult {
+  deviceId: string;
+  spaceId: string;
+  machineId: string | null;
+  enabled: boolean;
+  cloudShareEnabled: boolean;
+  shareCapabilities: ShareCapability[];
+  updatedAtMs: number;
 }
 
 export interface DeviceRevokedEvent {
   deviceId: string;
   spaceId: string;
   ownerUserId: string;
+  machineId: string | null;
   revokedAtMs: number;
   reason: string;
 }
 
 export interface DevicesServiceHooks {
   onDeviceRevoked?: (event: DeviceRevokedEvent) => void;
+  onDevicesUpdated?: (event: DeviceEventPayload) => void;
 }
 
 export interface AdminDeviceView extends PublicDeviceView {
@@ -74,6 +118,9 @@ const HelloFrameSchema = z.object({
   trustMode: z.enum(['off', 'observe', 'enforce']).optional(),
   sealIntact: z.boolean().optional(),
   capabilities: z.array(z.string()).optional(),
+  machineId: z.string().min(1).optional(),
+  hostname: z.string().min(1).max(200).optional(),
+  alias: z.string().min(1).max(120).optional(),
 });
 
 const TunnelFrameSchema = z.discriminatedUnion('type', [
@@ -99,6 +146,83 @@ const TunnelFrameSchema = z.discriminatedUnion('type', [
     enabled: z.boolean(),
   }),
   z.object({
+    type: z.literal('device.cloud_share'),
+    enabled: z.boolean(),
+    machineId: z.string().nullable().optional(),
+    shareCapabilities: z.array(z.string()).optional(),
+  }),
+  z.object({
+    type: z.literal('device.going_offline'),
+    reason: z.string().optional(),
+    tsMs: z.number().optional(),
+    machineId: z.string().nullable().optional(),
+  }),
+  z.object({
+    type: z.literal('share.catalog_sync'),
+    machineId: z.string().min(1),
+    deviceId: z.string().optional(),
+    hostName: z.string().optional(),
+    platform: z.string().optional(),
+    scratchCwd: z.string().nullable().optional(),
+    generatedAtMs: z.number().optional(),
+    truncated: z.boolean().optional(),
+    workspaces: z.array(z.record(z.string(), z.unknown())).optional(),
+    sessions: z.array(z.record(z.string(), z.unknown())).optional(),
+    bots: z.array(z.record(z.string(), z.unknown())).optional(),
+    pinnedSessionIds: z.array(z.string()).optional(),
+    archivedSessionIds: z.array(z.string()).optional(),
+  }),
+  z.object({
+    type: z.literal('share.catalog_delta'),
+    machineId: z.string().min(1),
+    deviceId: z.string().optional(),
+    hostName: z.string().optional(),
+    platform: z.string().optional(),
+    scratchCwd: z.string().nullable().optional(),
+    tsMs: z.number().optional(),
+    workspacesUpsert: z.array(z.record(z.string(), z.unknown())).optional(),
+    workspacesRemove: z.array(z.string()).optional(),
+    sessionsUpsert: z.array(z.record(z.string(), z.unknown())).optional(),
+    sessionsRemove: z.array(z.string()).optional(),
+    botsUpsert: z.array(z.record(z.string(), z.unknown())).optional(),
+    botsRemove: z.array(z.string()).optional(),
+    botsChanged: z.boolean().optional(),
+    pinnedSessionIds: z.array(z.string()).optional(),
+    archivedSessionIds: z.array(z.string()).optional(),
+  }),
+  z.object({
+    type: z.literal('share.evict'),
+    machineId: z.string().min(1),
+    workspaceIds: z.array(z.string()).optional(),
+    sessionIds: z.array(z.string()).optional(),
+    botIds: z.array(z.string()).optional(),
+  }),
+  z.object({
+    type: z.literal('bot.events_changed'),
+    machineId: z.string().min(1),
+    event: z.record(z.string(), z.unknown()),
+  }),
+  z.object({
+    type: z.literal('stream.item'),
+    streamId: z.string().min(1),
+    seq: z.number().int().optional(),
+    value: z.unknown(),
+  }),
+  z.object({
+    type: z.literal('stream.end'),
+    streamId: z.string().min(1),
+    reason: z.string().optional(),
+  }),
+  z.object({
+    type: z.literal('stream.error'),
+    streamId: z.string().min(1),
+    error: z.object({
+      code: z.string().min(1),
+      message: z.string(),
+      details: z.record(z.string(), z.unknown()).optional(),
+    }),
+  }),
+  z.object({
     type: z.literal('rpc.response'),
     rpcId: z.string().min(1),
     ok: z.boolean(),
@@ -107,6 +231,8 @@ const TunnelFrameSchema = z.discriminatedUnion('type', [
       .object({
         code: z.string().optional(),
         message: z.string().optional(),
+        details: z.record(z.string(), z.unknown()).optional(),
+        retryable: z.boolean().optional(),
       })
       .optional(),
   }),
@@ -119,8 +245,41 @@ const TunnelFrameSchema = z.discriminatedUnion('type', [
   }),
 ]);
 
+function normalizeShareCapabilities(raw?: readonly string[] | null): ShareCapability[] {
+  if (!Array.isArray(raw)) return [...DEFAULT_SHARE_CAPABILITIES];
+  const seen = new Set<string>();
+  const out: ShareCapability[] = [];
+  for (const item of raw) {
+    if (typeof item !== 'string') continue;
+    const trimmed = item.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    out.push(trimmed);
+  }
+  return out.length > 0 ? out : [...DEFAULT_SHARE_CAPABILITIES];
+}
+
+function parseShareCapabilitiesJson(raw: string | null | undefined): ShareCapability[] {
+  if (!raw) return [...DEFAULT_SHARE_CAPABILITIES];
+  try {
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed)) {
+      return normalizeShareCapabilities(parsed);
+    }
+  } catch {
+    // Fallback to default capabilities on corrupt JSON
+  }
+  return [...DEFAULT_SHARE_CAPABILITIES];
+}
+
+function formatRevokeCloseReason(reason: string): string {
+  return /second[-_]factor/i.test(reason) ? 'DEVICE_REVOKED:second-factor' : 'DEVICE_REVOKED';
+}
+
 export interface DevicesServiceOptions {
   registryOptions?: DeviceTunnelRegistryOptions;
+  liveShare?: LiveShareGateway;
+  broadcaster?: DeviceEventBroadcaster;
 }
 
 export class DevicesService {
@@ -128,6 +287,9 @@ export class DevicesService {
   readonly accountRemote: AccountRemoteService;
   private readonly now: () => number;
   private hooks: DevicesServiceHooks = {};
+  private liveShare?: LiveShareGateway;
+  private broadcaster?: DeviceEventBroadcaster;
+  private lastDeviceEventAtMs = 0;
 
   constructor(
     private readonly config: WisleCloudConfig,
@@ -136,7 +298,16 @@ export class DevicesService {
     options: DevicesServiceOptions = {},
   ) {
     this.now = options.registryOptions?.now ?? (() => Date.now());
-    this.registry = new DeviceTunnelRegistry(options.registryOptions);
+    this.liveShare = options.liveShare;
+    this.broadcaster = options.broadcaster;
+    const userOnStale = options.registryOptions?.onStaleDisconnected;
+    this.registry = new DeviceTunnelRegistry({
+      ...options.registryOptions,
+      onStaleDisconnected: (conn) => {
+        this.handleStaleDisconnected(conn);
+        userOnStale?.(conn);
+      },
+    });
     this.accountRemote = new AccountRemoteService(this.db, this.identity, this.registry, {
       now: this.now,
     });
@@ -146,6 +317,141 @@ export class DevicesService {
     this.hooks = { ...this.hooks, ...hooks };
   }
 
+  setLiveShare(liveShare: LiveShareGateway): void {
+    this.liveShare = liveShare;
+  }
+
+  setEventBroadcaster(broadcaster: DeviceEventBroadcaster): void {
+    this.broadcaster = broadcaster;
+  }
+
+  private nextDeviceEventTs(): number {
+    const next = Math.max(this.now(), this.lastDeviceEventAtMs + 1);
+    this.lastDeviceEventAtMs = next;
+    return next;
+  }
+
+  private handleStaleDisconnected(conn: ActiveDeviceConnection): void {
+    this.accountRemote.onDeviceDisconnected(conn.deviceId);
+    this.liveShare?.handleUnexpectedDisconnect({
+      ownerUserId: conn.ownerUserId,
+      spaceId: conn.spaceId,
+      deviceId: conn.deviceId,
+      machineId: conn.machineId ?? undefined,
+    });
+    const row = this.db.select().from(devices).where(eq(devices.id, conn.deviceId)).get();
+    if (row) {
+      this.emitDevicesUpdated(row.ownerUserId, {
+        spaceId: row.spaceId,
+        action: 'offline',
+        device: this.toPublicView(row),
+      });
+    }
+  }
+
+  resolveVerifiedAccountHubSpaceId(userId: string): string | null {
+    const row = this.db
+      .select({ spaceId: spaces.id })
+      .from(spaceMembers)
+      .innerJoin(spaces, eq(spaceMembers.spaceId, spaces.id))
+      .where(
+        and(
+          eq(spaceMembers.userId, userId),
+          eq(spaceMembers.role, 'owner'),
+          eq(spaces.kind, 'personal'),
+          eq(spaces.ownerUserId, userId),
+        ),
+      )
+      .get();
+    return row?.spaceId ?? null;
+  }
+
+  private toSnapshotItem(view: PublicDeviceView): DeviceSnapshotItem {
+    return {
+      id: view.id,
+      deviceId: view.deviceId,
+      machineId: view.machineId,
+      name: view.name,
+      hostname: view.hostname,
+      alias: view.alias,
+      platform: view.platform,
+      os: view.os,
+      arch: view.arch,
+      clientVersion: view.clientVersion,
+      status: view.status,
+      state: view.state,
+      online: view.online,
+      cloudShareEnabled: view.cloudShareEnabled,
+      shareCapabilities: view.shareCapabilities,
+      lastSeenAtMs: view.lastSeenAtMs,
+      updatedAtMs: view.updatedAtMs,
+      revoked: view.revoked,
+    };
+  }
+
+  private buildOwnerDeviceSnapshot(ownerUserId: string): DeviceSnapshotItem[] {
+    const rows = this.db
+      .select()
+      .from(devices)
+      .where(eq(devices.ownerUserId, ownerUserId))
+      .orderBy(desc(devices.createdAtMs), desc(devices.id))
+      .all();
+    return rows.map((row) => this.toSnapshotItem(this.toPublicView(row)));
+  }
+
+  private emitDevicesUpdated(
+    ownerUserId: string,
+    info: {
+      spaceId?: string | null;
+      action: DeviceEventPayload['action'];
+      device?: PublicDeviceView;
+      revoked?: boolean;
+      boundDeviceId?: string | null;
+    },
+  ): void {
+    const updatedAtMs = this.nextDeviceEventTs();
+    const snapshot = this.buildOwnerDeviceSnapshot(ownerUserId);
+    const deviceSnap = info.device ? this.toSnapshotItem(info.device) : undefined;
+    const payload: DeviceEventPayload = {
+      type: 'devices.updated',
+      ownerUserId,
+      spaceId: info.spaceId ?? info.device?.spaceId ?? null,
+      action: info.action,
+      ...(info.device ? { deviceId: info.device.deviceId, machineId: info.device.machineId } : {}),
+      ...(info.revoked !== undefined ? { revoked: info.revoked } : {}),
+      ...(info.boundDeviceId !== undefined ? { boundDeviceId: info.boundDeviceId } : {}),
+      ...(deviceSnap ? { device: deviceSnap } : {}),
+      devices: snapshot,
+      updatedAtMs,
+    };
+    try {
+      this.hooks.onDevicesUpdated?.(payload);
+    } catch {
+      // Isolate hook errors
+    }
+    try {
+      this.broadcaster?.broadcastDevicesUpdated(payload);
+    } catch {
+      // Isolate broadcaster errors
+    }
+  }
+
+  broadcastCredentialRevoked(
+    ownerUserId: string,
+    payload: CredentialRevokedEventPayload,
+  ): number {
+    const sent = this.registry.broadcastCredentialRevoked(ownerUserId, payload);
+    try {
+      this.broadcaster?.broadcastCredentialRevoked({
+        ...payload,
+        ownerUserId: payload.ownerUserId ?? ownerUserId,
+      });
+    } catch {
+      // Isolate broadcaster errors
+    }
+    return sent;
+  }
+
   private toPublicView(row: typeof devices.$inferSelect): PublicDeviceView {
     let status: ServerDeviceStatus;
     if (row.revokedAtMs !== null) {
@@ -153,13 +459,22 @@ export class DevicesService {
     } else {
       status = this.registry.getOnlineState(row.id) ?? 'paired_offline';
     }
+    const revoked = row.revokedAtMs !== null;
+    const online = status === 'online_idle' || status === 'busy';
+    const cloudShareEnabled = !revoked && Boolean(row.cloudShareEnabled);
+    const shareCapabilities = parseShareCapabilitiesJson(row.shareCapabilitiesJson);
     return {
+      id: row.id,
       deviceId: row.id,
+      machineId: row.machineId ?? null,
       spaceId: row.spaceId,
       ownerUserId: row.ownerUserId,
       serverId: this.config.serverId,
       name: row.name,
+      hostname: row.hostname?.trim() || row.name,
+      alias: row.alias ?? null,
       platform: row.platform,
+      os: row.platform,
       arch: row.arch,
       clientVersion: row.clientVersion,
       protocolVersion: row.protocolVersion,
@@ -167,8 +482,15 @@ export class DevicesService {
       trustMode: (row.sealIntact ? row.trustMode : 'enforce') as DeviceTrustMode,
       sealIntact: row.sealIntact,
       status,
+      state: revoked ? 'tombstone' : 'active',
+      online,
+      cloudShareEnabled,
+      cloudSharing: cloudShareEnabled,
+      shareCapabilities,
       lastSeenAtMs: row.lastSeenAtMs,
+      updatedAtMs: row.updatedAtMs,
       revokedAtMs: row.revokedAtMs,
+      revoked,
       tombstoneReason: row.tombstoneReason,
       createdAtMs: row.createdAtMs,
     };
@@ -185,6 +507,9 @@ export class DevicesService {
       clientVersion: string;
       protocolVersion: string;
       capabilities?: string[];
+      machineId?: string;
+      hostname?: string;
+      alias?: string;
     },
   ) {
     this.identity.resolveExecutionContext(actorUserId, input.spaceId, { requireWrite: true });
@@ -195,6 +520,21 @@ export class DevicesService {
       minClientVersion: this.config.minClientVersion,
       expectedProtocolVersion: this.config.protocolVersion,
     });
+
+    let normalizedMachineId: string | undefined;
+    if (input.machineId !== undefined && input.machineId.trim() !== '') {
+      const candidate = input.machineId.trim();
+      if (!isValidMachineId(candidate)) {
+        throw new AppError({
+          code: 'VALIDATION_ERROR',
+          status: 400,
+          message: 'machineId must match ^mch_[0-9a-f]{32}$',
+        });
+      }
+      normalizedMachineId = candidate;
+    }
+    const normalizedHostname = input.hostname?.trim() || undefined;
+    const normalizedAlias = input.alias?.trim() || undefined;
 
     const deviceId = input.deviceId?.trim() || newId('dev');
     const existing = this.db.select().from(devices).where(eq(devices.id, deviceId)).get();
@@ -217,7 +557,7 @@ export class DevicesService {
 
     const deviceSecret = `dsec_${randomBytes(32).toString('base64url')}`;
     const secretHash = sha256Hex(deviceSecret);
-    const now = Date.now();
+    const now = this.now();
     const capabilitiesJson = JSON.stringify(input.capabilities ?? []);
 
     if (existing) {
@@ -232,6 +572,9 @@ export class DevicesService {
           protocolVersion: input.protocolVersion,
           secretHash,
           capabilitiesJson,
+          ...(normalizedMachineId !== undefined ? { machineId: normalizedMachineId } : {}),
+          ...(normalizedHostname !== undefined ? { hostname: normalizedHostname } : {}),
+          ...(normalizedAlias !== undefined ? { alias: normalizedAlias } : {}),
           updatedAtMs: now,
         })
         .where(eq(devices.id, deviceId))
@@ -245,6 +588,11 @@ export class DevicesService {
           spaceId: input.spaceId,
           ownerUserId: actorUserId,
           name: input.name.trim(),
+          machineId: normalizedMachineId ?? null,
+          cloudShareEnabled: false,
+          shareCapabilitiesJson: JSON.stringify(DEFAULT_SHARE_CAPABILITIES),
+          hostname: normalizedHostname ?? input.name.trim(),
+          alias: normalizedAlias ?? null,
           platform: input.platform,
           arch: input.arch,
           clientVersion: input.clientVersion,
@@ -263,9 +611,148 @@ export class DevicesService {
     }
 
     const row = this.db.select().from(devices).where(eq(devices.id, deviceId)).get()!;
+    const view = this.toPublicView(row);
+    this.emitDevicesUpdated(actorUserId, {
+      spaceId: row.spaceId,
+      action: 'registered',
+      device: view,
+    });
     return {
-      ...this.toPublicView(row),
+      ...view,
       deviceSecret,
+    };
+  }
+
+  /**
+   * Toggle per-machine Cloud Sharing (`PUT /api/v1/spaces/:spaceId/devices/:deviceId/cloud-share`, Contract §3.7).
+   * Persists control-plane state + audit log; executes 0ms RAM eviction on disable (never touches cloud-sandbox).
+   */
+  setDeviceCloudShare(
+    actorUserId: string,
+    input: {
+      spaceId: string;
+      deviceId: string;
+      enabled: boolean;
+      machineId?: string | null;
+      shareCapabilities?: string[];
+    },
+  ): DeviceCloudShareResult {
+    const accountHubSpaceId = this.resolveVerifiedAccountHubSpaceId(actorUserId);
+    if (!accountHubSpaceId || accountHubSpaceId !== input.spaceId) {
+      throw new AppError({
+        code: 'CLOUD_SHARE_SPACE_MISMATCH',
+        status: 403,
+        message: 'Cloud sharing is only permitted on your verified personal Account Hub space',
+      });
+    }
+
+    const row = this.db.select().from(devices).where(eq(devices.id, input.deviceId)).get();
+    if (!row) {
+      throw new AppError({
+        code: 'DEVICE_NOT_FOUND',
+        status: 404,
+        message: `Device ${input.deviceId} not found`,
+      });
+    }
+    if (row.ownerUserId !== actorUserId) {
+      throw new AppError({
+        code: 'AUTH_FORBIDDEN',
+        status: 403,
+        message: 'Only the device owner can modify cloud sharing settings',
+      });
+    }
+    if (row.revokedAtMs !== null) {
+      throw new AppError({
+        code: 'DEVICE_REVOKED',
+        status: 403,
+        message: `Device ${input.deviceId} has been revoked`,
+      });
+    }
+
+    let candidateMachineId: string | null = row.machineId ?? null;
+    if (input.machineId !== undefined && input.machineId !== null && input.machineId.trim() !== '') {
+      const trimmed = input.machineId.trim();
+      if (!isValidMachineId(trimmed)) {
+        throw new AppError({
+          code: 'VALIDATION_ERROR',
+          status: 400,
+          message: 'machineId must match ^mch_[0-9a-f]{32}$',
+        });
+      }
+      candidateMachineId = trimmed;
+    }
+
+    if (input.enabled && (!candidateMachineId || !isValidMachineId(candidateMachineId))) {
+      throw new AppError({
+        code: 'VALIDATION_ERROR',
+        status: 400,
+        message: 'A valid machineId (^mch_[0-9a-f]{32}$) is required when enabling cloud sharing',
+      });
+    }
+
+    const shareCapabilities = normalizeShareCapabilities(
+      input.shareCapabilities ?? parseShareCapabilitiesJson(row.shareCapabilitiesJson),
+    );
+    const shareCapabilitiesJson = JSON.stringify(shareCapabilities);
+    const now = this.now();
+
+    this.db
+      .update(devices)
+      .set({
+        cloudShareEnabled: input.enabled,
+        machineId: candidateMachineId,
+        shareCapabilitiesJson,
+        updatedAtMs: now,
+      })
+      .where(eq(devices.id, row.id))
+      .run();
+
+    this.db
+      .insert(deviceCloudShareAuditLogs)
+      .values({
+        id: newId('dcsa'),
+        actorUserId,
+        spaceId: input.spaceId,
+        deviceId: row.id,
+        machineId: candidateMachineId,
+        enabled: input.enabled,
+        shareCapabilitiesJson,
+        createdAtMs: now,
+      })
+      .run();
+
+    this.registry.updateCloudShareState(row.id, {
+      enabled: input.enabled,
+      machineId: candidateMachineId,
+      shareCapabilities,
+    });
+
+    if (!input.enabled) {
+      // 0ms immediate Plane A RAM eviction (NEVER touches cloud-sandbox!)
+      this.liveShare?.evictDevice(row.id, { reason: 'cloud-share-disabled', immediate: true });
+      if (candidateMachineId) {
+        this.liveShare?.evictMachine(actorUserId, candidateMachineId, {
+          reason: 'cloud-share-disabled',
+          immediate: true,
+        });
+      }
+    }
+
+    const updated = this.db.select().from(devices).where(eq(devices.id, row.id)).get()!;
+    this.emitDevicesUpdated(actorUserId, {
+      spaceId: input.spaceId,
+      action: 'cloud_share_updated',
+      device: this.toPublicView(updated),
+    });
+
+    return {
+      deviceId: row.id,
+      spaceId: input.spaceId,
+      machineId: candidateMachineId,
+      enabled: input.enabled,
+      cloudShareEnabled: input.enabled,
+      shareCapabilities,
+      updatedAtMs: now,
     };
   }
 
@@ -275,7 +762,7 @@ export class DevicesService {
     opts: { includeRevoked?: boolean } = {},
   ): PublicDeviceView[] {
     const ctx = this.identity.resolveExecutionContext(actorUserId, spaceId);
-    const includeRevoked = opts.includeRevoked ?? true;
+    const includeRevoked = opts.includeRevoked ?? false;
     const whereClause = includeRevoked
       ? eq(devices.spaceId, spaceId)
       : and(eq(devices.spaceId, spaceId), isNull(devices.revokedAtMs));
@@ -301,7 +788,7 @@ export class DevicesService {
     }
     const spaceNameById = new Map(userSpaces.map((s) => [s.id, s.name]));
     const spaceIds = [...spaceNameById.keys()];
-    const includeRevoked = opts.includeRevoked ?? true;
+    const includeRevoked = opts.includeRevoked ?? false;
     const whereClause = includeRevoked
       ? inArray(devices.spaceId, spaceIds)
       : and(inArray(devices.spaceId, spaceIds), isNull(devices.revokedAtMs));
@@ -350,12 +837,13 @@ export class DevicesService {
       });
     }
 
-    const now = Date.now();
+    const now = this.now();
     if (row.revokedAtMs === null) {
       this.db
         .update(devices)
         .set({
           revokedAtMs: now,
+          cloudShareEnabled: false,
           tombstoneReason: reason,
           updatedAtMs: now,
         })
@@ -363,21 +851,36 @@ export class DevicesService {
         .run();
     }
 
-    this.registry.closeForRevoke(deviceId, 'DEVICE_REVOKED');
+    const closeReason = formatRevokeCloseReason(reason);
+    this.registry.closeForRevoke(deviceId, closeReason);
     this.accountRemote.onDeviceDisconnected(deviceId);
+    // 0ms immediate Plane A RAM eviction on device revoke (§3.8)
+    this.liveShare?.evictDevice(deviceId, { reason, immediate: true });
+    if (row.machineId) {
+      this.liveShare?.evictMachine(row.ownerUserId, row.machineId, { reason, immediate: true });
+    }
     const updated = this.db.select().from(devices).where(eq(devices.id, deviceId)).get()!;
+    const view = this.toPublicView(updated);
     try {
       this.hooks.onDeviceRevoked?.({
         deviceId: updated.id,
         spaceId: updated.spaceId,
         ownerUserId: updated.ownerUserId,
+        machineId: updated.machineId ?? null,
         revokedAtMs: updated.revokedAtMs ?? now,
         reason,
       });
     } catch {
       // Ignore hook errors during revoke
     }
-    return this.toPublicView(updated);
+    this.emitDevicesUpdated(updated.ownerUserId, {
+      spaceId: updated.spaceId,
+      action: 'revoked',
+      device: view,
+      revoked: true,
+      boundDeviceId: null,
+    });
+    return view;
   }
 
   adminListDevices(
@@ -491,11 +994,12 @@ export class DevicesService {
           });
         }
 
-        const now = Date.now();
+        const now = this.now();
         if (row.revokedAtMs === null) {
           tx.update(devices)
             .set({
               revokedAtMs: now,
+              cloudShareEnabled: false,
               tombstoneReason: cleanReason,
               updatedAtMs: now,
             })
@@ -529,18 +1033,35 @@ export class DevicesService {
       { behavior: 'immediate' },
     );
 
-    this.registry.closeForRevoke(deviceId, 'DEVICE_REVOKED');
+    const closeReason = formatRevokeCloseReason(cleanReason);
+    this.registry.closeForRevoke(deviceId, closeReason);
+    this.accountRemote.onDeviceDisconnected(deviceId);
+    this.liveShare?.evictDevice(deviceId, { reason: cleanReason, immediate: true });
+    if (outcome.device.machineId) {
+      this.liveShare?.evictMachine(outcome.device.ownerUserId, outcome.device.machineId, {
+        reason: cleanReason,
+        immediate: true,
+      });
+    }
     try {
       this.hooks.onDeviceRevoked?.({
         deviceId: outcome.device.deviceId,
         spaceId: outcome.device.spaceId,
         ownerUserId: outcome.device.ownerUserId,
-        revokedAtMs: outcome.device.revokedAtMs ?? Date.now(),
+        machineId: outcome.device.machineId,
+        revokedAtMs: outcome.device.revokedAtMs ?? this.now(),
         reason: cleanReason,
       });
     } catch {
       // Ignore hook errors during admin revoke
     }
+    this.emitDevicesUpdated(outcome.device.ownerUserId, {
+      spaceId: outcome.device.spaceId,
+      action: 'revoked',
+      device: outcome.device,
+      revoked: true,
+      boundDeviceId: null,
+    });
     return outcome;
   }
 
@@ -660,6 +1181,7 @@ export class DevicesService {
     const headerSecret = headerSecretMatch?.[1]?.trim();
 
     let authenticatedDeviceId: string | null = null;
+    let goingOfflineNotified = false;
     const handshakeTimer = setTimeout(() => {
       if (!authenticatedDeviceId) {
         socket.close(4001, 'HANDSHAKE_TIMEOUT');
@@ -667,9 +1189,13 @@ export class DevicesService {
     }, 5000);
 
     socket.on('message', (rawData) => {
+      const rawText = rawData.toString('utf8');
+      const rawByteLength = Buffer.isBuffer(rawData)
+        ? rawData.length
+        : Buffer.byteLength(rawText, 'utf8');
       let parsed: unknown;
       try {
-        parsed = JSON.parse(rawData.toString('utf8'));
+        parsed = JSON.parse(rawText);
       } catch {
         socket.close(4002, 'INVALID_JSON');
         return;
@@ -692,10 +1218,18 @@ export class DevicesService {
 
         const row = this.db.select().from(devices).where(eq(devices.id, deviceId)).get();
         if (!row) {
+          socket.send(
+            JSON.stringify({
+              type: 'device.hello_error',
+              code: 'DEVICE_NOT_FOUND',
+              message: `Device ${deviceId} not found`,
+            }),
+          );
           socket.close(4004, 'DEVICE_NOT_FOUND');
           return;
         }
         if (row.revokedAtMs !== null) {
+          const revokeCloseReason = formatRevokeCloseReason(row.tombstoneReason ?? 'revoked');
           socket.send(
             JSON.stringify({
               type: 'device.hello_error',
@@ -703,7 +1237,7 @@ export class DevicesService {
               message: 'Device has been revoked',
             }),
           );
-          socket.close(4003, 'DEVICE_REVOKED');
+          socket.close(4003, revokeCloseReason);
           return;
         }
 
@@ -713,6 +1247,13 @@ export class DevicesService {
           candidateHash.length !== expectedHash.length ||
           !timingSafeEqual(candidateHash, expectedHash)
         ) {
+          socket.send(
+            JSON.stringify({
+              type: 'device.hello_error',
+              code: 'UNAUTHORIZED',
+              message: 'Invalid device credentials',
+            }),
+          );
           socket.close(4001, 'UNAUTHORIZED');
           return;
         }
@@ -744,6 +1285,13 @@ export class DevicesService {
         const now = this.now();
         const sealIntact = hello.sealIntact ?? true;
         const trustMode: DeviceTrustMode = sealIntact ? (hello.trustMode ?? 'enforce') : 'enforce';
+        const effectiveMachineId =
+          hello.machineId && isValidMachineId(hello.machineId.trim())
+            ? hello.machineId.trim()
+            : row.machineId ?? null;
+        const effectiveHostname = hello.hostname?.trim() || row.hostname || row.name;
+        const effectiveAlias = hello.alias?.trim() ?? row.alias ?? null;
+        const shareCapabilities = parseShareCapabilitiesJson(row.shareCapabilitiesJson);
 
         this.db
           .update(devices)
@@ -752,6 +1300,9 @@ export class DevicesService {
             protocolVersion: hello.protocolVersion,
             trustMode,
             sealIntact,
+            machineId: effectiveMachineId,
+            hostname: effectiveHostname,
+            alias: effectiveAlias,
             lastSeenAtMs: now,
             updatedAtMs: now,
           })
@@ -769,7 +1320,16 @@ export class DevicesService {
           connectedAtMs: now,
           lastHeartbeatMs: now,
           activeJobs: 0,
+          machineId: effectiveMachineId,
+          cloudShareEnabled: Boolean(row.cloudShareEnabled),
+          shareCapabilities,
+          hostName: effectiveHostname,
+          platform: row.platform,
         });
+
+        if (effectiveMachineId) {
+          this.liveShare?.cancelOfflineGrace(row.ownerUserId, effectiveMachineId);
+        }
 
         const ownerUser = this.identity.getUserById(row.ownerUserId);
         socket.send(
@@ -777,6 +1337,7 @@ export class DevicesService {
             type: 'device.hello_ack',
             deviceId: row.id,
             spaceId: row.spaceId,
+            protocolVersion: this.config.protocolVersion,
             serverId: this.config.serverId,
             heartbeatIntervalMs: this.registry.getHeartbeatIntervalMs(),
             heartbeatTimeoutMs: this.registry.getHeartbeatTimeoutMs(),
@@ -784,6 +1345,15 @@ export class DevicesService {
             userProfileUpdatedAtMs: ownerUser?.updatedAtMs ?? null,
           }),
         );
+
+        const refreshed = this.db.select().from(devices).where(eq(devices.id, row.id)).get();
+        if (refreshed) {
+          this.emitDevicesUpdated(refreshed.ownerUserId, {
+            spaceId: refreshed.spaceId,
+            action: 'online',
+            device: this.toPublicView(refreshed),
+          });
+        }
         return;
       }
 
@@ -824,7 +1394,7 @@ export class DevicesService {
           .set({
             trustMode: effectiveMode,
             sealIntact: frame.sealIntact,
-            updatedAtMs: Date.now(),
+            updatedAtMs: this.now(),
           })
           .where(eq(devices.id, authenticatedDeviceId))
           .run();
@@ -837,6 +1407,225 @@ export class DevicesService {
         if (updated) {
           this.accountRemote.onDeviceStateChanged(authenticatedDeviceId, frame.enabled);
         }
+      } else if (frame.type === 'device.cloud_share') {
+        const conn = this.registry.getConnection(authenticatedDeviceId);
+        if (!conn || conn.socket !== socket) return;
+        const row = this.db.select().from(devices).where(eq(devices.id, authenticatedDeviceId)).get();
+        if (!row || row.revokedAtMs !== null) return;
+
+        const candidateMachineId =
+          frame.machineId && isValidMachineId(frame.machineId.trim())
+            ? frame.machineId.trim()
+            : conn.machineId ?? row.machineId ?? null;
+
+        if (frame.enabled) {
+          const hubSpaceId = this.resolveVerifiedAccountHubSpaceId(row.ownerUserId);
+          if (!hubSpaceId || hubSpaceId !== row.spaceId) return;
+          if (!candidateMachineId || !isValidMachineId(candidateMachineId)) return;
+        }
+
+        const shareCapabilities = normalizeShareCapabilities(
+          frame.shareCapabilities ?? parseShareCapabilitiesJson(row.shareCapabilitiesJson),
+        );
+        const shareCapabilitiesJson = JSON.stringify(shareCapabilities);
+        const now = this.now();
+
+        this.db
+          .update(devices)
+          .set({
+            cloudShareEnabled: frame.enabled,
+            machineId: candidateMachineId,
+            shareCapabilitiesJson,
+            updatedAtMs: now,
+          })
+          .where(eq(devices.id, row.id))
+          .run();
+
+        this.db
+          .insert(deviceCloudShareAuditLogs)
+          .values({
+            id: newId('dcsa'),
+            actorUserId: row.ownerUserId,
+            spaceId: row.spaceId,
+            deviceId: row.id,
+            machineId: candidateMachineId,
+            enabled: frame.enabled,
+            shareCapabilitiesJson,
+            createdAtMs: now,
+          })
+          .run();
+
+        this.registry.updateCloudShareState(
+          authenticatedDeviceId,
+          {
+            enabled: frame.enabled,
+            machineId: candidateMachineId,
+            shareCapabilities,
+          },
+          socket,
+        );
+
+        if (!frame.enabled) {
+          this.liveShare?.evictDevice(authenticatedDeviceId, {
+            reason: 'cloud-share-disabled',
+            immediate: true,
+          });
+          if (candidateMachineId) {
+            this.liveShare?.evictMachine(row.ownerUserId, candidateMachineId, {
+              reason: 'cloud-share-disabled',
+              immediate: true,
+            });
+          }
+        }
+
+        const refreshed = this.db.select().from(devices).where(eq(devices.id, row.id)).get();
+        if (refreshed) {
+          this.emitDevicesUpdated(refreshed.ownerUserId, {
+            spaceId: refreshed.spaceId,
+            action: 'cloud_share_updated',
+            device: this.toPublicView(refreshed),
+          });
+        }
+      } else if (frame.type === 'device.going_offline') {
+        const conn = this.registry.getConnection(authenticatedDeviceId);
+        if (!conn || conn.socket !== socket) return;
+        goingOfflineNotified = true;
+        const machineId =
+          frame.machineId && isValidMachineId(frame.machineId.trim())
+            ? frame.machineId.trim()
+            : conn.machineId ?? undefined;
+        // 0ms immediate Plane A eviction on graceful sleep / suspend (§4.3)
+        this.liveShare?.handleGoingOffline({
+          ownerUserId: conn.ownerUserId,
+          spaceId: conn.spaceId,
+          deviceId: authenticatedDeviceId,
+          machineId,
+          reason: frame.reason ?? 'sleep',
+        });
+        const row = this.db.select().from(devices).where(eq(devices.id, authenticatedDeviceId)).get();
+        if (row) {
+          this.emitDevicesUpdated(row.ownerUserId, {
+            spaceId: row.spaceId,
+            action: 'offline',
+            device: { ...this.toPublicView(row), status: 'paired_offline', online: false },
+          });
+        }
+      } else if (frame.type === 'share.catalog_sync') {
+        const conn = this.registry.getConnection(authenticatedDeviceId);
+        if (!conn || conn.socket !== socket || !conn.cloudShareEnabled) return;
+        if (!isValidMachineId(frame.machineId)) return;
+        if (conn.machineId && conn.machineId !== frame.machineId) return;
+        const hubSpaceId = this.resolveVerifiedAccountHubSpaceId(conn.ownerUserId);
+        if (!hubSpaceId || hubSpaceId !== conn.spaceId) return;
+        // ZERO-PERSISTENCE INVARIANT: strictly ephemeral RAM via LiveShareGateway
+        this.liveShare?.syncCatalog(
+          {
+            ownerUserId: conn.ownerUserId,
+            spaceId: conn.spaceId,
+            deviceId: authenticatedDeviceId,
+            shareCapabilities: conn.shareCapabilities,
+          },
+          {
+            machineId: frame.machineId,
+            deviceId: authenticatedDeviceId,
+            hostName: frame.hostName?.trim() || conn.hostName || authenticatedDeviceId,
+            platform: frame.platform?.trim() || conn.platform || 'unknown',
+            scratchCwd: frame.scratchCwd ?? null,
+            generatedAtMs: frame.generatedAtMs ?? this.now(),
+            truncated: frame.truncated,
+            workspaces: (frame.workspaces ?? []) as PeerWorkspaceSummary[],
+            sessions: (frame.sessions ?? []) as PeerSessionSummary[],
+            bots: (frame.bots ?? []) as PeerBotSummary[],
+            pinnedSessionIds: frame.pinnedSessionIds,
+            archivedSessionIds: frame.archivedSessionIds,
+          },
+          rawByteLength,
+        );
+      } else if (frame.type === 'share.catalog_delta') {
+        const conn = this.registry.getConnection(authenticatedDeviceId);
+        if (!conn || conn.socket !== socket || !conn.cloudShareEnabled) return;
+        if (!isValidMachineId(frame.machineId)) return;
+        if (conn.machineId && conn.machineId !== frame.machineId) return;
+        this.liveShare?.applyCatalogDelta(
+          {
+            ownerUserId: conn.ownerUserId,
+            spaceId: conn.spaceId,
+            deviceId: authenticatedDeviceId,
+            shareCapabilities: conn.shareCapabilities,
+          },
+          {
+            machineId: frame.machineId,
+            deviceId: authenticatedDeviceId,
+            hostName: frame.hostName,
+            platform: frame.platform,
+            scratchCwd: frame.scratchCwd,
+            tsMs: frame.tsMs ?? this.now(),
+            workspacesUpsert: frame.workspacesUpsert as PeerWorkspaceSummary[] | undefined,
+            workspacesRemove: frame.workspacesRemove,
+            sessionsUpsert: frame.sessionsUpsert as PeerSessionSummary[] | undefined,
+            sessionsRemove: frame.sessionsRemove,
+            botsUpsert: frame.botsUpsert as PeerBotSummary[] | undefined,
+            botsRemove: frame.botsRemove,
+            botsChanged: frame.botsChanged,
+            pinnedSessionIds: frame.pinnedSessionIds,
+            archivedSessionIds: frame.archivedSessionIds,
+          },
+        );
+      } else if (frame.type === 'share.evict') {
+        const conn = this.registry.getConnection(authenticatedDeviceId);
+        if (!conn || conn.socket !== socket) return;
+        if (!isValidMachineId(frame.machineId)) return;
+        if (conn.machineId && conn.machineId !== frame.machineId) return;
+        this.liveShare?.applyEviction(
+          {
+            ownerUserId: conn.ownerUserId,
+            spaceId: conn.spaceId,
+            deviceId: authenticatedDeviceId,
+          },
+          {
+            machineId: frame.machineId,
+            workspaceIds: frame.workspaceIds,
+            sessionIds: frame.sessionIds,
+            botIds: frame.botIds,
+          },
+        );
+      } else if (frame.type === 'bot.events_changed') {
+        const conn = this.registry.getConnection(authenticatedDeviceId);
+        if (!conn || conn.socket !== socket || !conn.cloudShareEnabled) return;
+        if (!isValidMachineId(frame.machineId)) return;
+        if (conn.machineId && conn.machineId !== frame.machineId) return;
+        this.liveShare?.notifyBotEventsChanged(
+          conn.ownerUserId,
+          conn.spaceId,
+          frame.machineId,
+          frame.event,
+          authenticatedDeviceId,
+        );
+      } else if (frame.type === 'stream.item') {
+        const conn = this.registry.getConnection(authenticatedDeviceId);
+        if (!conn || conn.socket !== socket) return;
+        this.liveShare?.handleTunnelStreamFrame(authenticatedDeviceId, {
+          type: 'stream.item',
+          streamId: frame.streamId,
+          seq: frame.seq ?? 0,
+          value: frame.value,
+        });
+      } else if (frame.type === 'stream.end') {
+        const conn = this.registry.getConnection(authenticatedDeviceId);
+        if (!conn || conn.socket !== socket) return;
+        this.liveShare?.handleTunnelStreamFrame(authenticatedDeviceId, {
+          type: 'stream.end',
+          streamId: frame.streamId,
+          reason: frame.reason,
+        });
+      } else if (frame.type === 'stream.error') {
+        const conn = this.registry.getConnection(authenticatedDeviceId);
+        if (!conn || conn.socket !== socket) return;
+        this.liveShare?.handleTunnelStreamFrame(authenticatedDeviceId, {
+          type: 'stream.error',
+          streamId: frame.streamId,
+          error: frame.error,
+        });
       } else if (frame.type === 'rpc.stream') {
         this.registry.handleRpcStream({
           rpcId: frame.rpcId,
@@ -849,13 +1638,36 @@ export class DevicesService {
       }
     });
 
-    socket.on('close', () => {
+    socket.on('close', (code) => {
       clearTimeout(handshakeTimer);
       if (authenticatedDeviceId) {
-        const wasCurrent = this.registry.getConnection(authenticatedDeviceId)?.socket === socket;
+        const existingConn = this.registry.getConnection(authenticatedDeviceId);
+        const wasCurrent = existingConn?.socket === socket;
         this.registry.unregisterConnection(authenticatedDeviceId, socket);
-        if (wasCurrent) {
+        if (wasCurrent && existingConn) {
           this.accountRemote.onDeviceDisconnected(authenticatedDeviceId);
+          if (!goingOfflineNotified && code !== 4003) {
+            this.liveShare?.handleUnexpectedDisconnect({
+              ownerUserId: existingConn.ownerUserId,
+              spaceId: existingConn.spaceId,
+              deviceId: authenticatedDeviceId,
+              machineId: existingConn.machineId ?? undefined,
+            });
+          }
+          if (!goingOfflineNotified) {
+            const row = this.db
+              .select()
+              .from(devices)
+              .where(eq(devices.id, authenticatedDeviceId))
+              .get();
+            if (row && row.revokedAtMs === null) {
+              this.emitDevicesUpdated(row.ownerUserId, {
+                spaceId: row.spaceId,
+                action: 'offline',
+                device: this.toPublicView(row),
+              });
+            }
+          }
         }
       }
     });

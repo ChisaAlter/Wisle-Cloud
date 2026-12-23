@@ -177,7 +177,16 @@ describe('Wisle-Cloud Devices Tunnel, Runtime, Handoff, Confirmation & Mobile Ga
   });
 
   it('authenticates /mobile/v2/ws via Bearer JWT, routes ChisaCode v2 host/git/mux frames, and enforces whitelists', async () => {
-    await withTempCloudServer({}, async ({ server }) => {
+    await withTempCloudServer(
+      {
+        cloudGitExecutor: async ({ action, cwd }) => ({
+          action,
+          cwd,
+          branch: 'main',
+          clean: true,
+        }),
+      },
+      async ({ server }) => {
       const reg = await apiJson(server.baseUrl, '/api/v1/auth/register', {
         method: 'POST',
         body: { username: 'mobuser', email: 'mob@example.com', password: 'password123' },

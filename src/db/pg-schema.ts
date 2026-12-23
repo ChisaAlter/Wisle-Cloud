@@ -15,6 +15,7 @@ export const pgUsers = pgTable(
     passwordHash: text('password_hash'),
     authProvider: text('auth_provider').notNull(),
     externalSubject: text('external_subject'),
+    authEpoch: integer('auth_epoch').notNull().default(1),
     createdAtMs: bigint('created_at_ms', { mode: 'number' }).notNull(),
     updatedAtMs: bigint('updated_at_ms', { mode: 'number' }).notNull(),
   },
@@ -70,6 +71,11 @@ export const pgCredentials = pgTable('credentials', {
   ciphertext: text('ciphertext').notNull(),
   iv: text('iv').notNull(),
   authTag: text('auth_tag').notNull(),
+  envKeysJson: text('env_keys_json').notNull().default('[]'),
+  dekWrapped: text('dek_wrapped'),
+  dekIv: text('dek_iv'),
+  dekAuthTag: text('dek_auth_tag'),
+  keyVersion: integer('key_version').notNull().default(1),
   status: text('status').notNull().default('active'),
   expiresAtMs: bigint('expires_at_ms', { mode: 'number' }),
   refreshVersion: integer('refresh_version').notNull().default(1),
@@ -79,29 +85,40 @@ export const pgCredentials = pgTable('credentials', {
   updatedAtMs: bigint('updated_at_ms', { mode: 'number' }).notNull(),
 });
 
-export const pgDevices = pgTable('devices', {
-  id: text('id').primaryKey(),
-  spaceId: text('space_id')
-    .notNull()
-    .references(() => pgSpaces.id, { onDelete: 'cascade' }),
-  ownerUserId: text('owner_user_id')
-    .notNull()
-    .references(() => pgUsers.id, { onDelete: 'cascade' }),
-  name: text('name').notNull(),
-  platform: text('platform').notNull(),
-  arch: text('arch').notNull(),
-  clientVersion: text('client_version').notNull(),
-  protocolVersion: text('protocol_version').notNull(),
-  secretHash: text('secret_hash').notNull(),
-  capabilitiesJson: text('capabilities_json').notNull(),
-  trustMode: text('trust_mode').notNull().default('enforce'),
-  sealIntact: boolean('seal_intact').notNull().default(true),
-  lastSeenAtMs: bigint('last_seen_at_ms', { mode: 'number' }),
-  revokedAtMs: bigint('revoked_at_ms', { mode: 'number' }),
-  tombstoneReason: text('tombstone_reason'),
-  createdAtMs: bigint('created_at_ms', { mode: 'number' }).notNull(),
-  updatedAtMs: bigint('updated_at_ms', { mode: 'number' }).notNull(),
-});
+export const pgDevices = pgTable(
+  'devices',
+  {
+    id: text('id').primaryKey(),
+    spaceId: text('space_id')
+      .notNull()
+      .references(() => pgSpaces.id, { onDelete: 'cascade' }),
+    ownerUserId: text('owner_user_id')
+      .notNull()
+      .references(() => pgUsers.id, { onDelete: 'cascade' }),
+    name: text('name').notNull(),
+    machineId: text('machine_id'),
+    cloudShareEnabled: boolean('cloud_share_enabled').notNull().default(false),
+    shareCapabilitiesJson: text('share_capabilities_json')
+      .notNull()
+      .default('["conversations","workspaces","bots","streams"]'),
+    hostname: text('hostname'),
+    alias: text('alias'),
+    platform: text('platform').notNull(),
+    arch: text('arch').notNull(),
+    clientVersion: text('client_version').notNull(),
+    protocolVersion: text('protocol_version').notNull(),
+    secretHash: text('secret_hash').notNull(),
+    capabilitiesJson: text('capabilities_json').notNull(),
+    trustMode: text('trust_mode').notNull().default('enforce'),
+    sealIntact: boolean('seal_intact').notNull().default(true),
+    lastSeenAtMs: bigint('last_seen_at_ms', { mode: 'number' }),
+    revokedAtMs: bigint('revoked_at_ms', { mode: 'number' }),
+    tombstoneReason: text('tombstone_reason'),
+    createdAtMs: bigint('created_at_ms', { mode: 'number' }).notNull(),
+    updatedAtMs: bigint('updated_at_ms', { mode: 'number' }).notNull(),
+  },
+  (t) => [index('devices_owner_machine_idx').on(t.ownerUserId, t.machineId)],
+);
 
 export const pgHandoffPacks = pgTable('handoff_packs', {
   id: text('id').primaryKey(),
@@ -1064,5 +1081,195 @@ export const pgAccountRemoteGrants = pgTable(
     index('account_remote_grants_owner_idx').on(t.ownerUserId, t.revokedAtMs, t.createdAtMs),
     index('account_remote_grants_grantee_idx').on(t.granteeUserId, t.revokedAtMs, t.createdAtMs),
     index('account_remote_grants_device_idx').on(t.deviceId, t.revokedAtMs),
+  ],
+);
+
+export const pgAccountProfileDomains = pgTable(
+  'account_profile_domains',
+  {
+    spaceId: text('space_id')
+      .notNull()
+      .references(() => pgSpaces.id, { onDelete: 'cascade' }),
+    domain: text('domain').notNull(),
+    ownerUserId: text('owner_user_id')
+      .notNull()
+      .references(() => pgUsers.id, { onDelete: 'cascade' }),
+    version: integer('version').notNull().default(1),
+    etag: text('etag').notNull(),
+    schemaVersion: integer('schema_version').notNull().default(1),
+    payloadJson: text('payload_json').notNull(),
+    byteSize: integer('byte_size').notNull(),
+    createdAtMs: bigint('created_at_ms', { mode: 'number' }).notNull(),
+    updatedAtMs: bigint('updated_at_ms', { mode: 'number' }).notNull(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.spaceId, t.domain] }),
+    index('account_profile_domains_owner_domain_idx').on(t.ownerUserId, t.domain),
+  ],
+);
+
+export const pgSpaceDriveArtifacts = pgTable(
+  'space_drive_artifacts',
+  {
+    spaceId: text('space_id')
+      .notNull()
+      .references(() => pgSpaces.id, { onDelete: 'cascade' }),
+    artifactPath: text('artifact_path').notNull(),
+    ownerUserId: text('owner_user_id')
+      .notNull()
+      .references(() => pgUsers.id, { onDelete: 'cascade' }),
+    sha256: text('sha256').notNull(),
+    byteSize: integer('byte_size').notNull(),
+    version: integer('version').notNull().default(1),
+    etag: text('etag').notNull(),
+    contentType: text('content_type').notNull().default('application/octet-stream'),
+    storagePath: text('storage_path').notNull(),
+    createdAtMs: bigint('created_at_ms', { mode: 'number' }).notNull(),
+    updatedAtMs: bigint('updated_at_ms', { mode: 'number' }).notNull(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.spaceId, t.artifactPath] }),
+    index('space_drive_artifacts_owner_space_idx').on(t.ownerUserId, t.spaceId),
+  ],
+);
+
+export const pgAccountE2eeVaults = pgTable(
+  'account_e2ee_vaults',
+  {
+    spaceId: text('space_id')
+      .primaryKey()
+      .references(() => pgSpaces.id, { onDelete: 'cascade' }),
+    ownerUserId: text('owner_user_id')
+      .notNull()
+      .references(() => pgUsers.id, { onDelete: 'cascade' }),
+    version: integer('version').notNull().default(1),
+    etag: text('etag').notNull(),
+    envelopeJson: text('envelope_json').notNull(),
+    byteSize: integer('byte_size').notNull(),
+    createdAtMs: bigint('created_at_ms', { mode: 'number' }).notNull(),
+    updatedAtMs: bigint('updated_at_ms', { mode: 'number' }).notNull(),
+  },
+  (t) => [uniqueIndex('account_e2ee_vaults_owner_uq').on(t.ownerUserId)],
+);
+
+export const pgCredentialUnsealAuditLogs = pgTable(
+  'credential_unseal_audit_logs',
+  {
+    id: text('id').primaryKey(),
+    actorUserId: text('actor_user_id')
+      .notNull()
+      .references(() => pgUsers.id, { onDelete: 'cascade' }),
+    deviceId: text('device_id'),
+    credentialId: text('credential_id').notNull(),
+    spaceId: text('space_id'),
+    outcome: text('outcome').notNull(),
+    errorCode: text('error_code'),
+    ip: text('ip'),
+    createdAtMs: bigint('created_at_ms', { mode: 'number' }).notNull(),
+  },
+  (t) => [
+    index('credential_unseal_audit_logs_actor_created_idx').on(t.actorUserId, t.createdAtMs),
+    index('credential_unseal_audit_logs_cred_created_idx').on(t.credentialId, t.createdAtMs),
+  ],
+);
+
+export const pgDeviceCloudShareAuditLogs = pgTable(
+  'device_cloud_share_audit_logs',
+  {
+    id: text('id').primaryKey(),
+    actorUserId: text('actor_user_id')
+      .notNull()
+      .references(() => pgUsers.id, { onDelete: 'cascade' }),
+    spaceId: text('space_id')
+      .notNull()
+      .references(() => pgSpaces.id, { onDelete: 'cascade' }),
+    deviceId: text('device_id').notNull(),
+    machineId: text('machine_id'),
+    enabled: boolean('enabled').notNull(),
+    shareCapabilitiesJson: text('share_capabilities_json').notNull().default('[]'),
+    createdAtMs: bigint('created_at_ms', { mode: 'number' }).notNull(),
+  },
+  (t) => [
+    index('device_cloud_share_audit_logs_actor_created_idx').on(t.actorUserId, t.createdAtMs),
+  ],
+);
+
+export const pgWorkspaceLocations = pgTable(
+  'workspace_locations',
+  {
+    spaceId: text('space_id')
+      .notNull()
+      .references(() => pgSpaces.id, { onDelete: 'cascade' }),
+    workspaceKey: text('workspace_key').notNull(),
+    ownerUserId: text('owner_user_id')
+      .notNull()
+      .references(() => pgUsers.id, { onDelete: 'cascade' }),
+    hostId: text('host_id').notNull(),
+    generation: integer('generation').notNull().default(1),
+    authEpoch: integer('auth_epoch').notNull().default(1),
+    metadataJson: text('metadata_json').notNull().default('{}'),
+    updatedAtMs: bigint('updated_at_ms', { mode: 'number' }).notNull(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.spaceId, t.workspaceKey] }),
+    index('workspace_locations_owner_space_idx').on(t.ownerUserId, t.spaceId),
+  ],
+);
+
+export const pgWorkspaceLocationCasOps = pgTable('workspace_location_cas_ops', {
+  idempotencyKey: text('idempotency_key').primaryKey(),
+  spaceId: text('space_id')
+    .notNull()
+    .references(() => pgSpaces.id, { onDelete: 'cascade' }),
+  workspaceKey: text('workspace_key').notNull(),
+  ownerUserId: text('owner_user_id')
+    .notNull()
+    .references(() => pgUsers.id, { onDelete: 'cascade' }),
+  requestHash: text('request_hash').notNull(),
+  statusCode: integer('status_code').notNull(),
+  responseJson: text('response_json').notNull(),
+  createdAtMs: bigint('created_at_ms', { mode: 'number' }).notNull(),
+});
+
+export const pgSpaceInvitations = pgTable(
+  'space_invitations',
+  {
+    id: text('id').primaryKey(),
+    spaceId: text('space_id')
+      .notNull()
+      .references(() => pgSpaces.id, { onDelete: 'cascade' }),
+    inviterUserId: text('inviter_user_id')
+      .notNull()
+      .references(() => pgUsers.id, { onDelete: 'cascade' }),
+    codeHash: text('code_hash').notNull(),
+    role: text('role').notNull().default('member'),
+    maxUses: integer('max_uses').notNull().default(1),
+    usedCount: integer('used_count').notNull().default(0),
+    expiresAtMs: bigint('expires_at_ms', { mode: 'number' }).notNull(),
+    revokedAtMs: bigint('revoked_at_ms', { mode: 'number' }),
+    createdAtMs: bigint('created_at_ms', { mode: 'number' }).notNull(),
+  },
+  (t) => [
+    uniqueIndex('space_invitations_code_hash_uq').on(t.codeHash),
+    index('space_invitations_space_created_idx').on(t.spaceId, t.createdAtMs),
+  ],
+);
+
+export const pgSpaceWorkspaces = pgTable(
+  'space_workspaces',
+  {
+    spaceId: text('space_id')
+      .notNull()
+      .references(() => pgSpaces.id, { onDelete: 'cascade' }),
+    workspaceId: text('workspace_id').notNull(),
+    title: text('title').notNull(),
+    path: text('path').notNull(),
+    gitRemoteKey: text('git_remote_key'),
+    createdAtMs: bigint('created_at_ms', { mode: 'number' }).notNull(),
+    updatedAtMs: bigint('updated_at_ms', { mode: 'number' }).notNull(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.spaceId, t.workspaceId] }),
+    index('space_workspaces_space_updated_idx').on(t.spaceId, t.updatedAtMs),
   ],
 );

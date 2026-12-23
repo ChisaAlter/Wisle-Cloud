@@ -68,6 +68,7 @@ export interface WisleJwtClaims {
   sub: string;
   sid: string;
   spaceId: string;
+  ae?: number;
   iss: string;
   jti: string;
   iat: number;
@@ -75,15 +76,19 @@ export interface WisleJwtClaims {
 }
 
 export async function signAccessJwt(
-  payload: { userId: string; sessionId: string; spaceId: string },
+  payload: { userId: string; sessionId: string; spaceId: string; authEpoch?: number },
   opts: { secret: string; issuer: string; ttlSec: number },
 ): Promise<string> {
   const key = new TextEncoder().encode(opts.secret);
   const jti = `jwt_${randomBytes(12).toString('hex')}`;
-  return new SignJWT({
+  const claims: Record<string, unknown> = {
     sid: payload.sessionId,
     spaceId: payload.spaceId,
-  })
+  };
+  if (typeof payload.authEpoch === 'number' && Number.isFinite(payload.authEpoch)) {
+    claims.ae = Math.trunc(payload.authEpoch);
+  }
+  return new SignJWT(claims)
     .setProtectedHeader({ alg: 'HS256', typ: 'JWT' })
     .setIssuer(opts.issuer)
     .setSubject(payload.userId)
@@ -115,10 +120,16 @@ export async function verifyAccessJwt(
     throw new Error('Missing required JWT claims');
   }
 
+  const ae =
+    typeof payload.ae === 'number' && Number.isFinite(payload.ae)
+      ? Math.trunc(payload.ae)
+      : undefined;
+
   return {
     sub: payload.sub,
     sid: payload.sid,
     spaceId: payload.spaceId,
+    ...(ae !== undefined ? { ae } : {}),
     iss: payload.iss,
     jti: payload.jti,
     iat: payload.iat,

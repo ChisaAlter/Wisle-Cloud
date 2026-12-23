@@ -1481,11 +1481,10 @@ describe('Wisle-Cloud Wave 3: Billing, External OAuth/OIDC & Portable Session Bu
       );
       const wsBaseline = await wsBaselinePromise;
       expect(Array.isArray(wsBaseline.value.value.items)).toBe(true);
-      expect(wsBaseline.value.value.items[0].workspaceId).toBe(`ws_space_${spaceId}`);
-      expect(wsBaseline.value.value.items[0].path).toBe(`/wisle/spaces/${spaceId}`);
-      expect(Number.isNaN(Date.parse(wsBaseline.value.value.items[0].createdAt))).toBe(false);
-      expect(Number.isNaN(Date.parse(wsBaseline.value.value.items[0].updatedAt))).toBe(false);
-      expect(wsBaseline.value.value.items[0].sessionIds).toContain(dbSessionId);
+      // BUG-09: never synthesize a fake Space-named ghost workspace `ws_space_<spaceId>`
+      expect(
+        wsBaseline.value.value.items.some((w: any) => w.workspaceId === `ws_space_${spaceId}`),
+      ).toBe(false);
       expect(Array.isArray(wsBaseline.value.value.archivedSessionIds)).toBe(true);
       expect(Array.isArray(wsBaseline.value.value.pinnedSessionIds)).toBe(true);
       expect(typeof wsBaseline.value.value.scratchCwd).toBe('string');
@@ -1564,8 +1563,8 @@ describe('Wisle-Cloud Wave 3: Billing, External OAuth/OIDC & Portable Session Bu
       const createdWsId = wsCreateRpc.result.value.workspace.workspaceId as string;
 
       const wsListRpc = await callHarnessRpc('workspace/list', {}, 'rpc_ws_list');
-      expect(wsListRpc.result.value.items).toHaveLength(2);
-      expect(wsListRpc.result.value.items.map((w: any) => w.workspaceId)).toContain(
+      expect(wsListRpc.result.value.items).toHaveLength(1);
+      expect(wsListRpc.result.value.items.map((w: any) => w.workspaceId)).not.toContain(
         `ws_space_${spaceId}`,
       );
       expect(wsListRpc.result.value.items.map((w: any) => w.workspaceId)).toContain(createdWsId);
@@ -1673,13 +1672,30 @@ describe('Wisle-Cloud Wave 3: Billing, External OAuth/OIDC & Portable Session Bu
       expect(presetRes.status).toBe(201);
       const presetSessionId = presetRes.json.data.sessionId as string;
 
-      // Start built-in self-hosted runner and create an unassigned runner session
+      // Start built-in self-hosted runner, create a real workspace, and create a session in it
       const startRes = await apiJson(server.baseUrl, `/api/v1/spaces/${spaceId}/runtime/start`, {
         method: 'POST',
         token,
         body: { mode: 'self_hosted_process' },
       });
       expect(startRes.status).toBe(200);
+
+      const wsCreateRes = await fetch(`${server.baseUrl}/spaces/${spaceId}/api/workspace/create`, {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${token}`,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({
+          type: 'client-request',
+          rpcId: 'rpc_ws_bug7',
+          method: 'workspace/create',
+          payload: { path: '/workspace/bug7-repo', title: 'Bug7 Repo' },
+        }),
+      });
+      expect(wsCreateRes.status).toBe(200);
+      const wsCreateJson = (await wsCreateRes.json()) as any;
+      const realWsId = wsCreateJson.result.value.workspace.workspaceId as string;
 
       const runnerCreateRes = await fetch(`${server.baseUrl}/spaces/${spaceId}/api/session/create`, {
         method: 'POST',
@@ -1691,7 +1707,7 @@ describe('Wisle-Cloud Wave 3: Billing, External OAuth/OIDC & Portable Session Bu
           type: 'client-request',
           rpcId: 'rpc_runner_unassigned',
           method: 'session/create',
-          payload: { title: 'Runner Scratch Session' },
+          payload: { title: 'Runner Workspace Session', workspaceId: realWsId },
         }),
       });
       expect(runnerCreateRes.status).toBe(200);
@@ -1723,16 +1739,17 @@ describe('Wisle-Cloud Wave 3: Billing, External OAuth/OIDC & Portable Session Bu
         JSON.stringify({ type: 'open', streamId: 'st_ws', endpoint: 'workspace/follow', payload: {} }),
       );
       const wsBaseline = await wsBaselinePromise;
-      const defaultWs = wsBaseline.value.value.items.find(
-        (w: any) => w.workspaceId === `ws_space_${spaceId}`,
-      );
-      expect(defaultWs).toBeDefined();
-      expect(defaultWs.path).toBe(`/wisle/spaces/${spaceId}`);
-      expect(defaultWs.title).toBe('Bug7 Cloud Space');
-      expect(Number.isNaN(Date.parse(defaultWs.createdAt))).toBe(false);
-      expect(Number.isNaN(Date.parse(defaultWs.updatedAt))).toBe(false);
-      expect(defaultWs.sessionIds).toContain(presetSessionId);
-      expect(defaultWs.sessionIds).toContain(runnerSessionId);
+      expect(
+        wsBaseline.value.value.items.some((w: any) => w.workspaceId === `ws_space_${spaceId}`),
+      ).toBe(false);
+      const realWs = wsBaseline.value.value.items.find((w: any) => w.workspaceId === realWsId);
+      expect(realWs).toBeDefined();
+      expect(realWs.path).toBe('/workspace/bug7-repo');
+      expect(realWs.title).toBe('Bug7 Repo');
+      expect(Number.isNaN(Date.parse(realWs.createdAt))).toBe(false);
+      expect(Number.isNaN(Date.parse(realWs.updatedAt))).toBe(false);
+      expect(realWs.sessionIds).toContain(runnerSessionId);
+      expect(realWs.sessionIds).not.toContain(presetSessionId);
 
       const ctrlBaselinePromise = nextWsJson(
         muxWs,
@@ -1751,7 +1768,7 @@ describe('Wisle-Cloud Wave 3: Billing, External OAuth/OIDC & Portable Session Bu
       });
       expect(ctrlBaseline.value.value.projections[runnerSessionId]).toBeDefined();
 
-      // Create a 2nd DB session via REST API while WS streams remain open
+      // Create a 2nd DB session assigned to the real workspace via REST API while WS streams remain open
       const liveEventPromise = nextWsJson(
         muxWs,
         (m) =>
@@ -1767,7 +1784,7 @@ describe('Wisle-Cloud Wave 3: Billing, External OAuth/OIDC & Portable Session Bu
           m.type === 'item' &&
           m.streamId === 'st_ws' &&
           m.value?.type === 'upsert' &&
-          m.value?.workspace?.workspaceId === `ws_space_${spaceId}`,
+          m.value?.workspace?.workspaceId === realWsId,
       );
       const liveCtrlDeltaPromise = nextWsJson(
         muxWs,
@@ -1777,7 +1794,7 @@ describe('Wisle-Cloud Wave 3: Billing, External OAuth/OIDC & Portable Session Bu
       const secondRes = await apiJson(server.baseUrl, `/api/v1/spaces/${spaceId}/sessions`, {
         method: 'POST',
         token,
-        body: { title: 'Live Mobile Session Beta' },
+        body: { title: 'Live Mobile Session Beta', workspaceId: realWsId },
       });
       expect(secondRes.status).toBe(201);
       const secondSessionId = secondRes.json.data.sessionId as string;
@@ -1792,9 +1809,9 @@ describe('Wisle-Cloud Wave 3: Billing, External OAuth/OIDC & Portable Session Bu
       expect(liveEvent.value.args[0].projections.kind).toBe('sequenced');
       expect(liveEvent.value.args[0].projections.values.title).toBe('Live Mobile Session Beta');
 
-      expect(liveWsUpsert.value.workspace.sessionIds).toContain(presetSessionId);
       expect(liveWsUpsert.value.workspace.sessionIds).toContain(secondSessionId);
       expect(liveWsUpsert.value.workspace.sessionIds).toContain(runnerSessionId);
+      expect(liveWsUpsert.value.workspace.sessionIds).not.toContain(presetSessionId);
 
       expect(liveCtrlDelta.value.sessionId).toBe(secondSessionId);
       expect(liveCtrlDelta.value.changes).toEqual([
@@ -1802,7 +1819,7 @@ describe('Wisle-Cloud Wave 3: Billing, External OAuth/OIDC & Portable Session Bu
         { key: 'sessionListMetadata', val: { blank: false } },
       ]);
 
-      // HTTP POST /:spaceId/api/workspace/list also merges ws_space_<spaceId> with all sessions
+      // HTTP POST /:spaceId/api/workspace/list returns only real workspaces (never synthetic ws_space_*)
       const wsListRes = await fetch(`${server.baseUrl}/spaces/${spaceId}/api/workspace/list`, {
         method: 'POST',
         headers: {
@@ -1818,12 +1835,13 @@ describe('Wisle-Cloud Wave 3: Billing, External OAuth/OIDC & Portable Session Bu
       });
       expect(wsListRes.status).toBe(200);
       const wsListJson = (await wsListRes.json()) as any;
-      const httpDefaultWs = wsListJson.result.value.items.find(
-        (w: any) => w.workspaceId === `ws_space_${spaceId}`,
-      );
-      expect(httpDefaultWs.sessionIds).toContain(presetSessionId);
-      expect(httpDefaultWs.sessionIds).toContain(secondSessionId);
-      expect(httpDefaultWs.sessionIds).toContain(runnerSessionId);
+      expect(
+        wsListJson.result.value.items.some((w: any) => w.workspaceId === `ws_space_${spaceId}`),
+      ).toBe(false);
+      const httpRealWs = wsListJson.result.value.items.find((w: any) => w.workspaceId === realWsId);
+      expect(httpRealWs.sessionIds).toContain(secondSessionId);
+      expect(httpRealWs.sessionIds).toContain(runnerSessionId);
+      expect(httpRealWs.sessionIds).not.toContain(presetSessionId);
 
       muxWs.close();
     });

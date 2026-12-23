@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { and, desc, eq, isNull, lt, or } from 'drizzle-orm';
 import type { WisleCloudConfig } from '../../config.js';
 import type { SqliteDb } from '../../db/index.js';
-import { credentials } from '../../db/schema.js';
+import { credentials, credentialUnsealAuditLogs, devices, users } from '../../db/schema.js';
 import { AppError } from '../../shared/errors.js';
 import {
   assertSafeOutboundUrl,
@@ -14,20 +14,31 @@ import {
 } from '../../shared/outbound-http.js';
 import type { SubscriptionService } from '../billing/subscription-service.js';
 import { IdentityService, newId } from '../identity/service.js';
+import type { CredentialRevokedEventPayload } from '../live-share/types.js';
 import {
+  DEFAULT_CREDENTIAL_KEY_VERSION,
   decryptCredentialPayload,
-  encryptCredentialPayload,
+  encryptCredentialEnvelope,
   maskSecretPreview,
+  type EncryptedBlob,
 } from './crypto.js';
 
 export const OAUTH_BROKER_SAFETY_WINDOW_MS = 5 * 60 * 1000; // > 5 min prevents pi-ai client-side race refresh
+export const DEFAULT_OAUTH_MINT_MIN_TTL_SEC = 360;
+export const DEFAULT_UNSEAL_TTL_SEC = 900;
+export const MAX_CREDENTIAL_ENV_KEYS = 32;
+export const CREDENTIAL_ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
+
 const DEFAULT_LEASE_TTL_MS = 15_000;
 const DEFAULT_WAIT_TIMEOUT_MS = 10_000;
+const DEFAULT_UNSEAL_RATE_LIMIT_WINDOW_MS = 60_000;
+const DEFAULT_UNSEAL_RATE_LIMIT_MAX = 60;
 
 export type CredentialScope = 'personal' | 'space';
 export type CredentialAuthKind = 'api_key' | 'oauth';
+export type CredentialStatus = 'active' | 'reauth_required' | 'revoked';
 
-const POSIX_ENV_REF_RE = /^[A-Z_][A-Z0-9_]*$/;
+const POSIX_ENV_REF_RE = CREDENTIAL_ENV_KEY_RE;
 
 const PROVIDER_ENV_REFS: Readonly<Record<string, readonly string[]>> = {
   deepseek: ['DEEPSEEK_API_KEY'],
@@ -75,8 +86,9 @@ function parseCredentialRecordKey(rawKey: string | undefined): { scope: string |
 }
 
 export interface ApiKeySecretPayload {
-  apiKey: string;
+  apiKey?: string;
   baseUrl?: string;
+  env?: Record<string, string>;
   extraEnv?: Record<string, string>;
 }
 
@@ -104,11 +116,38 @@ export interface CredentialPublicMeta {
   authKind: CredentialAuthKind;
   label: string;
   maskedPreview: string;
-  status: 'active' | 'reauth_required';
+  envKeys: string[];
+  keyVersion: number;
+  status: CredentialStatus;
   expiresAtMs: number | null;
   refreshVersion: number;
   createdAtMs: number;
   updatedAtMs: number;
+}
+
+export interface UnsealedCredentialResult {
+  id: string;
+  credentialId: string;
+  provider: string;
+  scope: CredentialScope;
+  spaceId: string | null;
+  maskedPreview: string;
+  envKeys: string[];
+  keyVersion: number;
+  ttlSec: number;
+  expiresAtMs: number;
+  secret: {
+    apiKey?: string;
+    env?: Record<string, string>;
+    baseUrl?: string;
+  };
+}
+
+export type CredentialRevokedListener = (event: CredentialRevokedEventPayload) => void;
+
+export interface UnsealRateLimitOptions {
+  windowMs: number;
+  maxRequests: number;
 }
 
 export interface OAuthRefreshInput {
@@ -152,6 +191,123 @@ export interface ModelRouteResolution {
   fallbackBlocked: boolean;
 }
 
+export function normalizeAndValidateEnvKeys(
+  rawKeys: readonly string[] | undefined,
+  fieldName = 'envKeys',
+): string[] {
+  if (!rawKeys || rawKeys.length === 0) return [];
+  const seen = new Set<string>();
+  for (const key of rawKeys) {
+    if (typeof key !== 'string' || !CREDENTIAL_ENV_KEY_RE.test(key)) {
+      throw new AppError({
+        code: 'VALIDATION_ERROR',
+        status: 400,
+        message: `${fieldName} contains an invalid environment variable name`,
+      });
+    }
+    seen.add(key);
+    if (seen.size > MAX_CREDENTIAL_ENV_KEYS) {
+      throw new AppError({
+        code: 'VALIDATION_ERROR',
+        status: 400,
+        message: `${fieldName} cannot exceed ${MAX_CREDENTIAL_ENV_KEYS} unique keys`,
+      });
+    }
+  }
+  return Array.from(seen);
+}
+
+function parseStoredEnvKeys(rawJson: string | null | undefined): string[] {
+  if (!rawJson) return [];
+  try {
+    const parsed = JSON.parse(rawJson);
+    if (!Array.isArray(parsed)) return [];
+    const seen = new Set<string>();
+    for (const item of parsed) {
+      if (typeof item === 'string' && CREDENTIAL_ENV_KEY_RE.test(item)) {
+        seen.add(item);
+        if (seen.size >= MAX_CREDENTIAL_ENV_KEYS) break;
+      }
+    }
+    return Array.from(seen);
+  } catch {
+    return [];
+  }
+}
+
+function normalizeSecretEnvMap(
+  env: Record<string, string> | undefined,
+  extraEnv: Record<string, string> | undefined,
+): Record<string, string> | undefined {
+  const merged: Record<string, string> = {};
+  const entries: Array<[string, unknown]> = [];
+  if (extraEnv && typeof extraEnv === 'object' && !Array.isArray(extraEnv)) {
+    entries.push(...Object.entries(extraEnv));
+  }
+  if (env && typeof env === 'object' && !Array.isArray(env)) {
+    entries.push(...Object.entries(env));
+  }
+  if (entries.length === 0) return undefined;
+
+  for (const [k, v] of entries) {
+    if (!CREDENTIAL_ENV_KEY_RE.test(k)) {
+      throw new AppError({
+        code: 'VALIDATION_ERROR',
+        status: 400,
+        message: `secret.env contains an invalid environment variable name`,
+      });
+    }
+    if (typeof v !== 'string') {
+      throw new AppError({
+        code: 'VALIDATION_ERROR',
+        status: 400,
+        message: `secret.env values must be strings`,
+      });
+    }
+    merged[k] = v;
+  }
+  const keys = Object.keys(merged);
+  if (keys.length > MAX_CREDENTIAL_ENV_KEYS) {
+    throw new AppError({
+      code: 'VALIDATION_ERROR',
+      status: 400,
+      message: `secret.env cannot exceed ${MAX_CREDENTIAL_ENV_KEYS} keys`,
+    });
+  }
+  return keys.length > 0 ? merged : undefined;
+}
+
+function extractMergedEnvFromDecrypted(secret: ApiKeySecretPayload): Record<string, string> | undefined {
+  const merged: Record<string, string> = {};
+  if (secret.extraEnv && typeof secret.extraEnv === 'object' && !Array.isArray(secret.extraEnv)) {
+    for (const [k, v] of Object.entries(secret.extraEnv)) {
+      if (typeof v === 'string' && CREDENTIAL_ENV_KEY_RE.test(k)) {
+        merged[k] = v;
+      }
+    }
+  }
+  if (secret.env && typeof secret.env === 'object' && !Array.isArray(secret.env)) {
+    for (const [k, v] of Object.entries(secret.env)) {
+      if (typeof v === 'string' && CREDENTIAL_ENV_KEY_RE.test(k)) {
+        merged[k] = v;
+      }
+    }
+  }
+  return Object.keys(merged).length > 0 ? merged : undefined;
+}
+
+function rowToEncryptedBlob(row: typeof credentials.$inferSelect): EncryptedBlob {
+  return {
+    ciphertext: row.ciphertext,
+    iv: row.iv,
+    authTag: row.authTag,
+    dekWrapped: row.dekWrapped,
+    dekIv: row.dekIv,
+    dekAuthTag: row.dekAuthTag,
+    keyVersion: row.keyVersion,
+  };
+}
+
 function toPublicMeta(row: typeof credentials.$inferSelect): CredentialPublicMeta {
   return {
     id: row.id,
@@ -163,7 +319,9 @@ function toPublicMeta(row: typeof credentials.$inferSelect): CredentialPublicMet
     authKind: row.authKind as CredentialAuthKind,
     label: row.label,
     maskedPreview: row.maskedPreview,
-    status: row.status as 'active' | 'reauth_required',
+    envKeys: parseStoredEnvKeys(row.envKeysJson),
+    keyVersion: row.keyVersion ?? DEFAULT_CREDENTIAL_KEY_VERSION,
+    status: row.status as CredentialStatus,
     expiresAtMs: row.expiresAtMs,
     refreshVersion: row.refreshVersion,
     createdAtMs: row.createdAtMs,
@@ -182,9 +340,12 @@ function matchesModelPattern(pattern: string, model: string): boolean {
 export class CredentialsService {
   private readonly leaseEvents = new EventEmitter();
   private readonly outboundPolicy: OutboundHttpPolicy;
+  private readonly unsealRateBuckets = new Map<string, number[]>();
+  private readonly unsealRateLimit: UnsealRateLimitOptions;
   private oauthRefresher: UpstreamOAuthRefresher;
   private upstreamRevoker?: UpstreamCredentialRevoker;
   private subscriptionService?: SubscriptionService;
+  private onCredentialRevoked?: CredentialRevokedListener;
 
   constructor(
     private readonly config: WisleCloudConfig,
@@ -195,10 +356,23 @@ export class CredentialsService {
       upstreamRevoker?: UpstreamCredentialRevoker;
       subscriptionService?: SubscriptionService;
       outboundPolicy?: Partial<OutboundHttpPolicy>;
+      onCredentialRevoked?: CredentialRevokedListener;
+      unsealRateLimit?: Partial<UnsealRateLimitOptions>;
     } = {},
   ) {
     this.leaseEvents.setMaxListeners(100);
     this.subscriptionService = deps.subscriptionService;
+    this.onCredentialRevoked = deps.onCredentialRevoked;
+    this.unsealRateLimit = {
+      windowMs:
+        deps.unsealRateLimit?.windowMs && deps.unsealRateLimit.windowMs > 0
+          ? deps.unsealRateLimit.windowMs
+          : DEFAULT_UNSEAL_RATE_LIMIT_WINDOW_MS,
+      maxRequests:
+        deps.unsealRateLimit?.maxRequests && deps.unsealRateLimit.maxRequests > 0
+          ? deps.unsealRateLimit.maxRequests
+          : DEFAULT_UNSEAL_RATE_LIMIT_MAX,
+    };
     this.outboundPolicy = createOutboundPolicyFromConfig(config, deps.outboundPolicy);
     this.oauthRefresher =
       deps.oauthRefresher ??
@@ -333,6 +507,76 @@ export class CredentialsService {
     this.upstreamRevoker = revoker;
   }
 
+  setOnCredentialRevoked(listener: CredentialRevokedListener | undefined): void {
+    this.onCredentialRevoked = listener;
+  }
+
+  private emitCredentialRevoked(row: typeof credentials.$inferSelect): void {
+    if (!this.onCredentialRevoked) return;
+    try {
+      this.onCredentialRevoked({
+        type: 'credential.revoked',
+        credentialId: row.id,
+        id: row.id,
+        ownerUserId: row.ownerUserId,
+        spaceId: row.spaceId,
+      });
+    } catch {
+      // Best-effort broadcast hook; never fail mutation after DB commit
+    }
+  }
+
+  private recordUnsealAudit(input: {
+    actorUserId: string;
+    deviceId?: string | null;
+    credentialId: string;
+    spaceId?: string | null;
+    outcome: 'ok' | 'denied';
+    errorCode?: string | null;
+    ip?: string | null;
+    createdAtMs?: number;
+  }): void {
+    try {
+      this.db
+        .insert(credentialUnsealAuditLogs)
+        .values({
+          id: newId('cua'),
+          actorUserId: input.actorUserId,
+          deviceId: input.deviceId ?? null,
+          credentialId: input.credentialId,
+          spaceId: input.spaceId ?? null,
+          outcome: input.outcome,
+          errorCode: input.errorCode ?? null,
+          ip: input.ip ?? null,
+          createdAtMs: input.createdAtMs ?? Date.now(),
+        })
+        .run();
+    } catch {
+      // Avoid masking auth errors if actorUserId does not exist in users FK table
+    }
+  }
+
+  private consumeUnsealRateLimit(actorUserId: string, deviceId: string | null, nowMs: number): boolean {
+    const key = `${actorUserId}:${deviceId ?? '__no_device__'}`;
+    const cutoff = nowMs - this.unsealRateLimit.windowMs;
+    const bucket = this.unsealRateBuckets.get(key) ?? [];
+    const active = bucket.filter((ts) => ts > cutoff);
+    if (active.length >= this.unsealRateLimit.maxRequests) {
+      this.unsealRateBuckets.set(key, active);
+      return false;
+    }
+    active.push(nowMs);
+    this.unsealRateBuckets.set(key, active);
+    if (this.unsealRateBuckets.size > 4096) {
+      for (const [bucketKey, timestamps] of this.unsealRateBuckets.entries()) {
+        if (timestamps.length === 0 || (timestamps[timestamps.length - 1] ?? 0) <= cutoff) {
+          this.unsealRateBuckets.delete(bucketKey);
+        }
+      }
+    }
+    return true;
+  }
+
   upsertCredential(
     actorUserId: string,
     input: {
@@ -343,12 +587,16 @@ export class CredentialsService {
       modelPattern?: string;
       authKind: CredentialAuthKind;
       label: string;
+      envKeys?: string[];
       secret: ApiKeySecretPayload | OAuthSecretPayload;
     },
   ): CredentialPublicMeta {
     const provider = input.provider.trim().toLowerCase();
     const modelPattern = (input.modelPattern || '*').trim();
     const spaceId = input.scope === 'space' ? (input.spaceId ?? null) : null;
+
+    let normalizedSecret: ApiKeySecretPayload | OAuthSecretPayload = input.secret;
+    let derivedEnvKeys: string[] = [];
 
     if (input.authKind === 'oauth') {
       const oauthSecret = input.secret as OAuthSecretPayload;
@@ -358,6 +606,35 @@ export class CredentialsService {
       if (oauthSecret.serverUrl) {
         assertSafeOutboundUrl(oauthSecret.serverUrl, 'secret.serverUrl', this.outboundPolicy);
       }
+      derivedEnvKeys = normalizeAndValidateEnvKeys(input.envKeys, 'envKeys');
+    } else {
+      const apiKeySecret = input.secret as ApiKeySecretPayload;
+      const cleanApiKey =
+        typeof apiKeySecret.apiKey === 'string' && apiKeySecret.apiKey.length > 0
+          ? apiKeySecret.apiKey
+          : undefined;
+      const cleanBaseUrl =
+        typeof apiKeySecret.baseUrl === 'string' && apiKeySecret.baseUrl.trim().length > 0
+          ? apiKeySecret.baseUrl.trim()
+          : undefined;
+      const mergedEnv = normalizeSecretEnvMap(apiKeySecret.env, apiKeySecret.extraEnv);
+      if (!cleanApiKey && !mergedEnv) {
+        throw new AppError({
+          code: 'VALIDATION_ERROR',
+          status: 400,
+          message: 'api_key credential requires secret.apiKey or non-empty secret.env',
+        });
+      }
+      const explicitEnvKeys = normalizeAndValidateEnvKeys(input.envKeys, 'envKeys');
+      derivedEnvKeys = normalizeAndValidateEnvKeys(
+        [...explicitEnvKeys, ...(mergedEnv ? Object.keys(mergedEnv) : [])],
+        'envKeys',
+      );
+      normalizedSecret = {
+        ...(cleanApiKey ? { apiKey: cleanApiKey } : {}),
+        ...(cleanBaseUrl ? { baseUrl: cleanBaseUrl } : {}),
+        ...(mergedEnv ? { env: mergedEnv } : {}),
+      };
     }
 
     let spaceExecutionOwnerId: string | null = null;
@@ -394,19 +671,33 @@ export class CredentialsService {
     }
 
     const ownerUserId = existing ? existing.ownerUserId : actorUserId;
-    const maskedPreview =
-      input.authKind === 'api_key'
-        ? maskSecretPreview((input.secret as ApiKeySecretPayload).apiKey)
-        : maskSecretPreview((input.secret as OAuthSecretPayload).accessToken);
+    let maskedPreview = '***';
+    if (input.authKind === 'api_key') {
+      const apiSecret = normalizedSecret as ApiKeySecretPayload;
+      if (apiSecret.apiKey) {
+        maskedPreview = maskSecretPreview(apiSecret.apiKey);
+      } else if (apiSecret.env) {
+        const firstValue = Object.values(apiSecret.env).find((val) => val.trim().length > 0);
+        maskedPreview = firstValue ? maskSecretPreview(firstValue) : '***';
+      }
+    } else {
+      maskedPreview = maskSecretPreview((normalizedSecret as OAuthSecretPayload).accessToken);
+    }
     const expiresAtMs =
-      input.authKind === 'oauth' ? (input.secret as OAuthSecretPayload).expiresAtMs : null;
+      input.authKind === 'oauth' ? (normalizedSecret as OAuthSecretPayload).expiresAtMs : null;
 
-    const blob = encryptCredentialPayload(this.config.credentialsMasterKey, input.secret, {
-      credentialId: id,
-      scope: input.scope,
-      ownerUserId,
-      spaceId,
-    });
+    const blob = encryptCredentialEnvelope(
+      this.config.credentialsMasterKey,
+      normalizedSecret,
+      {
+        credentialId: id,
+        scope: input.scope,
+        ownerUserId,
+        spaceId,
+      },
+      DEFAULT_CREDENTIAL_KEY_VERSION,
+    );
+    const envKeysJson = JSON.stringify(derivedEnvKeys);
 
     if (existing) {
       this.db
@@ -420,6 +711,11 @@ export class CredentialsService {
           ciphertext: blob.ciphertext,
           iv: blob.iv,
           authTag: blob.authTag,
+          envKeysJson,
+          dekWrapped: blob.dekWrapped,
+          dekIv: blob.dekIv,
+          dekAuthTag: blob.dekAuthTag,
+          keyVersion: blob.keyVersion,
           status: 'active',
           expiresAtMs,
           refreshVersion: existing.refreshVersion + 1,
@@ -445,6 +741,11 @@ export class CredentialsService {
           ciphertext: blob.ciphertext,
           iv: blob.iv,
           authTag: blob.authTag,
+          envKeysJson,
+          dekWrapped: blob.dekWrapped,
+          dekIv: blob.dekIv,
+          dekAuthTag: blob.dekAuthTag,
+          keyVersion: blob.keyVersion,
           status: 'active',
           expiresAtMs,
           refreshVersion: 1,
@@ -457,6 +758,56 @@ export class CredentialsService {
     }
 
     return toPublicMeta(this.db.select().from(credentials).where(eq(credentials.id, id)).get()!);
+  }
+
+  updateCredentialMeta(
+    actorUserId: string,
+    credentialId: string,
+    patch: {
+      label?: string;
+      modelPattern?: string;
+      envKeys?: string[];
+    },
+  ): CredentialPublicMeta {
+    const row = this.db.select().from(credentials).where(eq(credentials.id, credentialId)).get();
+    if (!row) {
+      throw new AppError({
+        code: 'CREDENTIAL_NOT_FOUND',
+        status: 404,
+        message: `Credential ${credentialId} not found`,
+      });
+    }
+    this.assertCanManageCredential(actorUserId, row);
+    if (row.status === 'revoked') {
+      throw new AppError({
+        code: 'CREDENTIAL_REVOKED',
+        status: 403,
+        message: `Credential ${credentialId} has been revoked`,
+      });
+    }
+
+    const nextLabel = patch.label !== undefined ? patch.label.trim() : row.label;
+    const nextModelPattern =
+      patch.modelPattern !== undefined ? patch.modelPattern.trim() : row.modelPattern;
+    const nextEnvKeysJson =
+      patch.envKeys !== undefined
+        ? JSON.stringify(normalizeAndValidateEnvKeys(patch.envKeys, 'envKeys'))
+        : row.envKeysJson;
+
+    this.db
+      .update(credentials)
+      .set({
+        label: nextLabel,
+        modelPattern: nextModelPattern,
+        envKeysJson: nextEnvKeysJson,
+        updatedAtMs: Date.now(),
+      })
+      .where(eq(credentials.id, credentialId))
+      .run();
+
+    return toPublicMeta(
+      this.db.select().from(credentials).where(eq(credentials.id, credentialId)).get()!,
+    );
   }
 
   private assertCanReadCredentialMeta(
@@ -584,7 +935,7 @@ export class CredentialsService {
     if (options.revokeUpstream && this.upstreamRevoker) {
       const secret = decryptCredentialPayload<ApiKeySecretPayload | OAuthSecretPayload>(
         this.config.credentialsMasterKey,
-        { ciphertext: row.ciphertext, iv: row.iv, authTag: row.authTag },
+        rowToEncryptedBlob(row),
         {
           credentialId: row.id,
           scope: row.scope,
@@ -603,7 +954,255 @@ export class CredentialsService {
 
     // Physical deletion removes ciphertext immediately.
     this.db.delete(credentials).where(eq(credentials.id, credentialId)).run();
+    this.emitCredentialRevoked(row);
     return { deleted: true, upstreamRevoked };
+  }
+
+  revokeCredential(actorUserId: string, credentialId: string): CredentialPublicMeta {
+    const row = this.db.select().from(credentials).where(eq(credentials.id, credentialId)).get();
+    if (!row) {
+      throw new AppError({
+        code: 'CREDENTIAL_NOT_FOUND',
+        status: 404,
+        message: `Credential ${credentialId} not found`,
+      });
+    }
+    this.assertCanManageCredential(actorUserId, row);
+
+    this.db
+      .update(credentials)
+      .set({
+        status: 'revoked',
+        refreshLeaseOwner: null,
+        refreshLeaseUntilMs: null,
+        updatedAtMs: Date.now(),
+      })
+      .where(eq(credentials.id, credentialId))
+      .run();
+
+    const updated = this.db.select().from(credentials).where(eq(credentials.id, credentialId)).get()!;
+    this.emitCredentialRevoked(updated);
+    return toPublicMeta(updated);
+  }
+
+  /**
+   * Dedicated, audited, rate-limited Mode A unseal for static `api_key` credentials.
+   * Strictly separate from `GET /api/v1/credentials` metadata listing.
+   */
+  unsealCredential(
+    actorUserId: string,
+    credentialId: string,
+    options: {
+      spaceId?: string | null;
+      deviceId?: string | null;
+      authEpoch?: number;
+      ip?: string | null;
+    } = {},
+  ): UnsealedCredentialResult {
+    const requestedSpaceId = options.spaceId ?? null;
+    const requestedDeviceId = options.deviceId ?? null;
+    const ip = options.ip ?? null;
+    const nowMs = Date.now();
+
+    const deny = (err: AppError, spaceIdOverride?: string | null): never => {
+      this.recordUnsealAudit({
+        actorUserId,
+        deviceId: requestedDeviceId,
+        credentialId,
+        spaceId: spaceIdOverride !== undefined ? spaceIdOverride : requestedSpaceId,
+        outcome: 'denied',
+        errorCode: err.code,
+        ip,
+        createdAtMs: nowMs,
+      });
+      throw err;
+    };
+
+    // 1. Enforce fresh authEpoch against users.auth_epoch in DB.
+    const userRow = this.db.select().from(users).where(eq(users.id, actorUserId)).get();
+    if (!userRow) {
+      throw new AppError({
+        code: 'UNAUTHORIZED',
+        status: 401,
+        message: 'Authenticated user does not exist',
+      });
+    }
+    const currentUserAuthEpoch = userRow.authEpoch ?? 1;
+    if (
+      typeof options.authEpoch !== 'number' ||
+      !Number.isInteger(options.authEpoch) ||
+      options.authEpoch < currentUserAuthEpoch
+    ) {
+      deny(
+        new AppError({
+          code: 'AUTH_EPOCH_STALE',
+          status: 401,
+          message: 'Authentication epoch is missing or stale; re-authentication is required',
+          details: {
+            currentAuthEpoch: currentUserAuthEpoch,
+            tokenAuthEpoch: options.authEpoch ?? null,
+          },
+        }),
+      );
+    }
+
+    // 2. Enforce per-user / per-device sliding-window rate limit.
+    if (!this.consumeUnsealRateLimit(actorUserId, requestedDeviceId, nowMs)) {
+      deny(
+        new AppError({
+          code: 'RATE_LIMITED',
+          status: 429,
+          message: 'Credential unseal rate limit exceeded',
+          retryable: true,
+        }),
+      );
+    }
+
+    // 3. Verify optional deviceId exists, belongs to actorUserId, and is not revoked.
+    if (requestedDeviceId) {
+      const deviceRow = this.db.select().from(devices).where(eq(devices.id, requestedDeviceId)).get();
+      if (!deviceRow || deviceRow.ownerUserId !== actorUserId) {
+        deny(
+          new AppError({
+            code: 'CREDENTIAL_UNSEAL_DENIED',
+            status: 403,
+            message: 'Device is not authorized to unseal credentials for this account',
+          }),
+        );
+      }
+      if (deviceRow!.revokedAtMs !== null) {
+        deny(
+          new AppError({
+            code: 'DEVICE_REVOKED',
+            status: 403,
+            message: 'Revoked device cannot unseal credentials',
+          }),
+        );
+      }
+    }
+
+    // 4. Verify credential exists, caller has access, is not revoked, and is static api_key.
+    const row = this.db.select().from(credentials).where(eq(credentials.id, credentialId)).get();
+    if (!row) {
+      deny(
+        new AppError({
+          code: 'CREDENTIAL_NOT_FOUND',
+          status: 404,
+          message: `Credential ${credentialId} not found`,
+        }),
+      );
+    }
+
+    const effectiveSpaceId = row!.spaceId ?? requestedSpaceId;
+    try {
+      this.assertCanMintCredentialToken(actorUserId, row!);
+    } catch (err) {
+      if (err instanceof AppError) {
+        deny(err, effectiveSpaceId);
+      }
+      throw err;
+    }
+
+    if (row!.scope === 'space' && requestedSpaceId && row!.spaceId !== requestedSpaceId) {
+      deny(
+        new AppError({
+          code: 'RBAC_SPACE_ACCESS_DENIED',
+          status: 403,
+          message: 'Credential does not belong to the requested space',
+        }),
+        requestedSpaceId,
+      );
+    }
+
+    if (row!.status === 'revoked' || row!.status !== 'active') {
+      deny(
+        new AppError({
+          code: 'CREDENTIAL_REVOKED',
+          status: 403,
+          message: `Credential ${credentialId} is revoked or inactive`,
+        }),
+        effectiveSpaceId,
+      );
+    }
+
+    if (row!.authKind !== 'api_key') {
+      deny(
+        new AppError({
+          code: 'CREDENTIAL_NOT_UNSEALABLE',
+          status: 403,
+          message: 'Only static api_key credentials can be unsealed',
+        }),
+        effectiveSpaceId,
+      );
+    }
+
+    // 5. Decrypt secret via Mode A envelope (or legacy fallback) and strip any OAuth fields.
+    let decrypted: ApiKeySecretPayload;
+    try {
+      decrypted = decryptCredentialPayload<ApiKeySecretPayload>(
+        this.config.credentialsMasterKey,
+        rowToEncryptedBlob(row!),
+        {
+          credentialId: row!.id,
+          scope: row!.scope,
+          ownerUserId: row!.ownerUserId,
+          spaceId: row!.spaceId,
+        },
+      );
+    } catch (err) {
+      if (err instanceof AppError) {
+        deny(err, effectiveSpaceId);
+      }
+      throw err;
+    }
+
+    const cleanApiKey =
+      typeof decrypted.apiKey === 'string' && decrypted.apiKey.length > 0
+        ? decrypted.apiKey
+        : undefined;
+    const cleanEnv = extractMergedEnvFromDecrypted(decrypted);
+    const cleanBaseUrl =
+      typeof decrypted.baseUrl === 'string' && decrypted.baseUrl.length > 0
+        ? decrypted.baseUrl
+        : undefined;
+
+    const storedEnvKeys = parseStoredEnvKeys(row!.envKeysJson);
+    const envKeys = normalizeAndValidateEnvKeys(
+      [...storedEnvKeys, ...(cleanEnv ? Object.keys(cleanEnv) : [])],
+      'envKeys',
+    );
+
+    const ttlSec = DEFAULT_UNSEAL_TTL_SEC;
+    const expiresAtMs = nowMs + ttlSec * 1000;
+
+    this.recordUnsealAudit({
+      actorUserId,
+      deviceId: requestedDeviceId,
+      credentialId: row!.id,
+      spaceId: effectiveSpaceId,
+      outcome: 'ok',
+      errorCode: null,
+      ip,
+      createdAtMs: nowMs,
+    });
+
+    return {
+      id: row!.id,
+      credentialId: row!.id,
+      provider: row!.provider,
+      scope: row!.scope as CredentialScope,
+      spaceId: row!.spaceId,
+      maskedPreview: row!.maskedPreview,
+      envKeys,
+      keyVersion: row!.keyVersion ?? DEFAULT_CREDENTIAL_KEY_VERSION,
+      ttlSec,
+      expiresAtMs,
+      secret: {
+        ...(cleanApiKey ? { apiKey: cleanApiKey } : {}),
+        ...(cleanEnv ? { env: cleanEnv } : {}),
+        ...(cleanBaseUrl ? { baseUrl: cleanBaseUrl } : {}),
+      },
+    };
   }
 
   private waitForLeaseChange(credentialId: string, maxWaitMs: number): Promise<void> {
@@ -645,7 +1244,10 @@ export class CredentialsService {
     expiresInSec: number;
     refreshed: boolean;
   }> {
-    const minTtlMs = Math.max(OAUTH_BROKER_SAFETY_WINDOW_MS, (options.minTtlSec ?? 300) * 1000);
+    const minTtlMs = Math.max(
+      OAUTH_BROKER_SAFETY_WINDOW_MS,
+      (options.minTtlSec ?? DEFAULT_OAUTH_MINT_MIN_TTL_SEC) * 1000,
+    );
     const waitTimeoutMs = options.waitTimeoutMs ?? DEFAULT_WAIT_TIMEOUT_MS;
     const leaseTtlMs = options.leaseTtlMs ?? DEFAULT_LEASE_TTL_MS;
     const deadlineMs = Date.now() + waitTimeoutMs;
@@ -668,6 +1270,13 @@ export class CredentialsService {
           message: 'Access token broker only applies to OAuth credentials',
         });
       }
+      if (row.status === 'revoked') {
+        throw new AppError({
+          code: 'CREDENTIAL_REVOKED',
+          status: 403,
+          message: `Credential ${credentialId} has been revoked`,
+        });
+      }
       if (row.status === 'reauth_required') {
         throw new AppError({
           code: 'CREDENTIAL_REAUTH_REQUIRED',
@@ -678,7 +1287,7 @@ export class CredentialsService {
 
       const secret = decryptCredentialPayload<OAuthSecretPayload>(
         this.config.credentialsMasterKey,
-        { ciphertext: row.ciphertext, iv: row.iv, authTag: row.authTag },
+        rowToEncryptedBlob(row),
         {
           credentialId: row.id,
           scope: row.scope,
@@ -739,12 +1348,17 @@ export class CredentialsService {
             refreshToken: refreshed.refreshToken,
             expiresAtMs: refreshed.expiresAtMs,
           };
-          const nextBlob = encryptCredentialPayload(this.config.credentialsMasterKey, nextPayload, {
-            credentialId: row.id,
-            scope: row.scope,
-            ownerUserId: row.ownerUserId,
-            spaceId: row.spaceId,
-          });
+          const nextBlob = encryptCredentialEnvelope(
+            this.config.credentialsMasterKey,
+            nextPayload,
+            {
+              credentialId: row.id,
+              scope: row.scope,
+              ownerUserId: row.ownerUserId,
+              spaceId: row.spaceId,
+            },
+            DEFAULT_CREDENTIAL_KEY_VERSION,
+          );
           const commitMs = Date.now();
           this.db
             .update(credentials)
@@ -753,6 +1367,10 @@ export class CredentialsService {
               ciphertext: nextBlob.ciphertext,
               iv: nextBlob.iv,
               authTag: nextBlob.authTag,
+              dekWrapped: nextBlob.dekWrapped,
+              dekIv: nextBlob.dekIv,
+              dekAuthTag: nextBlob.dekAuthTag,
+              keyVersion: nextBlob.keyVersion,
               status: 'active',
               expiresAtMs: nextPayload.expiresAtMs,
               refreshVersion: observedVersion + 1,
@@ -946,7 +1564,7 @@ export class CredentialsService {
     this.assertCanMintCredentialToken(actorUserId, row);
     return decryptCredentialPayload<ApiKeySecretPayload>(
       this.config.credentialsMasterKey,
-      { ciphertext: row.ciphertext, iv: row.iv, authTag: row.authTag },
+      rowToEncryptedBlob(row),
       {
         credentialId: row.id,
         scope: row.scope,
@@ -976,9 +1594,10 @@ export class CredentialsService {
         for (const row of orderedRows) {
           if (row.authKind !== 'api_key') continue;
           const secret = this.decryptApiKeyRow(actorUserId, row);
-          const extraValue = secret.extraEnv?.[ref];
-          if (typeof extraValue === 'string' && extraValue.length > 0) {
-            return { ok: true, hit: true, value: extraValue, source: 'cloud-sync' };
+          const mergedEnv = extractMergedEnvFromDecrypted(secret);
+          const envValue = mergedEnv?.[ref];
+          if (typeof envValue === 'string' && envValue.length > 0) {
+            return { ok: true, hit: true, value: envValue, source: 'cloud-sync' };
           }
           if (providerMatchesEnvRef(row.provider, ref) && secret.apiKey) {
             return { ok: true, hit: true, value: secret.apiKey, source: 'cloud-sync' };
@@ -993,7 +1612,10 @@ export class CredentialsService {
           return { ok: true, hit: false };
         }
         const matched = orderedRows.find(
-          (row) => row.authKind === 'api_key' && providerMatchesEnvRef(row.provider, ref),
+          (row) =>
+            row.authKind === 'api_key' &&
+            (parseStoredEnvKeys(row.envKeysJson).includes(ref) ||
+              providerMatchesEnvRef(row.provider, ref)),
         );
         if (!matched) {
           return { ok: true, hit: false };
@@ -1018,7 +1640,10 @@ export class CredentialsService {
           (row) =>
             ((!parsed.scope || parsed.scope === 'llm-pi-ai') &&
               row.provider.trim().toLowerCase() === idLower) ||
-            row.id === parsed.id,
+            row.id === parsed.id ||
+            (row.authKind === 'api_key' &&
+              (!parsed.scope || parsed.scope === 'env' || parsed.scope === 'mcp') &&
+              parseStoredEnvKeys(row.envKeysJson).includes(parsed.id)),
         );
         for (const row of candidates) {
           if (row.authKind === 'oauth') {
@@ -1046,7 +1671,8 @@ export class CredentialsService {
           }
           if (row.authKind === 'api_key') {
             const secret = this.decryptApiKeyRow(actorUserId, row);
-            if (secret.apiKey || secret.extraEnv) {
+            const mergedEnv = extractMergedEnvFromDecrypted(secret);
+            if (secret.apiKey || mergedEnv) {
               return {
                 ok: true,
                 hit: true,
@@ -1054,7 +1680,7 @@ export class CredentialsService {
                 record: {
                   kind: 'api-key',
                   ...(secret.apiKey ? { key: secret.apiKey } : {}),
-                  ...(secret.extraEnv ? { env: { ...secret.extraEnv } } : {}),
+                  ...(mergedEnv ? { env: { ...mergedEnv } } : {}),
                 },
               };
             }

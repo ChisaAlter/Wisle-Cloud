@@ -1,8 +1,8 @@
 import { EventEmitter } from 'node:events';
-import { and, asc, eq, gt, ne } from 'drizzle-orm';
+import { and, asc, desc, eq, gt, ne } from 'drizzle-orm';
 import type { WisleCloudConfig } from '../../config.js';
 import type { SqliteDb } from '../../db/index.js';
-import { spaceSessionEvents, spaceSessions } from '../../db/schema.js';
+import { spaceSessionEvents, spaceSessions, spaceWorkspaces } from '../../db/schema.js';
 import { AppError } from '../../shared/errors.js';
 import type { BillingService } from '../billing/service.js';
 import type { SubscriptionService } from '../billing/subscription-service.js';
@@ -66,6 +66,16 @@ export interface SpaceSessionEventView {
   createdAtMs: number;
 }
 
+export interface SpaceWorkspaceCacheView {
+  workspaceId: string;
+  spaceId: string;
+  title: string;
+  path: string;
+  gitRemoteKey: string | null;
+  createdAtMs: number;
+  updatedAtMs: number;
+}
+
 export interface MuxPushEnvelope {
   rpcId: string;
   envelope: {
@@ -111,10 +121,12 @@ export class SpaceSessionService {
 
   private toSessionView(row: typeof spaceSessions.$inferSelect): SpaceSessionView {
     const ownerTag = row.ownerTag ?? null;
-    const presentation = {
-      ...(ownerTag ? { owner: ownerTag } : {}),
-      title: row.title,
-    };
+    const presentation = ownerTag
+      ? {
+          owner: ownerTag,
+          title: row.title,
+        }
+      : undefined;
     const leaseEpoch = row.leaseEpoch ?? 1;
     const currentRootDigest = row.currentRootDigest ?? null;
     return {
@@ -141,17 +153,98 @@ export class SpaceSessionService {
       currentRootDigest,
       rootDigest: currentRootDigest,
       targetCwd: row.targetCwd ?? null,
-      presentation,
+      ...(presentation ? { presentation } : {}),
       projections: {
         values: {
           title: row.title,
           sessionListMetadata: { blank: false },
-          presentation,
+          ...(presentation ? { presentation } : {}),
         },
       },
       createdAtMs: row.createdAtMs,
       updatedAtMs: row.updatedAtMs,
     };
+  }
+
+  upsertSpaceWorkspaces(spaceId: string, rawItems: ReadonlyArray<Record<string, unknown>>): void {
+    if (!spaceId || rawItems.length === 0) return;
+    const now = Date.now();
+    for (const item of rawItems) {
+      const workspaceId = typeof item.workspaceId === 'string' ? item.workspaceId.trim() : '';
+      if (!workspaceId) continue;
+      // Never cache synthetic space-named ghost workspaces or ephemeral live-peer workspaces
+      if (workspaceId.startsWith('ws_space_') || workspaceId.startsWith('peer~')) continue;
+      if (item.shareSource === 'live-peer') continue;
+      const rawPath = typeof item.path === 'string' ? item.path.trim() : '';
+      if (!rawPath || rawPath === `/wisle/spaces/${spaceId}`) continue;
+      const fallbackTitle = rawPath.split(/[\\/]/).filter(Boolean).pop() || 'workspace';
+      const title =
+        typeof item.title === 'string' && item.title.trim() ? item.title.trim() : fallbackTitle;
+      const gitRemoteKey =
+        typeof item.gitRemoteKey === 'string' && item.gitRemoteKey.trim()
+          ? item.gitRemoteKey.trim()
+          : null;
+      const parseTs = (msVal: unknown, isoVal: unknown, fallback: number): number => {
+        if (typeof msVal === 'number' && Number.isFinite(msVal) && msVal > 0) return msVal;
+        if (typeof isoVal === 'string' && isoVal.trim()) {
+          const parsed = Date.parse(isoVal);
+          if (Number.isFinite(parsed) && parsed > 0) return parsed;
+        }
+        return fallback;
+      };
+      const createdAtMs = parseTs(item.createdAtMs, item.createdAt, now);
+      const updatedAtMs = parseTs(item.updatedAtMs, item.updatedAt, createdAtMs);
+      this.db
+        .insert(spaceWorkspaces)
+        .values({
+          spaceId,
+          workspaceId,
+          title,
+          path: rawPath,
+          gitRemoteKey,
+          createdAtMs,
+          updatedAtMs,
+        })
+        .onConflictDoUpdate({
+          target: [spaceWorkspaces.spaceId, spaceWorkspaces.workspaceId],
+          set: {
+            title,
+            path: rawPath,
+            ...(gitRemoteKey !== null ? { gitRemoteKey } : {}),
+            updatedAtMs,
+          },
+        })
+        .run();
+    }
+  }
+
+  listSpaceWorkspaces(spaceId: string): SpaceWorkspaceCacheView[] {
+    if (!spaceId) return [];
+    const rows = this.db
+      .select()
+      .from(spaceWorkspaces)
+      .where(eq(spaceWorkspaces.spaceId, spaceId))
+      .orderBy(desc(spaceWorkspaces.updatedAtMs), asc(spaceWorkspaces.workspaceId))
+      .all();
+    return rows
+      .filter((r) => !r.workspaceId.startsWith('ws_space_') && !r.workspaceId.startsWith('peer~'))
+      .map((r) => ({
+        workspaceId: r.workspaceId,
+        spaceId: r.spaceId,
+        title: r.title,
+        path: r.path,
+        gitRemoteKey: r.gitRemoteKey ?? null,
+        createdAtMs: r.createdAtMs,
+        updatedAtMs: r.updatedAtMs,
+      }));
+  }
+
+  deleteSpaceWorkspace(spaceId: string, workspaceId: string): void {
+    if (!spaceId || !workspaceId) return;
+    this.db
+      .delete(spaceWorkspaces)
+      .where(and(eq(spaceWorkspaces.spaceId, spaceId), eq(spaceWorkspaces.workspaceId, workspaceId)))
+      .run();
   }
 
   getHiddenSessionIds(spaceId: string): Set<string> {

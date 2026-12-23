@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type { WebSocket } from 'ws';
 import { AppError, type ErrorCode } from '../../shared/errors.js';
+import type { CredentialRevokedEventPayload } from '../live-share/types.js';
 import type { DeviceTrustMode, PermissionTier } from './version-gate.js';
 
 export type DeviceOnlineState = 'online_idle' | 'busy';
@@ -17,6 +18,11 @@ export interface ActiveDeviceConnection {
   lastHeartbeatMs: number;
   activeJobs: number;
   accountRemoteEnabled?: boolean;
+  machineId?: string | null;
+  cloudShareEnabled?: boolean;
+  shareCapabilities?: string[];
+  hostName?: string;
+  platform?: string;
 }
 
 export interface RpcStreamFrame {
@@ -57,6 +63,16 @@ function mapDeviceRpcErrorCode(rawCode?: string): { code: ErrorCode; status: num
       return { code: 'VALIDATION_ERROR', status: 400 };
     case 'HANDOFF_NOT_FOUND':
       return { code: 'HANDOFF_NOT_FOUND', status: 404 };
+    case 'NOT_FOUND':
+      return { code: 'NOT_FOUND', status: 404 };
+    case 'UNAUTHORIZED':
+      return { code: 'UNAUTHORIZED', status: 401 };
+    case 'FORBIDDEN':
+      return { code: 'FORBIDDEN', status: 403 };
+    case 'CONFLICT':
+      return { code: 'CONFLICT', status: 409 };
+    case 'RATE_LIMITED':
+      return { code: 'RATE_LIMITED', status: 429 };
     case 'RUNTIME_UNAVAILABLE':
       return { code: 'RUNTIME_UNAVAILABLE', status: 503 };
     case 'DEVICE_OFFLINE':
@@ -65,6 +81,42 @@ function mapDeviceRpcErrorCode(rawCode?: string): { code: ErrorCode; status: num
       return { code: 'DEVICE_REVOKED', status: 403 };
     case 'DEVICE_RPC_CANCELLED':
       return { code: 'DEVICE_RPC_CANCELLED', status: 409 };
+    case 'DEVICE_MISMATCH':
+      return { code: 'DEVICE_MISMATCH', status: 403 };
+    case 'SPACE_MISMATCH':
+      return { code: 'SPACE_MISMATCH', status: 403 };
+    case 'peer/offline':
+      return { code: 'peer/offline', status: 503 };
+    case 'PEER_OFFLINE':
+      return { code: 'PEER_OFFLINE', status: 503 };
+    case 'CLOUD_SHARE_DISABLED':
+      return { code: 'CLOUD_SHARE_DISABLED', status: 403 };
+    case 'CLOUD_SHARE_SPACE_MISMATCH':
+      return { code: 'CLOUD_SHARE_SPACE_MISMATCH', status: 403 };
+    case 'CLOUD_SHARE_ACTOR_MISMATCH':
+      return { code: 'CLOUD_SHARE_ACTOR_MISMATCH', status: 403 };
+    case 'EXCLUDED_LOCAL_ONLY':
+      return { code: 'EXCLUDED_LOCAL_ONLY', status: 403 };
+    case 'SENSITIVE_PATH_BLOCKED':
+      return { code: 'SENSITIVE_PATH_BLOCKED', status: 403 };
+    case 'DSH_BOTS_METHOD_FORBIDDEN':
+      return { code: 'DSH_BOTS_METHOD_FORBIDDEN', status: 403 };
+    case 'LIVE_PEER_DELETE_SOURCE_ONLY':
+      return { code: 'LIVE_PEER_DELETE_SOURCE_ONLY', status: 403 };
+    case 'STREAM_ENDPOINT_FORBIDDEN':
+      return { code: 'STREAM_ENDPOINT_FORBIDDEN', status: 403 };
+    case 'STREAM_LIMIT_EXCEEDED':
+      return { code: 'STREAM_LIMIT_EXCEEDED', status: 429 };
+    case 'BACKPRESSURE_OVERFLOW':
+      return { code: 'BACKPRESSURE_OVERFLOW', status: 429 };
+    case 'TUNNEL_BACKPRESSURE':
+      return { code: 'TUNNEL_BACKPRESSURE', status: 429 };
+    case 'TUNNEL_NOT_READY':
+      return { code: 'TUNNEL_NOT_READY', status: 503 };
+    case 'FILE_TOO_LARGE':
+      return { code: 'FILE_TOO_LARGE', status: 413 };
+    case 'UNSUPPORTED_MEDIA_TYPE':
+      return { code: 'UNSUPPORTED_MEDIA_TYPE', status: 415 };
     default:
       return { code: 'INTERNAL_ERROR', status: 502 };
   }
@@ -79,6 +131,7 @@ export interface DeviceTunnelRegistryOptions {
   heartbeatTimeoutMs?: number;
   sweepIntervalMs?: number;
   now?: () => number;
+  onStaleDisconnected?: (conn: ActiveDeviceConnection) => void;
 }
 
 export class DeviceTunnelRegistry {
@@ -88,6 +141,7 @@ export class DeviceTunnelRegistry {
   private readonly heartbeatTimeoutMs: number;
   private readonly sweepIntervalMs: number;
   private readonly now: () => number;
+  private readonly onStaleDisconnected?: (conn: ActiveDeviceConnection) => void;
   private pingTimer: ReturnType<typeof setInterval> | null = null;
   private sweepTimer: ReturnType<typeof setInterval> | null = null;
   private pingSeq = 0;
@@ -103,6 +157,7 @@ export class DeviceTunnelRegistry {
         ? opts.heartbeatIntervalMs
         : DEFAULT_HEARTBEAT_SWEEP_INTERVAL_MS);
     this.now = opts.now ?? (() => Date.now());
+    this.onStaleDisconnected = opts.onStaleDisconnected;
   }
 
   getHeartbeatIntervalMs(): number {
@@ -196,6 +251,11 @@ export class DeviceTunnelRegistry {
             retryable: true,
           }),
         );
+        try {
+          this.onStaleDisconnected?.(conn);
+        } catch {
+          // Isolate callback errors during heartbeat sweep
+        }
       }
     }
     if (this.connections.size === 0) {
@@ -247,6 +307,75 @@ export class DeviceTunnelRegistry {
 
   getConnection(deviceId: string): ActiveDeviceConnection | undefined {
     return this.connections.get(deviceId);
+  }
+
+  getConnectionByMachineId(
+    ownerUserId: string,
+    machineId: string,
+    spaceId?: string,
+  ): ActiveDeviceConnection | undefined {
+    for (const conn of this.connections.values()) {
+      if (conn.socket.readyState !== 1) continue;
+      if (conn.ownerUserId !== ownerUserId) continue;
+      if (conn.machineId !== machineId) continue;
+      if (spaceId && conn.spaceId !== spaceId) continue;
+      return conn;
+    }
+    return undefined;
+  }
+
+  listConnectionsForOwner(ownerUserId: string, spaceId?: string): ActiveDeviceConnection[] {
+    const out: ActiveDeviceConnection[] = [];
+    for (const conn of this.connections.values()) {
+      if (conn.socket.readyState !== 1) continue;
+      if (conn.ownerUserId !== ownerUserId) continue;
+      if (spaceId && conn.spaceId !== spaceId) continue;
+      out.push(conn);
+    }
+    return out;
+  }
+
+  getSocketBufferedAmount(deviceId: string): number {
+    const conn = this.connections.get(deviceId);
+    if (!conn) return 0;
+    return typeof conn.socket.bufferedAmount === 'number' && Number.isFinite(conn.socket.bufferedAmount)
+      ? conn.socket.bufferedAmount
+      : 0;
+  }
+
+  updateCloudShareState(
+    deviceId: string,
+    update: {
+      enabled: boolean;
+      machineId?: string | null;
+      shareCapabilities?: string[];
+    },
+    expectedSocket?: WebSocket,
+  ): boolean {
+    const conn = this.connections.get(deviceId);
+    if (!conn || conn.socket.readyState !== 1) return false;
+    if (expectedSocket && conn.socket !== expectedSocket) return false;
+    conn.cloudShareEnabled = Boolean(update.enabled);
+    if (update.machineId !== undefined) {
+      conn.machineId = update.machineId;
+    }
+    if (update.shareCapabilities !== undefined) {
+      conn.shareCapabilities = [...update.shareCapabilities];
+    }
+    return true;
+  }
+
+  broadcastCredentialRevoked(
+    ownerUserId: string,
+    payload: CredentialRevokedEventPayload,
+  ): number {
+    const frame: Record<string, unknown> = {
+      type: 'credential.revoked',
+      ...(payload.credentialId ? { credentialId: payload.credentialId } : {}),
+      ...(payload.id ? { id: payload.id } : {}),
+      ...(payload.spaceId ? { spaceId: payload.spaceId } : {}),
+    };
+    return this.broadcastToUser(ownerUserId, frame);
   }
 
   getOnlineState(deviceId: string): DeviceOnlineState | null {
@@ -566,6 +695,7 @@ export class DeviceTunnelRegistry {
         type: 'rpc.request',
         rpcId,
         spaceId: input.spaceId,
+        deviceId: input.deviceId,
         sessionId: input.sessionId ?? null,
         actorUserId: input.actorUserId,
         executionOwnerId: input.executionOwnerId,
@@ -604,7 +734,12 @@ export class DeviceTunnelRegistry {
     rpcId: string;
     ok: boolean;
     result?: unknown;
-    error?: { code?: string; message?: string };
+    error?: {
+      code?: string;
+      message?: string;
+      details?: Record<string, unknown>;
+      retryable?: boolean;
+    };
   }): void {
     const entry = this.pendingRpcs.get(frame.rpcId);
     if (!entry) return;
@@ -616,11 +751,17 @@ export class DeviceTunnelRegistry {
       return;
     }
     const mapped = mapDeviceRpcErrorCode(frame.error?.code);
+    const details =
+      mapped.code === 'INTERNAL_ERROR' && frame.error?.code && frame.error.code !== 'INTERNAL_ERROR'
+        ? { ...(frame.error.details ?? {}), rawCode: frame.error.code }
+        : frame.error?.details;
     entry.reject(
       new AppError({
         code: mapped.code,
         status: mapped.status,
         message: frame.error?.message || 'Device RPC failed',
+        retryable: frame.error?.retryable,
+        details,
       }),
     );
   }

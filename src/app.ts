@@ -12,6 +12,10 @@ import {
   type PgPoolLike,
   type SqliteDb,
 } from './db/index.js';
+import { SpaceDriveService } from './modules/account-sync/drive-service.js';
+import { AccountProfileSyncService } from './modules/account-sync/profile-service.js';
+import { createAccountSyncRoutes } from './modules/account-sync/routes.js';
+import { AccountE2eeVaultService } from './modules/account-sync/vault-service.js';
 import { createRequireAuthMiddleware } from './modules/auth/middleware.js';
 import { AdminAuditService } from './modules/admin/audit.js';
 import { createRequireAdminMiddleware } from './modules/admin/auth.js';
@@ -49,6 +53,8 @@ import {
 } from './modules/federation/routes.js';
 import { FederationService } from './modules/federation/service.js';
 import { createIdentityRoutes, IdentityService } from './modules/identity/service.js';
+import { createCloudShareRoutes } from './modules/live-share/cloud-share-routes.js';
+import { createLiveShareService, type LiveShareService } from './modules/live-share/service.js';
 import {
   MobileGatewayService,
   type CloudGitExecutor,
@@ -66,7 +72,10 @@ import {
   createHandoffPackRoutes,
   createRuntimeRoutes,
   createSpaceProxyRoutes,
+  createWorkerStopRoutes,
+  createWorkspaceLocationRoutes,
 } from './modules/runtime/routes.js';
+import { WorkspaceLocationService } from './modules/runtime/workspace-location-service.js';
 import {
   SpaceRuntimeService,
   type DockerSandboxDriverOptions,
@@ -116,6 +125,11 @@ export interface WisleCloudAppContext {
     credentials: CredentialsService;
     mcpOAuth: McpOAuthService;
     devices: DevicesService;
+    liveShare: LiveShareService;
+    accountProfileSync: AccountProfileSyncService;
+    spaceDrive: SpaceDriveService;
+    accountE2eeVault: AccountE2eeVaultService;
+    workspaceLocation: WorkspaceLocationService;
     runtime: SpaceRuntimeService;
     handoff: HandoffService;
     bundle: BundleService;
@@ -195,6 +209,28 @@ export function createWisleCloudApp(options: CreateAppOptions = {}): WisleCloudA
   );
   const devices = new DevicesService(config, serviceDb, identity, {
     registryOptions: options.deviceHeartbeat,
+  });
+  const liveShare = createLiveShareService({
+    devicesService: devices,
+    now: options.now,
+  });
+  devices.setLiveShare(liveShare);
+  const resolveVerifiedAccountHubSpaceId = (uid: string) =>
+    identity.resolveVerifiedAccountHubSpaceId(uid);
+  const accountProfileSync = new AccountProfileSyncService(serviceDb, {
+    resolveVerifiedAccountHubSpaceId,
+    now: options.now,
+  });
+  const spaceDrive = new SpaceDriveService(config, serviceDb, {
+    resolveVerifiedAccountHubSpaceId,
+    now: options.now,
+  });
+  const accountE2eeVault = new AccountE2eeVaultService(serviceDb, {
+    resolveVerifiedAccountHubSpaceId,
+    now: options.now,
+  });
+  const workspaceLocationService = new WorkspaceLocationService(serviceDb, identity, {
+    now: options.now,
   });
   const runnerTokenProvider =
     options.dockerDriverOptions?.runnerTokenProvider ??
@@ -279,6 +315,8 @@ export function createWisleCloudApp(options: CreateAppOptions = {}): WisleCloudA
     runtimeService: runtime,
     sessionService: session,
     bundleService: bundle,
+    liveShare,
+    resolveVerifiedAccountHubSpaceId,
     config,
   });
   const metrics = new CloudMetricsRegistry();
@@ -351,6 +389,11 @@ export function createWisleCloudApp(options: CreateAppOptions = {}): WisleCloudA
     runtimeService: runtime,
     confirmationService: confirmation,
     sessionService: session,
+    botPlacements,
+    liveShare,
+    resolveVerifiedAccountHubSpaceId,
+    listOwnerDevices: (uid, sp) =>
+      (sp ? devices.listDevices(uid, sp) : devices.listAllUserDevices(uid)) as any,
     cloudGitExecutor: options.cloudGitExecutor,
     upstreamBridge: options.spaceUpstreamBridge,
   });
@@ -386,21 +429,31 @@ export function createWisleCloudApp(options: CreateAppOptions = {}): WisleCloudA
     mobileGateway.broadcastToUser(event.userId, frame);
   };
 
-  devices.setHooks({
-    onDeviceRevoked: (event) => {
-      mobileGateway.broadcastToSpace(
-        event.spaceId,
-        {
-          type: 'devices.updated',
-          spaceId: event.spaceId,
-          deviceId: event.deviceId,
-          action: 'revoked',
-          updatedAtMs: event.revokedAtMs,
-        },
-        event.ownerUserId,
-      );
-    },
+  devices.setEventBroadcaster(mobileGateway);
+
+  credentials.setOnCredentialRevoked((event) => {
+    if (event.ownerUserId) {
+      devices.broadcastCredentialRevoked(event.ownerUserId, event);
+    }
   });
+
+  let stopWakeLoop: (() => void) | null = null;
+  let authGcTimer: NodeJS.Timeout | null = null;
+  if (dbHandle.dialect === 'sqlite') {
+    stopWakeLoop = botWakeScheduler.startBackgroundLoop(config.wakeSchedulerIntervalMs);
+    if (config.authGcIntervalMs > 0) {
+      authGcTimer = setInterval(() => {
+        try {
+          const nowMs = options.now ? options.now() : Date.now();
+          auth.pruneExpiredRecords(nowMs);
+          identity.pruneExpiredInvitations(nowMs);
+        } catch {
+          // Isolate periodic GC errors so background timer never crashes the process
+        }
+      }, config.authGcIntervalMs);
+      authGcTimer.unref();
+    }
+  }
 
   const requireAuth = createRequireAuthMiddleware(auth);
   const requireRunnerAuth = createRequireAuthMiddleware(auth, { allowRunner: true });
@@ -452,6 +505,8 @@ export function createWisleCloudApp(options: CreateAppOptions = {}): WisleCloudA
       sessionService: session,
       bundleService: bundle,
       botPlacements,
+      liveShare,
+      resolveVerifiedAccountHubSpaceId,
       config,
       requireAuth,
       maxProxyBodyBytes: config.maxProxyBodyBytes,
@@ -496,6 +551,22 @@ export function createWisleCloudApp(options: CreateAppOptions = {}): WisleCloudA
     }),
   );
   v1.route('/spaces', createIdentityRoutes(identity, requireAuth, subscription));
+  v1.route(
+    '/spaces',
+    createAccountSyncRoutes({
+      profileService: accountProfileSync,
+      driveService: spaceDrive,
+      vaultService: accountE2eeVault,
+      requireAuth,
+    }),
+  );
+  v1.route(
+    '/spaces',
+    createCloudShareRoutes({
+      devicesService: devices,
+      requireAuth,
+    }),
+  );
   const { credentialsRouter, modelRoutesRouter } = createCredentialRoutes(credentials, requireAuth);
   v1.route('/credentials', credentialsRouter);
   v1.route('/model-routes', modelRoutesRouter);
@@ -538,8 +609,29 @@ export function createWisleCloudApp(options: CreateAppOptions = {}): WisleCloudA
       billingService: billing,
       subscriptionService: subscription,
       botPlacements,
+      workspaceLocationService,
+      identityService: identity,
+      db: serviceDb,
       config,
       maxBundleBytes: config.maxBundleBytes,
+      requireAuth,
+    }),
+  );
+  v1.route(
+    '/workspaces',
+    createWorkspaceLocationRoutes({
+      workspaceLocationService,
+      requireAuth,
+    }),
+  );
+  v1.route(
+    '/workers',
+    createWorkerStopRoutes({
+      runtimeService: runtime,
+      sessionService: session,
+      identityService: identity,
+      db: serviceDb,
+      config,
       requireAuth,
     }),
   );
@@ -673,6 +765,11 @@ export function createWisleCloudApp(options: CreateAppOptions = {}): WisleCloudA
       credentials,
       mcpOAuth,
       devices,
+      liveShare,
+      accountProfileSync,
+      spaceDrive,
+      accountE2eeVault,
+      workspaceLocation: workspaceLocationService,
       runtime,
       handoff,
       bundle,
@@ -692,6 +789,15 @@ export function createWisleCloudApp(options: CreateAppOptions = {}): WisleCloudA
     },
     attachWebSockets,
     async close() {
+      if (stopWakeLoop) {
+        stopWakeLoop();
+        stopWakeLoop = null;
+      }
+      if (authGcTimer) {
+        clearInterval(authGcTimer);
+        authGcTimer = null;
+      }
+      liveShare.close();
       devices.registry.closeAll();
       mobileGateway.closeAll();
       spaceWsProxy.closeAll();

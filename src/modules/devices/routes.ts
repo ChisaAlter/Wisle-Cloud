@@ -14,6 +14,9 @@ const RegisterDeviceSchema = z.object({
   clientVersion: z.string().min(1),
   protocolVersion: z.string().min(1).default('1.0'),
   capabilities: z.array(z.string()).optional(),
+  machineId: z.string().min(1).optional(),
+  hostname: z.string().min(1).max(200).optional(),
+  alias: z.string().min(1).max(120).optional(),
 });
 
 const RevokeDeviceSchema = z.object({
@@ -96,19 +99,16 @@ export function createDeviceRoutes(
     const auth = c.get('auth');
     const scope = c.req.query('scope')?.trim().toLowerCase();
     const includeRevokedRaw = c.req.query('includeRevoked')?.trim().toLowerCase();
-    const includeRevoked =
-      includeRevokedRaw === undefined
-        ? true
-        : includeRevokedRaw !== 'false' && includeRevokedRaw !== '0';
+    const includeRevoked = includeRevokedRaw === 'true' || includeRevokedRaw === '1';
 
     if (scope === 'all') {
       const items = devicesService.listAllUserDevices(auth.actorUserId, { includeRevoked });
-      return okJson(c, { items });
+      return okJson(c, { items, devices: items });
     }
 
     const spaceId = c.req.query('spaceId') || auth.activeSpaceId;
     const items = devicesService.listDevices(auth.actorUserId, spaceId, { includeRevoked });
-    return okJson(c, { items });
+    return okJson(c, { items, devices: items });
   });
 
   // Account-to-account remote interconnection routes MUST precede `/:id`!

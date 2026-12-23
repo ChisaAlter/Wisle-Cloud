@@ -1,11 +1,17 @@
-import { randomBytes, randomUUID } from 'node:crypto';
-import { and, eq } from 'drizzle-orm';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { and, asc, desc, eq, gt, isNull, lt, lte, sql } from 'drizzle-orm';
 import { Hono, type MiddlewareHandler } from 'hono';
 import { z } from 'zod';
 import type { WisleCloudConfig } from '../../config.js';
 import type { SqliteDb } from '../../db/index.js';
-import { externalIdentities, spaceMembers, spaces, users } from '../../db/schema.js';
-import { AppError } from '../../shared/errors.js';
+import {
+  externalIdentities,
+  spaceInvitations,
+  spaceMembers,
+  spaces,
+  users,
+} from '../../db/schema.js';
+import { AppError, type ErrorCode } from '../../shared/errors.js';
 import { okJson, parseJsonBody, type AppEnv } from '../../shared/http.js';
 import {
   isValidMachineSize,
@@ -24,8 +30,38 @@ export interface UserSummary {
   avatarUrl: string | null;
   authProvider: string;
   hasPassword: boolean;
+  authEpoch: number;
   createdAtMs: number;
   updatedAtMs: number;
+}
+
+export interface SpaceInvitationView {
+  id: string;
+  spaceId: string;
+  inviterUserId: string;
+  role: Exclude<SpaceRole, 'owner'>;
+  maxUses: number;
+  usedCount: number;
+  expiresAtMs: number;
+  revokedAtMs: number | null;
+  createdAtMs: number;
+  status: 'active' | 'expired' | 'revoked' | 'exhausted';
+}
+
+export interface CreatedSpaceInvitationView extends SpaceInvitationView {
+  code: string;
+}
+
+export interface AcceptedSpaceInvitationResult {
+  space: SpaceSummary;
+  membership: {
+    spaceId: string;
+    userId: string;
+    role: SpaceRole;
+    joinedAtMs: number;
+  };
+  invitationId: string;
+  alreadyMember: boolean;
 }
 
 export interface SpaceSummary {
@@ -54,6 +90,36 @@ export function newId(prefix: string): string {
   return `${prefix}_${randomUUID().replace(/-/g, '')}`;
 }
 
+function hashInvitationCode(rawCode: string): string {
+  return createHash('sha256').update(rawCode.trim(), 'utf8').digest('hex');
+}
+
+function toSpaceInvitationView(
+  row: typeof spaceInvitations.$inferSelect,
+  now = Date.now(),
+): SpaceInvitationView {
+  let status: SpaceInvitationView['status'] = 'active';
+  if (row.revokedAtMs !== null) {
+    status = 'revoked';
+  } else if (row.expiresAtMs <= now) {
+    status = 'expired';
+  } else if (row.usedCount >= row.maxUses) {
+    status = 'exhausted';
+  }
+  return {
+    id: row.id,
+    spaceId: row.spaceId,
+    inviterUserId: row.inviterUserId,
+    role: row.role as Exclude<SpaceRole, 'owner'>,
+    maxUses: row.maxUses,
+    usedCount: row.usedCount,
+    expiresAtMs: row.expiresAtMs,
+    revokedAtMs: row.revokedAtMs ?? null,
+    createdAtMs: row.createdAtMs,
+    status,
+  };
+}
+
 export function toUserSummary(row: typeof users.$inferSelect): UserSummary {
   return {
     id: row.id,
@@ -63,6 +129,7 @@ export function toUserSummary(row: typeof users.$inferSelect): UserSummary {
     avatarUrl: row.avatarUrl ?? null,
     authProvider: row.authProvider,
     hasPassword: Boolean(row.passwordHash),
+    authEpoch: row.authEpoch ?? 1,
     createdAtMs: row.createdAtMs,
     updatedAtMs: row.updatedAtMs,
   };
@@ -545,6 +612,53 @@ export class IdentityService {
     return this.buildSpaceSummary(first.space, first.member.role as SpaceRole);
   }
 
+  /**
+   * Strictly resolve the caller's single-owner personal Account Hub space ID.
+   * Requires kind === 'personal' && ownerUserId === userId && role === 'owner'.
+   * Never falls back to spaces[0] or any team space.
+   */
+  resolveVerifiedAccountHubSpaceId(userId: string): string | null {
+    const row = this.db
+      .select({ spaceId: spaces.id })
+      .from(spaces)
+      .innerJoin(spaceMembers, eq(spaceMembers.spaceId, spaces.id))
+      .where(
+        and(
+          eq(spaceMembers.userId, userId),
+          eq(spaces.kind, 'personal'),
+          eq(spaces.ownerUserId, userId),
+          eq(spaceMembers.role, 'owner'),
+        ),
+      )
+      .orderBy(asc(spaces.createdAtMs), asc(spaces.id))
+      .get();
+
+    return row?.spaceId ?? null;
+  }
+
+  /**
+   * Assert that spaceId matches the caller's verified personal Account Hub space.
+   */
+  assertVerifiedAccountHubSpace(
+    actorUserId: string,
+    spaceId: string,
+    errorCode: ErrorCode = 'CLOUD_SHARE_SPACE_MISMATCH',
+  ): string {
+    const hubSpaceId = this.resolveVerifiedAccountHubSpaceId(actorUserId);
+    if (!hubSpaceId || !spaceId || spaceId !== hubSpaceId) {
+      throw new AppError({
+        code: errorCode,
+        status: 403,
+        message: 'Space does not match caller verified personal Account Hub space',
+        details: {
+          spaceId,
+          accountHubSpaceId: hubSpaceId,
+        },
+      });
+    }
+    return hubSpaceId;
+  }
+
   listUserSpaces(userId: string, options: { readOnly?: boolean } = {}): SpaceSummary[] {
     const rows = this.db
       .select({ space: spaces, member: spaceMembers })
@@ -812,6 +926,412 @@ export class IdentityService {
       .run();
   }
 
+  updateSpace(
+    actorUserId: string,
+    spaceId: string,
+    input: { name?: string; maxMembers?: number; blockServerFallback?: boolean },
+  ): SpaceSummary {
+    const existingSpace = this.db.select().from(spaces).where(eq(spaces.id, spaceId)).get();
+    if (!existingSpace) {
+      throw new AppError({
+        code: 'SPACE_NOT_FOUND',
+        status: 404,
+        message: `Space ${spaceId} not found`,
+      });
+    }
+    const ctx = this.resolveExecutionContext(actorUserId, spaceId, { requireAdmin: true });
+    const patch: Partial<typeof spaces.$inferInsert> = {};
+
+    if (input.name !== undefined) {
+      const cleaned = input.name.trim();
+      if (!cleaned || cleaned.length > 120) {
+        throw new AppError({
+          code: 'VALIDATION_ERROR',
+          status: 400,
+          message: 'Space name must be between 1 and 120 characters',
+        });
+      }
+      patch.name = cleaned;
+    }
+
+    if (input.maxMembers !== undefined) {
+      if (ctx.space.kind === 'personal') {
+        if (input.maxMembers !== 1) {
+          throw new AppError({
+            code: 'VALIDATION_ERROR',
+            status: 400,
+            message: 'Personal space maxMembers must remain 1',
+          });
+        }
+      } else {
+        if (input.maxMembers < 1 || input.maxMembers > 10) {
+          throw new AppError({
+            code: 'VALIDATION_ERROR',
+            status: 400,
+            message: 'Team space maxMembers must be between 1 and 10 in Phase 1',
+          });
+        }
+        const currentCount = this.db
+          .select({ id: spaceMembers.id })
+          .from(spaceMembers)
+          .where(eq(spaceMembers.spaceId, spaceId))
+          .all().length;
+        if (input.maxMembers < currentCount) {
+          throw new AppError({
+            code: 'VALIDATION_ERROR',
+            status: 400,
+            message: `maxMembers cannot be lower than current member count (${currentCount})`,
+          });
+        }
+        patch.maxMembers = input.maxMembers;
+      }
+    }
+
+    if (input.blockServerFallback !== undefined) {
+      patch.blockServerFallback = input.blockServerFallback;
+    }
+
+    if (Object.keys(patch).length > 0) {
+      patch.updatedAtMs = Math.max(Date.now(), ctx.space.updatedAtMs + 1);
+      this.db.update(spaces).set(patch).where(eq(spaces.id, spaceId)).run();
+    }
+
+    const updated = this.db.select().from(spaces).where(eq(spaces.id, spaceId)).get()!;
+    return this.buildSpaceSummary(updated, ctx.role);
+  }
+
+  deleteTeamSpace(actorUserId: string, spaceId: string): { deleted: true; spaceId: string } {
+    const existingSpace = this.db.select().from(spaces).where(eq(spaces.id, spaceId)).get();
+    if (!existingSpace) {
+      throw new AppError({
+        code: 'SPACE_NOT_FOUND',
+        status: 404,
+        message: `Space ${spaceId} not found`,
+      });
+    }
+    const ctx = this.resolveExecutionContext(actorUserId, spaceId);
+    if (ctx.space.kind === 'personal') {
+      throw new AppError({
+        code: 'FORBIDDEN',
+        status: 403,
+        message: 'Cannot delete a personal Account Hub space',
+      });
+    }
+    if (ctx.role !== 'owner' || ctx.space.ownerUserId !== actorUserId) {
+      throw new AppError({
+        code: 'RBAC_SPACE_ACCESS_DENIED',
+        status: 403,
+        message: 'Only the space owner can delete a team space',
+      });
+    }
+    this.db.delete(spaces).where(eq(spaces.id, spaceId)).run();
+    return { deleted: true, spaceId };
+  }
+
+  createSpaceInvitation(
+    actorUserId: string,
+    spaceId: string,
+    input: {
+      role?: Exclude<SpaceRole, 'owner'>;
+      maxUses?: number;
+      expiresInSec?: number;
+    } = {},
+  ): CreatedSpaceInvitationView {
+    const ctx = this.resolveExecutionContext(actorUserId, spaceId, { requireAdmin: true });
+    if (ctx.space.kind === 'personal') {
+      throw new AppError({
+        code: 'RBAC_SPACE_ACCESS_DENIED',
+        status: 403,
+        message: 'Cannot create invitations for a personal space',
+      });
+    }
+    const role = input.role ?? 'member';
+    const maxUses = input.maxUses ?? 1;
+    const expiresInSec = input.expiresInSec ?? 7 * 86_400;
+    if (maxUses < 1 || maxUses > 100) {
+      throw new AppError({
+        code: 'VALIDATION_ERROR',
+        status: 400,
+        message: 'maxUses must be between 1 and 100',
+      });
+    }
+    if (expiresInSec < 60 || expiresInSec > 30 * 86_400) {
+      throw new AppError({
+        code: 'VALIDATION_ERROR',
+        status: 400,
+        message: 'expiresInSec must be between 60 seconds and 30 days',
+      });
+    }
+
+    const now = Date.now();
+    const id = newId('spi');
+    const code = `spinv_${randomBytes(18).toString('base64url')}`;
+    const codeHash = hashInvitationCode(code);
+    const expiresAtMs = now + expiresInSec * 1000;
+
+    this.db
+      .insert(spaceInvitations)
+      .values({
+        id,
+        spaceId,
+        inviterUserId: actorUserId,
+        codeHash,
+        role,
+        maxUses,
+        usedCount: 0,
+        expiresAtMs,
+        revokedAtMs: null,
+        createdAtMs: now,
+      })
+      .run();
+
+    const created = this.db
+      .select()
+      .from(spaceInvitations)
+      .where(eq(spaceInvitations.id, id))
+      .get()!;
+
+    return {
+      ...toSpaceInvitationView(created, now),
+      code,
+    };
+  }
+
+  listSpaceInvitations(actorUserId: string, spaceId: string): SpaceInvitationView[] {
+    const ctx = this.resolveExecutionContext(actorUserId, spaceId, { requireAdmin: true });
+    if (ctx.space.kind === 'personal') {
+      throw new AppError({
+        code: 'RBAC_SPACE_ACCESS_DENIED',
+        status: 403,
+        message: 'Personal spaces do not support invitations',
+      });
+    }
+    const now = Date.now();
+    const rows = this.db
+      .select()
+      .from(spaceInvitations)
+      .where(eq(spaceInvitations.spaceId, spaceId))
+      .orderBy(desc(spaceInvitations.createdAtMs), desc(spaceInvitations.id))
+      .all();
+    return rows.map((row) => toSpaceInvitationView(row, now));
+  }
+
+  revokeSpaceInvitation(
+    actorUserId: string,
+    spaceId: string,
+    invitationId: string,
+  ): { revoked: true; invitationId: string; revokedAtMs: number } {
+    this.resolveExecutionContext(actorUserId, spaceId, { requireAdmin: true });
+    const row = this.db
+      .select()
+      .from(spaceInvitations)
+      .where(and(eq(spaceInvitations.id, invitationId), eq(spaceInvitations.spaceId, spaceId)))
+      .get();
+    if (!row) {
+      throw new AppError({
+        code: 'INVITATION_NOT_FOUND',
+        status: 404,
+        message: `Invitation ${invitationId} not found`,
+      });
+    }
+    const revokedAtMs = row.revokedAtMs ?? Date.now();
+    if (row.revokedAtMs === null) {
+      this.db
+        .update(spaceInvitations)
+        .set({ revokedAtMs })
+        .where(eq(spaceInvitations.id, invitationId))
+        .run();
+    }
+    return { revoked: true, invitationId, revokedAtMs };
+  }
+
+  acceptSpaceInvitation(actorUserId: string, code: string): AcceptedSpaceInvitationResult {
+    const trimmed = code.trim();
+    if (!trimmed) {
+      throw new AppError({
+        code: 'VALIDATION_ERROR',
+        status: 400,
+        message: 'Invitation code is required',
+      });
+    }
+    const codeHash = hashInvitationCode(trimmed);
+    const now = Date.now();
+
+    return this.db.transaction(
+      (tx) => {
+        const inv = tx
+          .select()
+          .from(spaceInvitations)
+          .where(eq(spaceInvitations.codeHash, codeHash))
+          .get();
+
+        if (!inv) {
+          throw new AppError({
+            code: 'INVITATION_NOT_FOUND',
+            status: 404,
+            message: 'Space invitation not found',
+          });
+        }
+        if (inv.revokedAtMs !== null) {
+          throw new AppError({
+            code: 'INVITATION_REVOKED',
+            status: 410,
+            message: 'Space invitation has been revoked',
+          });
+        }
+        if (inv.expiresAtMs <= now) {
+          throw new AppError({
+            code: 'INVITATION_EXPIRED',
+            status: 410,
+            message: 'Space invitation has expired',
+          });
+        }
+
+        const space = tx.select().from(spaces).where(eq(spaces.id, inv.spaceId)).get();
+        if (!space) {
+          throw new AppError({
+            code: 'SPACE_NOT_FOUND',
+            status: 404,
+            message: `Space ${inv.spaceId} not found`,
+          });
+        }
+        if (space.kind === 'personal') {
+          throw new AppError({
+            code: 'RBAC_SPACE_ACCESS_DENIED',
+            status: 403,
+            message: 'Cannot join a personal space via invitation',
+          });
+        }
+
+        const existingMember = tx
+          .select()
+          .from(spaceMembers)
+          .where(and(eq(spaceMembers.spaceId, inv.spaceId), eq(spaceMembers.userId, actorUserId)))
+          .get();
+
+        if (existingMember) {
+          const role = existingMember.role as SpaceRole;
+          return {
+            space: this.buildSpaceSummary(space, role),
+            membership: {
+              spaceId: space.id,
+              userId: actorUserId,
+              role,
+              joinedAtMs: existingMember.createdAtMs,
+            },
+            invitationId: inv.id,
+            alreadyMember: true,
+          };
+        }
+
+        if (inv.usedCount >= inv.maxUses) {
+          throw new AppError({
+            code: 'INVITATION_EXHAUSTED',
+            status: 409,
+            message: 'Space invitation has reached its maximum number of uses',
+          });
+        }
+
+        const currentCount = tx
+          .select({ id: spaceMembers.id })
+          .from(spaceMembers)
+          .where(eq(spaceMembers.spaceId, inv.spaceId))
+          .all().length;
+        if (currentCount >= space.maxMembers) {
+          throw new AppError({
+            code: 'RBAC_SPACE_ACCESS_DENIED',
+            status: 403,
+            message: `Space member limit (${space.maxMembers}) reached`,
+          });
+        }
+
+        const claimed = tx
+          .update(spaceInvitations)
+          .set({ usedCount: sql`${spaceInvitations.usedCount} + 1` })
+          .where(
+            and(
+              eq(spaceInvitations.id, inv.id),
+              isNull(spaceInvitations.revokedAtMs),
+              gt(spaceInvitations.expiresAtMs, now),
+              lt(spaceInvitations.usedCount, spaceInvitations.maxUses),
+            ),
+          )
+          .run();
+
+        if (claimed.changes !== 1) {
+          throw new AppError({
+            code: 'INVITATION_EXHAUSTED',
+            status: 409,
+            message: 'Space invitation has already been exhausted, expired, or revoked',
+          });
+        }
+
+        const assignedRole = inv.role as Exclude<SpaceRole, 'owner'>;
+        tx.insert(spaceMembers)
+          .values({
+            id: newId('spm'),
+            spaceId: inv.spaceId,
+            userId: actorUserId,
+            role: assignedRole,
+            createdAtMs: now,
+          })
+          .run();
+
+        return {
+          space: this.buildSpaceSummary(space, assignedRole),
+          membership: {
+            spaceId: space.id,
+            userId: actorUserId,
+            role: assignedRole,
+            joinedAtMs: now,
+          },
+          invitationId: inv.id,
+          alreadyMember: false,
+        };
+      },
+      { behavior: 'immediate' },
+    );
+  }
+
+  pruneExpiredInvitations(nowMs: number = Date.now()): { deleted: number } {
+    const res = this.db
+      .delete(spaceInvitations)
+      .where(lte(spaceInvitations.expiresAtMs, nowMs))
+      .run();
+    return { deleted: res.changes };
+  }
+
+  getUserAuthEpoch(userId: string): number | null {
+    const row = this.db
+      .select({ authEpoch: users.authEpoch })
+      .from(users)
+      .where(eq(users.id, userId))
+      .get();
+    return row ? (row.authEpoch ?? 1) : null;
+  }
+
+  incrementUserAuthEpoch(userId: string): number {
+    const existing = this.getUserById(userId);
+    if (!existing) {
+      throw new AppError({
+        code: 'AUTH_INVALID_CREDENTIALS',
+        status: 404,
+        message: 'User not found',
+      });
+    }
+    const nextUpdatedAtMs = Math.max(Date.now(), existing.updatedAtMs + 1);
+    this.db
+      .update(users)
+      .set({
+        authEpoch: sql`${users.authEpoch} + 1`,
+        updatedAtMs: nextUpdatedAtMs,
+      })
+      .where(eq(users.id, userId))
+      .run();
+    const updated = this.getUserById(userId);
+    return updated?.authEpoch ?? (existing.authEpoch ?? 1) + 1;
+  }
+
   updateUserProfile(
     userId: string,
     input: { displayName?: string; avatarUrl?: string | null },
@@ -876,6 +1396,22 @@ const CreateSpaceSchema = z.object({
   blockServerFallback: z.boolean().optional(),
 });
 
+const UpdateSpaceSchema = z.object({
+  name: z.string().trim().min(1).max(120).optional(),
+  maxMembers: z.number().int().min(1).max(10).optional(),
+  blockServerFallback: z.boolean().optional(),
+});
+
+const CreateSpaceInvitationSchema = z.object({
+  role: z.enum(['admin', 'member', 'viewer']).optional(),
+  maxUses: z.number().int().min(1).max(100).optional(),
+  expiresInSec: z.number().int().min(60).max(30 * 86_400).optional(),
+});
+
+const AcceptSpaceInvitationSchema = z.object({
+  code: z.string().trim().min(1).max(256),
+});
+
 const UpsertMemberSchema = z.object({
   userId: z.string().min(1),
   role: z.enum(['admin', 'member', 'viewer']),
@@ -903,6 +1439,66 @@ export function createIdentityRoutes(
     const body = await parseJsonBody(c, CreateSpaceSchema);
     const created = identityService.createTeamSpace(auth.actorUserId, body);
     return okJson(c, created, 201);
+  });
+
+  router.post('/invitations/accept', async (c) => {
+    const auth = c.get('auth');
+    const body = await parseJsonBody(c, AcceptSpaceInvitationSchema);
+    const accepted = identityService.acceptSpaceInvitation(auth.actorUserId, body.code);
+    return okJson(c, accepted);
+  });
+
+  router.patch('/:spaceId', async (c) => {
+    const auth = c.get('auth');
+    const body = await parseJsonBody(c, UpdateSpaceSchema);
+    const updated = identityService.updateSpace(auth.actorUserId, c.req.param('spaceId'), body);
+    return okJson(c, updated);
+  });
+
+  router.delete('/:spaceId', (c) => {
+    const auth = c.get('auth');
+    const deleted = identityService.deleteTeamSpace(auth.actorUserId, c.req.param('spaceId'));
+    return okJson(c, deleted);
+  });
+
+  router.post('/:spaceId/invitations', async (c) => {
+    const auth = c.get('auth');
+    const rawText = await c.req.text();
+    let parsedRaw: unknown = {};
+    if (rawText.trim()) {
+      try {
+        parsedRaw = JSON.parse(rawText);
+      } catch {
+        throw new AppError({
+          code: 'VALIDATION_ERROR',
+          status: 400,
+          message: 'Malformed JSON body',
+        });
+      }
+    }
+    const body = CreateSpaceInvitationSchema.parse(parsedRaw);
+    const created = identityService.createSpaceInvitation(
+      auth.actorUserId,
+      c.req.param('spaceId'),
+      body,
+    );
+    return okJson(c, created, 201);
+  });
+
+  router.get('/:spaceId/invitations', (c) => {
+    const auth = c.get('auth');
+    const items = identityService.listSpaceInvitations(auth.actorUserId, c.req.param('spaceId'));
+    return okJson(c, { items });
+  });
+
+  router.delete('/:spaceId/invitations/:invitationId', (c) => {
+    const auth = c.get('auth');
+    const result = identityService.revokeSpaceInvitation(
+      auth.actorUserId,
+      c.req.param('spaceId'),
+      c.req.param('invitationId'),
+    );
+    return okJson(c, result);
   });
 
   router.patch('/:spaceId/sandbox-config', async (c) => {

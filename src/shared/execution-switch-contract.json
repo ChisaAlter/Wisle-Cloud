@@ -95,7 +95,18 @@
     "failoverGraceNotElapsed": "FAILOVER_GRACE_NOT_ELAPSED",
     "failoverPolicyConflict": "FAILOVER_POLICY_CONFLICT",
     "channelNotTakeoverEligible": "CHANNEL_NOT_TAKEOVER_ELIGIBLE",
-    "outboundPendingReconcile": "OUTBOUND_PENDING_RECONCILE"
+    "outboundPendingReconcile": "OUTBOUND_PENDING_RECONCILE",
+    "workspaceLocalConflict": "WORKSPACE_LOCAL_CONFLICT",
+    "workspaceSyncTooLarge": "WORKSPACE_SYNC_TOO_LARGE",
+    "workspaceSyncUnsupported": "WORKSPACE_SYNC_UNSUPPORTED"
+  },
+  "workspaceSync": {
+    "specVersion": 1,
+    "capability": "workspaceSync",
+    "prepareField": "workspaceSnapshot",
+    "exportActiveRequestField": "includeWorkspace",
+    "exportActiveResponseField": "workspaceSnapshot",
+    "receiptSyncedField": "workspaceSynced"
   },
   "botAccessSurfaces": [
     "session/list",

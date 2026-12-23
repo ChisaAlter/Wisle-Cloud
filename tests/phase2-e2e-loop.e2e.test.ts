@@ -86,8 +86,8 @@ describe('Wisle-Cloud Phase 2 Full End-to-End Closed Loop', () => {
       // Reject disallowed redirect_uri variations
       const disallowedUris = [
         'http://127.0.0.1/auth/callback', // missing port
-        'http://127.0.0.1:4321/callback', // wrong path
-        'http://localhost:4321/auth/callback', // non-127.0.0.1 host
+        'http://127.0.0.1:4321/evil-callback', // wrong path
+        'http://127.0.0.2:4321/auth/callback', // non-loopback host
         'https://evil.example/auth/callback',
         'http://evil.example@127.0.0.1:4321/auth/callback',
         'wisle://other/callback',
