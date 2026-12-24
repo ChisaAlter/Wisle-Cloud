@@ -237,15 +237,25 @@ export function createWisleCloudApp(options: CreateAppOptions = {}): WisleCloudA
     (options.dockerDriverOptions?.healthProbe && !options.dockerDriverOptions?.fetchImpl
       ? undefined
       : {
-          mintToken: async (input: { actorUserId: string; spaceId: string; runnerId: string }) => {
+          mintToken: async (input: {
+            executionOwnerId: string;
+            spaceId: string;
+            runnerId: string;
+          }) => {
             const issued = await auth.mintRunnerAccessToken({
-              userId: input.actorUserId,
+              userId: input.executionOwnerId,
               spaceId: input.spaceId,
             });
             return { token: issued.token, sessionId: issued.sessionId };
           },
-          revokeToken: (sessionId: string) => {
-            auth.revokeRunnerSession(sessionId);
+          isTokenUsable: (input: {
+            sessionId: string;
+            executionOwnerId: string;
+            spaceId: string;
+            minRemainingMs: number;
+          }) => auth.isRunnerSessionUsable(input),
+          revokeSpaceTokens: (spaceId: string, keepSessionId?: string) => {
+            auth.revokeSpaceRunnerSessions(spaceId, keepSessionId);
           },
         });
   const runtime = new SpaceRuntimeService(
@@ -456,7 +466,7 @@ export function createWisleCloudApp(options: CreateAppOptions = {}): WisleCloudA
   }
 
   const requireAuth = createRequireAuthMiddleware(auth);
-  const requireRunnerAuth = createRequireAuthMiddleware(auth, { allowRunner: true });
+  const requireRunnerAuth = createRequireAuthMiddleware(auth, { requireRunnerOnly: true });
   const app = new Hono<AppEnv>();
 
   app.use('*', metrics.createHttpMiddleware());

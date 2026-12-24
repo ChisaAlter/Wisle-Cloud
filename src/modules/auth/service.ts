@@ -688,6 +688,34 @@ export class AuthService {
   }
 
   /**
+   * Check whether a runner session exists, is not revoked, matches owner & space,
+   * and has more than `minRemainingMs` remaining according to AuthService's clock.
+   */
+  isRunnerSessionUsable(input: {
+    sessionId: string;
+    executionOwnerId: string;
+    spaceId: string;
+    minRemainingMs: number;
+  }): boolean {
+    if (!isRunnerSessionId(input.sessionId)) {
+      return false;
+    }
+    const session = this.db
+      .select()
+      .from(authSessions)
+      .where(eq(authSessions.id, input.sessionId))
+      .get();
+    if (!session || session.revokedAtMs !== null) {
+      return false;
+    }
+    if (session.userId !== input.executionOwnerId || session.spaceId !== input.spaceId) {
+      return false;
+    }
+    const minRemainingMs = Math.max(0, input.minRemainingMs);
+    return session.expiresAtMs - Date.now() > minRemainingMs;
+  }
+
+  /**
    * Revoke an issued sandbox runner session immediately.
    */
   revokeRunnerSession(sessionId: string): void {
@@ -697,6 +725,38 @@ export class AuthService {
       .where(eq(authSessions.id, sessionId))
       .get();
     this.revokeSessionFamiliesSync(row ? [row.familyId] : [], sessionId);
+  }
+
+  /**
+   * Revoke all active sandbox runner (`rses_`) sessions for a space, optionally preserving one.
+   * Never affects interactive user login sessions.
+   */
+  revokeSpaceRunnerSessions(spaceId: string, keepSessionId?: string): number {
+    const now = Date.now();
+    const revokedIds = this.db.transaction(
+      (tx) => {
+        const rows = tx
+          .select({ id: authSessions.id })
+          .from(authSessions)
+          .where(and(eq(authSessions.spaceId, spaceId), isNull(authSessions.revokedAtMs)))
+          .all()
+          .filter((row) => isRunnerSessionId(row.id) && row.id !== keepSessionId);
+        if (rows.length === 0) {
+          return [] as string[];
+        }
+        const ids = rows.map((row) => row.id);
+        tx.update(authSessions)
+          .set({ revokedAtMs: now })
+          .where(and(inArray(authSessions.id, ids), isNull(authSessions.revokedAtMs)))
+          .run();
+        return ids;
+      },
+      { behavior: 'immediate' },
+    );
+    for (const sessionId of revokedIds) {
+      this.notifySessionRevoked(sessionId);
+    }
+    return revokedIds.length;
   }
 
   async registerWithPassword(input: {
@@ -1568,7 +1628,7 @@ export class AuthService {
 
   async verifyBearerToken(
     token: string,
-    opts?: { allowRunner?: boolean },
+    opts?: { allowRunner?: boolean; requireRunnerOnly?: boolean },
   ): Promise<{
     actorUserId: string;
     sessionId: string;
@@ -1596,7 +1656,16 @@ export class AuthService {
         });
       }
       const sessionKind: SessionKind = isRunnerSessionId(claims.sid) ? 'runner' : 'user';
-      if (sessionKind === 'runner' && opts?.allowRunner !== true) {
+      if (opts?.requireRunnerOnly === true) {
+        if (sessionKind !== 'runner') {
+          throw new AppError({
+            code: 'AUTH_FORBIDDEN',
+            status: 403,
+            message: 'Runner control token is required for this endpoint',
+            details: { reason: 'runner_session_required' },
+          });
+        }
+      } else if (sessionKind === 'runner' && opts?.allowRunner !== true) {
         throw new AppError({
           code: 'AUTH_FORBIDDEN',
           status: 403,

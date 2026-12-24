@@ -227,10 +227,10 @@ function bindBaseMethod(target, methodName) {
  * returning an idempotent restoration function.
  * @param {any} base
  * @param {{ url: string, token: string, strict: boolean }} control
- * @param {{ fetchImpl: typeof fetch, now: () => number, strict: boolean }} opts
+ * @param {{ fetchImpl: typeof fetch, now: () => number, strict: boolean, onMiss?: ((info: { action: string, ref: string, data: any }) => unknown) | null }} opts
  * @returns {() => void}
  */
-function decorateCredentialsInstance(base, control, { fetchImpl, now, strict }) {
+function decorateCredentialsInstance(base, control, { fetchImpl, now, strict, onMiss }) {
   const methods = ['resolve', 'describe', 'readRecord', 'listRecords'];
   /** @type {Map<string, { ownDesc: PropertyDescriptor | undefined, fn: Function | null }>} */
   const originals = new Map();
@@ -262,6 +262,12 @@ function decorateCredentialsInstance(base, control, { fetchImpl, now, strict }) 
         };
       }
     }
+    if (res.status === 'miss' && res.data?.localFallback === false) {
+      if (typeof onMiss === 'function') {
+        await onMiss({ action: 'resolve-ref', ref, data: res.data });
+      }
+      return undefined;
+    }
     if (res.status === 'unavailable' && shouldFailStrict(res)) {
       throw res.error;
     }
@@ -280,6 +286,9 @@ function decorateCredentialsInstance(base, control, { fetchImpl, now, strict }) 
         ...(typeof info.masked === 'string' ? { masked: info.masked } : {}),
       };
     }
+    if (res.status === 'miss' && res.data?.localFallback === false) {
+      return { configured: false, writable: false };
+    }
     if (res.status === 'unavailable' && shouldFailStrict(res)) {
       throw res.error;
     }
@@ -292,6 +301,9 @@ function decorateCredentialsInstance(base, control, { fetchImpl, now, strict }) 
     if (res.status === 'hit') {
       const sanitized = sanitizeCloudCredentialRecord(res.data, now);
       if (sanitized !== undefined) return sanitized;
+    }
+    if (res.status === 'miss' && res.data?.localFallback === false) {
+      return undefined;
     }
     if (res.status === 'unavailable' && shouldFailStrict(res)) {
       throw res.error;
@@ -306,16 +318,24 @@ function decorateCredentialsInstance(base, control, { fetchImpl, now, strict }) 
     if (res.status === 'unavailable' && shouldFailStrict(res)) {
       throw res.error;
     }
+    const filterLocalModelKeys = res.data?.localFallback === false;
+    const filteredBaseEntries = (Array.isArray(baseEntries) ? baseEntries : []).filter((entry) => {
+      if (!entry || !entry.key) return false;
+      if (filterLocalModelKeys && String(entry.key).startsWith('llm-pi-ai/')) {
+        return false;
+      }
+      return true;
+    });
     if (res.status !== 'hit') {
-      return baseEntries;
+      return filterLocalModelKeys ? filteredBaseEntries : baseEntries;
     }
     const rawCloud = Array.isArray(res.data.records)
       ? res.data.records
       : (Array.isArray(res.data.items) ? res.data.items : []);
     /** @type {Map<string, { key: any, kind: any }>} */
     const merged = new Map();
-    for (const entry of Array.isArray(baseEntries) ? baseEntries : []) {
-      if (entry && entry.key) merged.set(String(entry.key), entry);
+    for (const entry of filteredBaseEntries) {
+      merged.set(String(entry.key), entry);
     }
     for (const entry of rawCloud) {
       if (entry && entry.key) {
@@ -345,7 +365,7 @@ function decorateCredentialsInstance(base, control, { fetchImpl, now, strict }) 
  * Hot-decorate `ctx.credentials` when desktop install-control credentials channel is configured.
  * Automatically restores original methods when the Cordis effect disposes.
  * @param {any} ctx
- * @param {{ env?: Record<string, string | undefined>, token?: string, fetchImpl?: typeof fetch, now?: () => number, strict?: boolean }} [options]
+ * @param {{ env?: Record<string, string | undefined>, token?: string, fetchImpl?: typeof fetch, now?: () => number, strict?: boolean, onMiss?: (info: { action: string, ref: string, data: any }) => unknown }} [options]
  * @returns {{ active: boolean, dispose: () => void }}
  */
 export function registerCloudCredentialDecorator(ctx, options = {}) {
@@ -359,6 +379,7 @@ export function registerCloudCredentialDecorator(ctx, options = {}) {
   }
   const now = typeof options.now === 'function' ? options.now : () => Date.now();
   const strict = typeof options.strict === 'boolean' ? options.strict : control.strict;
+  const onMiss = typeof options.onMiss === 'function' ? options.onMiss : null;
 
   /** @type {(() => void) | null} */
   let restoreFn = null;
@@ -373,7 +394,7 @@ export function registerCloudCredentialDecorator(ctx, options = {}) {
     const base = credCtx?.credentials;
     if (!base || typeof base !== 'object') return undefined;
     dispose();
-    restoreFn = decorateCredentialsInstance(base, control, { fetchImpl, now, strict });
+    restoreFn = decorateCredentialsInstance(base, control, { fetchImpl, now, strict, onMiss });
     const effectHost = typeof credCtx.effect === 'function' ? credCtx : (typeof ctx?.effect === 'function' ? ctx : null);
     if (effectHost) {
       effectHost.effect(() => dispose, 'dsh-cloud: cloud-credential-decorator');
