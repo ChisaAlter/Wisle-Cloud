@@ -31,12 +31,22 @@ async function registerUserAndSpace(baseUrl: string, username: string) {
   };
 }
 
+const MACHINE_PROXY_429 = 'mch_11112222333344445555666677778888';
+const MACHINE_WS_MUX = 'mch_22223333444455556666777788889999';
+const MACHINE_LARGE_IMG = 'mch_3333444455556666777788889999aaaa';
+
 async function registerAndConnectDevice(
   baseUrl: string,
   wsBaseUrl: string,
   token: string,
   spaceId: string,
   name: string,
+  options?: {
+    machineId?: string;
+    enableCloudShare?: boolean;
+    sessions?: Array<{ sessionId: string; workspaceId: string; title?: string }>;
+    bots?: Array<{ id: string; name: string }>;
+  },
 ) {
   const reg = await apiJson(baseUrl, '/api/v1/devices/register', {
     method: 'POST',
@@ -48,11 +58,29 @@ async function registerAndConnectDevice(
       arch: 'x64',
       clientVersion: '0.4.0',
       protocolVersion: '1.0',
+      ...(options?.machineId ? { machineId: options.machineId } : {}),
     },
   });
   expect(reg.status).toBe(201);
   const deviceId = (reg.json.data.deviceId ?? reg.json.data.device?.id) as string;
   const deviceSecret = reg.json.data.deviceSecret as string;
+
+  if (options?.enableCloudShare && options.machineId) {
+    const shareRes = await apiJson(
+      baseUrl,
+      `/api/v1/spaces/${spaceId}/devices/${deviceId}/cloud-share`,
+      {
+        method: 'PUT',
+        token,
+        body: {
+          enabled: true,
+          machineId: options.machineId,
+          shareCapabilities: ['conversations', 'workspaces', 'bots', 'streams'],
+        },
+      },
+    );
+    expect(shareRes.status).toBe(200);
+  }
 
   const ws = new WebSocket(`${wsBaseUrl}/api/v1/devices/tunnel`);
   await waitForWsOpen(ws);
@@ -64,9 +92,60 @@ async function registerAndConnectDevice(
       deviceSecret,
       clientVersion: '0.4.0',
       protocolVersion: '1.0',
+      ...(options?.machineId ? { machineId: options.machineId } : {}),
+      ...(options?.enableCloudShare
+        ? {
+            cloudShareEnabled: true,
+            shareCapabilities: ['conversations', 'workspaces', 'bots', 'streams'],
+          }
+        : {}),
     }),
   );
   await ackPromise;
+
+  if (options?.enableCloudShare && options.machineId) {
+    ws.send(
+      JSON.stringify({
+        type: 'share.state_sync',
+        machineId: options.machineId,
+        deviceId,
+        enabled: true,
+        shareCapabilities: ['conversations', 'workspaces', 'bots', 'streams'],
+      }),
+    );
+    const sessions = options.sessions ?? [];
+    const workspaceIds = Array.from(new Set(sessions.map((s) => s.workspaceId)));
+    ws.send(
+      JSON.stringify({
+        type: 'share.catalog_sync',
+        machineId: options.machineId,
+        deviceId,
+        hostName: `${name}.local`,
+        platform: 'linux',
+        generatedAtMs: Date.now(),
+        workspaces: workspaceIds.map((workspaceId) => ({
+          workspaceId,
+          title: `Workspace ${workspaceId}`,
+          path: `/repo/${workspaceId}`,
+          sessionIds: sessions.filter((s) => s.workspaceId === workspaceId).map((s) => s.sessionId),
+        })),
+        sessions: sessions.map((s) => ({
+          sessionId: s.sessionId,
+          workspaceId: s.workspaceId,
+          cwd: `/repo/${s.workspaceId}`,
+          updatedAtMs: Date.now(),
+          projections: { asOfSeq: 1, values: { title: s.title ?? s.sessionId } },
+        })),
+        bots: (options.bots ?? []).map((b) => ({
+          id: b.id,
+          name: b.name,
+          status: 'online',
+        })),
+      }),
+    );
+    await new Promise((r) => setTimeout(r, 60));
+  }
+
   return { deviceId, deviceSecret, ws };
 }
 
@@ -77,13 +156,13 @@ function sendRawWsFramesAfterUpgrade(
   baseUrl: string,
   path: string,
   rawFrameBytes: Buffer,
-  options: { subprotocol?: string } = {},
+  options: { subprotocol?: string; authorization?: string; delayMs?: number } = {},
 ): Promise<{ upgraded: boolean; closed: boolean }> {
   const parsed = new URL(baseUrl);
   const host = parsed.hostname;
   const port = Number(parsed.port);
 
-  return new Promise((resolve, reject) => {
+  return new Promise((resolve) => {
     let upgraded = false;
     let headerBuf = '';
     const socket = createConnection({ host, port }, () => {
@@ -97,6 +176,9 @@ function sendRawWsFramesAfterUpgrade(
       ];
       if (options.subprotocol) {
         headers.push(`Sec-WebSocket-Protocol: ${options.subprotocol}`);
+      }
+      if (options.authorization) {
+        headers.push(`Authorization: ${options.authorization}`);
       }
       headers.push('', '');
       socket.write(headers.join('\r\n'));
@@ -113,7 +195,15 @@ function sendRawWsFramesAfterUpgrade(
         if (headerBuf.includes('\r\n\r\n')) {
           upgraded = headerBuf.startsWith('HTTP/1.1 101');
           if (upgraded) {
-            socket.write(rawFrameBytes);
+            if (options.delayMs && options.delayMs > 0) {
+              setTimeout(() => {
+                if (!socket.destroyed) {
+                  socket.write(rawFrameBytes);
+                }
+              }, options.delayMs);
+            } else {
+              socket.write(rawFrameBytes);
+            }
           } else {
             clearTimeout(timeout);
             socket.destroy();
@@ -160,6 +250,11 @@ describe('WebSocket connection error handling, payload limits, and per-device RP
             user.token,
             user.spaceId,
             'healthy-dev',
+            {
+              machineId: MACHINE_WS_MUX,
+              enableCloudShare: true,
+              sessions: [{ sessionId: 'ses_mux_keepalive', workspaceId: 'ws_mux_keepalive' }],
+            },
           );
 
           const healthyMobileWs = new WebSocket(`${server.wsBaseUrl}/mobile/v2/ws`, ['wisle.v1'], {
@@ -169,25 +264,23 @@ describe('WebSocket connection error handling, payload limits, and per-device RP
           await nextWsJson(healthyMobileWs, (m) => m.type === 'mobile.hello_ack');
 
           const oversizedPayload = 'A'.repeat(80 * 1024);
-          // 1. Oversized frames (> maxPayload) against all 3 endpoints
-          const endpoints: Array<{ path: string; protocols?: string[] }> = [
+          // 1. Oversized frames (> maxPayload) against all 3 endpoints must close with 1009
+          const endpoints: Array<{ path: string; protocols?: string[]; needsAuth?: boolean }> = [
             { path: '/api/v1/devices/tunnel' },
             { path: '/mobile/v2/ws', protocols: ['wisle.v1'] },
-            { path: `/spaces/${user.spaceId}/api/remote.mux`, protocols: ['wisle.v1'] },
+            { path: `/spaces/${user.spaceId}/api/remote.mux`, protocols: ['wisle.v1'], needsAuth: true },
           ];
 
           for (const ep of endpoints) {
             const client = new WebSocket(`${server.wsBaseUrl}${ep.path}`, ep.protocols, {
-              headers: ep.path.includes('/spaces/')
-                ? { authorization: `Bearer ${user.token}` }
-                : undefined,
+              headers: ep.needsAuth ? { authorization: `Bearer ${user.token}` } : undefined,
             });
             client.on('error', () => {});
             const closePromise = waitForWsClose(client);
             await waitForWsOpen(client);
             client.send(oversizedPayload);
             const closed = await closePromise;
-            expect(closed.code).toBeGreaterThanOrEqual(1000);
+            expect(closed.code).toBe(1009);
           }
 
           // 2. Malformed frames: invalid RSV1 bit set (0xc1) and invalid UTF-8 payload (0xff 0xfe)
@@ -199,7 +292,11 @@ describe('WebSocket connection error handling, payload limits, and per-device RP
               server.baseUrl,
               ep.path,
               invalidRsvFrame,
-              { subprotocol: ep.protocols?.[0] },
+              {
+                subprotocol: ep.protocols?.[0],
+                authorization: ep.needsAuth ? `Bearer ${user.token}` : undefined,
+                delayMs: ep.needsAuth ? 50 : 0,
+              },
             );
             expect(rsvRes.upgraded).toBe(true);
             expect(rsvRes.closed).toBe(true);
@@ -208,7 +305,11 @@ describe('WebSocket connection error handling, payload limits, and per-device RP
               server.baseUrl,
               ep.path,
               invalidUtf8Frame,
-              { subprotocol: ep.protocols?.[0] },
+              {
+                subprotocol: ep.protocols?.[0],
+                authorization: ep.needsAuth ? `Bearer ${user.token}` : undefined,
+                delayMs: ep.needsAuth ? 50 : 0,
+              },
             );
             expect(utf8Res.upgraded).toBe(true);
             expect(utf8Res.closed).toBe(true);
@@ -390,7 +491,7 @@ describe('WebSocket connection error handling, payload limits, and per-device RP
         expect(receivedStreams).toEqual([]);
         expect(server.ctx.services.devices.registry.listActiveRpcs(devA.deviceId)).toHaveLength(1);
 
-        // Verify structured warning logs emitted without payload data
+        // Verify structured warning log emitted immediately for first drop without payload data
         const droppedLogs = warnSpy.mock.calls
           .map((call) => {
             try {
@@ -400,9 +501,10 @@ describe('WebSocket connection error handling, payload limits, and per-device RP
             }
           })
           .filter((entry) => entry?.event === 'device_rpc_frame_dropped');
-        expect(droppedLogs.length).toBeGreaterThanOrEqual(2);
+        expect(droppedLogs.length).toBe(1);
         expect(droppedLogs[0].senderDeviceId).toBe(devB.deviceId);
         expect(droppedLogs[0].rpcId).toBe('shared_rpc_001');
+        expect(droppedLogs[0].droppedCount).toBe(1);
         expect(JSON.stringify(droppedLogs)).not.toContain('should-not-log');
 
         // Now Device A sends its real stream + response
@@ -702,12 +804,19 @@ describe('WebSocket connection error handling, payload limits, and per-device RP
   it('allows legitimate large device/mobile frames and disconnects unauthenticated connections exceeding wsPreAuthMaxBytes', async () => {
     await withTempCloudServer({}, async ({ server }) => {
       const user = await registerUserAndSpace(server.baseUrl, 'large_frame_user');
+      const localSesId = 'ses_large_5imgs_local';
+      const peerSesId = `peer~${MACHINE_LARGE_IMG}~${localSesId}`;
       const dev = await registerAndConnectDevice(
         server.baseUrl,
         server.wsBaseUrl,
         user.token,
         user.spaceId,
         'large-payload-dev',
+        {
+          machineId: MACHINE_LARGE_IMG,
+          enableCloudShare: true,
+          sessions: [{ sessionId: localSesId, workspaceId: 'ws_large_img', title: 'Large Image Session' }],
+        },
       );
 
       // 1. Device tunnel returns a 2 MiB image base64 response (~2.7 MiB)
@@ -759,20 +868,24 @@ describe('WebSocket connection error handling, payload limits, and per-device RP
       const handoffResult = (await handoffRpcP) as { packBase64: string };
       expect(handoffResult.packBase64.length).toBe(handoffPackBase64.length);
 
-      // 3. Mobile client sends session.prompt with 5 x 2 MB images (~13.5 MiB) without disconnect
+      // 3. Mobile client sends session.prompt with 5 x 2 MB images (~13.5 MiB) to a real session
+      //    and verifies the device tunnel receives all 5 images intact
       const mobileWs = new WebSocket(`${server.wsBaseUrl}/mobile/v2/ws`, ['wisle.v1'], {
         headers: { authorization: `Bearer ${user.token}` },
       });
       await waitForWsOpen(mobileWs);
       await nextWsJson(mobileWs, (m) => m.type === 'mobile.hello_ack');
 
-      const singleImgB64 = Buffer.alloc(2 * 1024 * 1024, 0x77).toString('base64');
       const images = Array.from({ length: 5 }, (_, idx) => ({
         type: 'image',
         mimeType: 'image/png',
         name: `img_${idx}.png`,
-        data: singleImgB64,
+        data: Buffer.alloc(2 * 1024 * 1024, 0x70 + idx).toString('base64'),
       }));
+      const devicePromptReqP = nextWsJson(
+        dev.ws,
+        (m) => m.type === 'rpc.request' && m.method === 'host.session.prompt',
+      );
       const promptRespP = nextWsJson(
         mobileWs,
         (m) =>
@@ -785,36 +898,459 @@ describe('WebSocket connection error handling, payload limits, and per-device RP
           requestId: 'req_5imgs',
           method: 'session.prompt',
           payload: {
-            sessionId: 'ses_large_test',
+            sessionId: peerSesId,
             content: images,
           },
         }),
       );
+
+      const devicePromptReq = await devicePromptReqP;
+      expect(devicePromptReq.params.sessionId).toBe(localSesId);
+      expect(Array.isArray(devicePromptReq.params.content)).toBe(true);
+      expect(devicePromptReq.params.content).toHaveLength(5);
+      for (let idx = 0; idx < 5; idx++) {
+        const expectedImg = images[idx]!;
+        expect(devicePromptReq.params.content[idx].name).toBe(expectedImg.name);
+        expect(devicePromptReq.params.content[idx].mimeType).toBe(expectedImg.mimeType);
+        expect(devicePromptReq.params.content[idx].data).toBe(expectedImg.data);
+      }
+      dev.ws.send(
+        JSON.stringify({
+          type: 'rpc.response',
+          rpcId: devicePromptReq.rpcId,
+          ok: true,
+          result: { accepted: true, imageCount: 5 },
+        }),
+      );
+
       const promptResp = await promptRespP;
       expect(promptResp.requestId ?? promptResp.payload?.requestId).toBe('req_5imgs');
+      expect(promptResp.payload?.ok).toBe(true);
+      expect(promptResp.payload?.value).toEqual({ accepted: true, imageCount: 5 });
       expect(mobileWs.readyState).toBe(WebSocket.OPEN);
 
-      // 4. Unauthenticated device tunnel connection exceeding wsPreAuthMaxBytes (default 64 KiB) is disconnected
+      // 4. Unauthenticated device tunnel connection exceeding wsPreAuthMaxBytes (default 64 KiB) closes with 1006
       const unauthDevWs = new WebSocket(`${server.wsBaseUrl}/api/v1/devices/tunnel`);
       unauthDevWs.on('error', () => {});
       const unauthDevCloseP = waitForWsClose(unauthDevWs);
       await waitForWsOpen(unauthDevWs);
       unauthDevWs.send(JSON.stringify({ type: 'device.hello', pad: 'X'.repeat(80 * 1024) }));
       const unauthDevClosed = await unauthDevCloseP;
-      expect(unauthDevClosed.code).toBeGreaterThanOrEqual(1000);
+      expect(unauthDevClosed.code).toBe(1006);
 
-      // 5. Unauthenticated first-frame-auth mobile connection exceeding wsPreAuthMaxBytes is disconnected
+      // 5. Unauthenticated first-frame-auth mobile connection exceeding wsPreAuthMaxBytes closes with 1006
       const unauthMobileWs = new WebSocket(`${server.wsBaseUrl}/mobile/v2/ws`, ['wisle.v1']);
       unauthMobileWs.on('error', () => {});
       const unauthMobileCloseP = waitForWsClose(unauthMobileWs);
       await waitForWsOpen(unauthMobileWs);
       unauthMobileWs.send(JSON.stringify({ type: 'mobile.auth', token: 'Y'.repeat(80 * 1024) }));
       const unauthMobileClosed = await unauthMobileCloseP;
-      expect(unauthMobileClosed.code).toBeGreaterThanOrEqual(1000);
+      expect(unauthMobileClosed.code).toBe(1006);
 
       dev.ws.close();
       mobileWs.close();
       await Promise.all([waitForWsClose(dev.ws), waitForWsClose(mobileWs)]);
     });
   }, 30_000);
+
+  it('returns HTTP 429 RATE_LIMITED from space proxy /api/session/page and /dsh-bots/rpc when device RPC quota is full', async () => {
+    await withTempCloudServer(
+      {
+        config: {
+          maxInFlightRpcsPerDevice: 2,
+        },
+      },
+      async ({ server }) => {
+        const user = await registerUserAndSpace(server.baseUrl, 'proxy_429_user');
+        const localSesId = 'ses_proxy_429';
+        const localBotId = 'bot_proxy_429';
+        const peerSesId = `peer~${MACHINE_PROXY_429}~${localSesId}`;
+        const peerBotId = `peer~${MACHINE_PROXY_429}~${localBotId}`;
+
+        const dev = await registerAndConnectDevice(
+          server.baseUrl,
+          server.wsBaseUrl,
+          user.token,
+          user.spaceId,
+          'proxy-429-dev',
+          {
+            machineId: MACHINE_PROXY_429,
+            enableCloudShare: true,
+            sessions: [{ sessionId: localSesId, workspaceId: 'ws_proxy_429' }],
+            bots: [{ id: localBotId, name: 'Rate Limited Bot' }],
+          },
+        );
+
+        const inFlight: Array<Promise<unknown>> = [];
+        for (let i = 0; i < 2; i++) {
+          const p = server.ctx.services.devices.dispatchDeviceRpc({
+            actorUserId: user.userId,
+            deviceId: dev.deviceId,
+            rpcId: `fill_${i}`,
+            method: 'git.status',
+            params: {},
+            timeoutMs: 10_000,
+          });
+          p.catch(() => {});
+          inFlight.push(p);
+        }
+
+        try {
+          const pageRes = await fetch(
+            `${server.baseUrl}/spaces/${user.spaceId}/api/session/page`,
+            {
+              method: 'POST',
+              headers: {
+                authorization: `Bearer ${user.token}`,
+                'content-type': 'application/json',
+                'x-wisle-space-id': user.spaceId,
+              },
+              body: JSON.stringify({ sessionId: peerSesId }),
+            },
+          );
+          expect(pageRes.status).toBe(429);
+          const pageBody = (await pageRes.json()) as {
+            ok: boolean;
+            error: { code: string };
+          };
+          expect(pageBody.ok).toBe(false);
+          expect(pageBody.error.code).toBe('RATE_LIMITED');
+
+          const botRes = await fetch(`${server.baseUrl}/spaces/${user.spaceId}/dsh-bots/rpc`, {
+            method: 'POST',
+            headers: {
+              authorization: `Bearer ${user.token}`,
+              'content-type': 'application/json',
+              'x-wisle-space-id': user.spaceId,
+            },
+            body: JSON.stringify({
+              method: 'bots.memory.read',
+              params: { botId: peerBotId },
+            }),
+          });
+          expect(botRes.status).toBe(429);
+          const botBody = (await botRes.json()) as {
+            ok: boolean;
+            error: { code: string };
+          };
+          expect(botBody.ok).toBe(false);
+          expect(botBody.error.code).toBe('RATE_LIMITED');
+        } finally {
+          for (let i = 0; i < 2; i++) {
+            dev.ws.send(
+              JSON.stringify({ type: 'rpc.response', rpcId: `fill_${i}`, ok: true, result: {} }),
+            );
+          }
+          await Promise.allSettled(inFlight);
+          dev.ws.close();
+          await waitForWsClose(dev.ws);
+        }
+      },
+    );
+  });
+
+  it('truncates logged rpcId and coalesces repeated device_rpc_frame_dropped warnings per connection without timers', async () => {
+    let nowMs = 1_000;
+    const registry = new DeviceTunnelRegistry({
+      droppedFrameLogWindowMs: 5_000,
+      now: () => nowMs,
+    });
+    const socket = { readyState: 1, send: vi.fn(), close: vi.fn() } as unknown as WebSocket;
+    registry.registerConnection({
+      deviceId: 'dev_log_test',
+      spaceId: 'spc_1',
+      ownerUserId: 'usr_1',
+      clientVersion: '0.4.0',
+      trustMode: 'enforce',
+      sealIntact: true,
+      socket,
+      connectedAtMs: nowMs,
+      lastHeartbeatMs: nowMs,
+      activeJobs: 0,
+    });
+
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const parseDropLogs = () =>
+        warnSpy.mock.calls
+          .map((call) => {
+            try {
+              return JSON.parse(String(call[0]));
+            } catch {
+              return null;
+            }
+          })
+          .filter((entry) => entry?.event === 'device_rpc_frame_dropped');
+
+      // Protocol still accepts >128-char rpcId without restriction
+      const longValidRpcId = `rpc_${'v'.repeat(200)}`;
+      const longRpcPromise = registry.dispatchRpc({
+        rpcId: longValidRpcId,
+        deviceId: 'dev_log_test',
+        spaceId: 'spc_1',
+        actorUserId: 'usr_1',
+        executionOwnerId: 'usr_1',
+        permissionTier: 'read-only',
+        method: 'ping',
+        params: {},
+        timeoutMs: 5_000,
+      });
+      registry.handleRpcResponse('dev_log_test', socket, {
+        rpcId: longValidRpcId,
+        ok: true,
+        result: { longOk: true },
+      });
+      await expect(longRpcPromise).resolves.toEqual({ longOk: true });
+
+      // 1st dropped frame with 256-char rpcId logs immediately with rpcId truncated to 128 chars
+      const longDroppedRpcId = `drop_${'x'.repeat(251)}`;
+      registry.handleRpcResponse('dev_log_test', socket, {
+        rpcId: longDroppedRpcId,
+        ok: true,
+      });
+      let logs = parseDropLogs();
+      expect(logs).toHaveLength(1);
+      expect(logs[0].rpcId).toHaveLength(128);
+      expect(logs[0].rpcId).toBe(longDroppedRpcId.slice(0, 128));
+      expect(logs[0].droppedCount).toBe(1);
+
+      // 3 more drops within the 5000ms window are coalesced (no extra log yet)
+      nowMs += 1_000;
+      registry.handleRpcStream('dev_log_test', socket, {
+        rpcId: 'drop_2',
+        seq: 1,
+        channel: 'stdout',
+        data: 'a',
+      });
+      nowMs += 1_000;
+      registry.handleRpcStream('dev_log_test', socket, {
+        rpcId: 'drop_3',
+        seq: 2,
+        channel: 'stdout',
+        data: 'b',
+      });
+      nowMs += 1_000;
+      registry.handleRpcResponse('dev_log_test', socket, {
+        rpcId: 'drop_4',
+        ok: true,
+      });
+      expect(parseDropLogs()).toHaveLength(1);
+
+      // Next drop after window expires writes summary including suppressed count (3 + 1 = 4)
+      nowMs += 2_000; // total elapsed = 5000ms
+      registry.handleRpcResponse('dev_log_test', socket, {
+        rpcId: 'drop_5',
+        ok: true,
+      });
+      logs = parseDropLogs();
+      expect(logs).toHaveLength(2);
+      expect(logs[1].droppedCount).toBe(4);
+      expect(logs[1].rpcId).toBe('drop_5');
+
+      // Two more drops within new window, then connection closes -> flushes suppressedCount = 2 and cleans state
+      nowMs += 500;
+      registry.handleRpcResponse('dev_log_test', socket, { rpcId: 'drop_6', ok: true });
+      registry.handleRpcResponse('dev_log_test', socket, { rpcId: 'drop_7', ok: true });
+      expect(parseDropLogs()).toHaveLength(2);
+
+      registry.unregisterConnection('dev_log_test', socket);
+      logs = parseDropLogs();
+      expect(logs).toHaveLength(3);
+      expect(logs[2].droppedCount).toBe(2);
+      expect(logs[2].rpcId).toBe('drop_7');
+
+      // Re-registering/closing without new drops does not emit duplicate summary
+      registry.closeAll();
+      expect(parseDropLogs()).toHaveLength(3);
+    } finally {
+      warnSpy.mockRestore();
+      registry.closeAll();
+    }
+  });
+
+  it('does not register session/user/context entries or event subscriptions when MobileGateway socket closes during async auth', async () => {
+    await withTempCloudServer({}, async ({ server }) => {
+      const user = await registerUserAndSpace(server.baseUrl, 'mobile_close_during_auth');
+      const { auth, mobileGateway, liveShare } = server.ctx.services;
+
+      const realVerified = await auth.verifyBearerToken(user.token);
+      let resolveVerify!: (v: Awaited<ReturnType<typeof auth.verifyBearerToken>>) => void;
+      const verifySpy = vi.spyOn(auth, 'verifyBearerToken').mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveVerify = resolve;
+          }),
+      );
+      const subscribeBotEventsSpy = liveShare
+        ? vi.spyOn(liveShare, 'subscribeBotEvents')
+        : null;
+
+      const fakeSocket = Object.assign(new EventEmitter(), {
+        readyState: WebSocket.OPEN as number,
+        send: vi.fn(),
+        close: vi.fn(),
+        terminate: vi.fn(),
+      });
+
+      const req = {
+        url: '/mobile/v2/ws',
+        headers: { authorization: `Bearer ${user.token}` },
+        socket: new EventEmitter(),
+      } as unknown as IncomingMessage;
+
+      try {
+        mobileGateway.handleConnection(fakeSocket as unknown as WebSocket, req);
+
+        // Queue an event subscription frame before auth finishes
+        fakeSocket.emit(
+          'message',
+          Buffer.from(
+            JSON.stringify({
+              type: 'dshBots.events.subscribe',
+              requestId: 'sub_before_close',
+              spaceId: user.spaceId,
+            }),
+          ),
+        );
+
+        // Close socket before verifyBearerToken resolves
+        fakeSocket.readyState = WebSocket.CLOSED;
+        fakeSocket.emit('close');
+
+        // Now resolve async auth and let pending microtasks settle
+        resolveVerify(realVerified);
+        await new Promise((r) => setTimeout(r, 30));
+
+        const internal = mobileGateway as unknown as {
+          socketsBySession: Map<string, Set<WebSocket>>;
+          socketsByUser: Map<string, Set<WebSocket>>;
+          socketContexts: Map<WebSocket, { userId: string; spaceId: string }>;
+        };
+        expect(internal.socketsBySession.get(realVerified.sessionId)).toBeUndefined();
+        expect(internal.socketsByUser.get(user.userId)).toBeUndefined();
+        expect(internal.socketContexts.has(fakeSocket as unknown as WebSocket)).toBe(false);
+        expect(fakeSocket.send).not.toHaveBeenCalled();
+        if (subscribeBotEventsSpy) {
+          expect(subscribeBotEventsSpy).not.toHaveBeenCalled();
+        }
+      } finally {
+        verifySpy.mockRestore();
+        subscribeBotEventsSpy?.mockRestore();
+      }
+    });
+  });
+
+  it('cancels in-flight RPCs on cancelRpcsForActor revocation and caller AbortSignal abort', async () => {
+    const registry = new DeviceTunnelRegistry();
+    const sentFrames: Array<Record<string, unknown>> = [];
+    const socket = {
+      readyState: 1,
+      send: vi.fn((raw: string) => {
+        sentFrames.push(JSON.parse(raw));
+      }),
+      close: vi.fn(),
+    } as unknown as WebSocket;
+
+    registry.registerConnection({
+      deviceId: 'dev_cancel_test',
+      spaceId: 'spc_1',
+      ownerUserId: 'usr_owner',
+      clientVersion: '0.4.0',
+      trustMode: 'enforce',
+      sealIntact: true,
+      socket,
+      connectedAtMs: Date.now(),
+      lastHeartbeatMs: Date.now(),
+      activeJobs: 0,
+    });
+
+    try {
+      // 1. cancelRpcsForActor cancels only the revoked actor's RPCs
+      const rpcActorA = registry.dispatchRpc({
+        rpcId: 'rpc_actor_a',
+        deviceId: 'dev_cancel_test',
+        spaceId: 'spc_1',
+        actorUserId: 'usr_actor_a',
+        executionOwnerId: 'usr_owner',
+        permissionTier: 'read-only',
+        method: 'git.status',
+        params: {},
+        timeoutMs: 5_000,
+      });
+      const rpcActorB = registry.dispatchRpc({
+        rpcId: 'rpc_actor_b',
+        deviceId: 'dev_cancel_test',
+        spaceId: 'spc_1',
+        actorUserId: 'usr_actor_b',
+        executionOwnerId: 'usr_owner',
+        permissionTier: 'read-only',
+        method: 'git.status',
+        params: {},
+        timeoutMs: 5_000,
+      });
+      expect(registry.getTotalPendingRpcCount()).toBe(2);
+
+      const cancelledCount = registry.cancelRpcsForActor(
+        'dev_cancel_test',
+        'usr_actor_a',
+        'REMOTE_GRANT_REVOKED',
+      );
+      expect(cancelledCount).toBe(1);
+      await expect(rpcActorA).rejects.toMatchObject({
+        code: 'DEVICE_RPC_CANCELLED',
+        status: 409,
+      });
+      expect(
+        sentFrames.some(
+          (f) =>
+            f.type === 'rpc.cancel' &&
+            f.rpcId === 'rpc_actor_a' &&
+            f.reason === 'REMOTE_GRANT_REVOKED',
+        ),
+      ).toBe(true);
+      expect(registry.getTotalPendingRpcCount()).toBe(1);
+
+      // Actor B's RPC still completes normally
+      registry.handleRpcResponse('dev_cancel_test', socket, {
+        rpcId: 'rpc_actor_b',
+        ok: true,
+        result: { actorB: true },
+      });
+      await expect(rpcActorB).resolves.toEqual({ actorB: true });
+      expect(registry.getTotalPendingRpcCount()).toBe(0);
+
+      // 2. Caller AbortSignal aborts in-flight RPC and releases quota
+      const controller = new AbortController();
+      const rpcSignal = registry.dispatchRpc({
+        rpcId: 'rpc_abort_signal',
+        deviceId: 'dev_cancel_test',
+        spaceId: 'spc_1',
+        actorUserId: 'usr_owner',
+        executionOwnerId: 'usr_owner',
+        permissionTier: 'read-only',
+        method: 'git.status',
+        params: {},
+        timeoutMs: 5_000,
+        signal: controller.signal,
+      });
+      expect(registry.getTotalPendingRpcCount()).toBe(1);
+
+      controller.abort('CALLER_ABORTED');
+      await expect(rpcSignal).rejects.toMatchObject({
+        code: 'DEVICE_RPC_CANCELLED',
+        status: 409,
+      });
+      expect(
+        sentFrames.some(
+          (f) =>
+            f.type === 'rpc.cancel' &&
+            f.rpcId === 'rpc_abort_signal' &&
+            f.reason === 'CALLER_ABORTED',
+        ),
+      ).toBe(true);
+      expect(registry.getTotalPendingRpcCount()).toBe(0);
+    } finally {
+      registry.closeAll();
+    }
+  });
 });

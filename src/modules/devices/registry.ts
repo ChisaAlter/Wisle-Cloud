@@ -128,6 +128,21 @@ const DEFAULT_HEARTBEAT_TIMEOUT_MS = 90_000;
 const DEFAULT_HEARTBEAT_SWEEP_INTERVAL_MS = 30_000;
 const DEFAULT_MAX_IN_FLIGHT_RPCS_PER_DEVICE = 32;
 const DEFAULT_MAX_GLOBAL_IN_FLIGHT_RPCS = 1024;
+const DEFAULT_DROPPED_FRAME_LOG_WINDOW_MS = 10_000;
+const MAX_LOGGED_RPC_ID_LEN = 128;
+
+interface DroppedFrameLogState {
+  windowStartMs: number;
+  suppressedCount: number;
+  lastFrameType: 'rpc.stream' | 'rpc.response';
+  lastSenderDeviceId: string;
+  lastRpcId: string;
+  lastReason: string;
+}
+
+function truncateRpcIdForLog(rpcId: string): string {
+  return rpcId.length > MAX_LOGGED_RPC_ID_LEN ? rpcId.slice(0, MAX_LOGGED_RPC_ID_LEN) : rpcId;
+}
 
 export interface DeviceTunnelRegistryOptions {
   heartbeatIntervalMs?: number;
@@ -135,6 +150,7 @@ export interface DeviceTunnelRegistryOptions {
   sweepIntervalMs?: number;
   maxInFlightRpcsPerDevice?: number;
   maxGlobalInFlightRpcs?: number;
+  droppedFrameLogWindowMs?: number;
   now?: () => number;
   onStaleDisconnected?: (conn: ActiveDeviceConnection) => void;
 }
@@ -142,12 +158,14 @@ export interface DeviceTunnelRegistryOptions {
 export class DeviceTunnelRegistry {
   private readonly connections = new Map<string, ActiveDeviceConnection>();
   private readonly pendingRpcsByDevice = new Map<string, Map<string, PendingRpc>>();
+  private readonly droppedFrameLogBySocket = new WeakMap<WebSocket, DroppedFrameLogState>();
   private totalPendingRpcs = 0;
   private readonly heartbeatIntervalMs: number;
   private readonly heartbeatTimeoutMs: number;
   private readonly sweepIntervalMs: number;
   private readonly maxInFlightRpcsPerDevice: number;
   private readonly maxGlobalInFlightRpcs: number;
+  private readonly droppedFrameLogWindowMs: number;
   private readonly now: () => number;
   private readonly onStaleDisconnected?: (conn: ActiveDeviceConnection) => void;
   private pingTimer: ReturnType<typeof setInterval> | null = null;
@@ -176,6 +194,12 @@ export class DeviceTunnelRegistry {
       opts.maxGlobalInFlightRpcs > 0
         ? Math.trunc(opts.maxGlobalInFlightRpcs)
         : DEFAULT_MAX_GLOBAL_IN_FLIGHT_RPCS;
+    this.droppedFrameLogWindowMs =
+      opts.droppedFrameLogWindowMs !== undefined &&
+      Number.isFinite(opts.droppedFrameLogWindowMs) &&
+      opts.droppedFrameLogWindowMs > 0
+        ? Math.trunc(opts.droppedFrameLogWindowMs)
+        : DEFAULT_DROPPED_FRAME_LOG_WINDOW_MS;
     this.now = opts.now ?? (() => Date.now());
     this.onStaleDisconnected = opts.onStaleDisconnected;
   }
@@ -289,6 +313,7 @@ export class DeviceTunnelRegistry {
     for (const [deviceId, conn] of Array.from(this.connections.entries())) {
       if (now - conn.lastHeartbeatMs > this.heartbeatTimeoutMs) {
         this.connections.delete(deviceId);
+        this.flushAndClearDroppedFrameLog(conn.socket);
         expired.push(deviceId);
         try {
           conn.socket.close(4000, 'HEARTBEAT_TIMEOUT');
@@ -320,6 +345,7 @@ export class DeviceTunnelRegistry {
   registerConnection(conn: ActiveDeviceConnection): void {
     const existing = this.connections.get(conn.deviceId);
     if (existing && existing.socket !== conn.socket) {
+      this.flushAndClearDroppedFrameLog(existing.socket);
       try {
         existing.socket.close(4008, 'SESSION_REPLACED');
       } catch {
@@ -343,6 +369,7 @@ export class DeviceTunnelRegistry {
     const existing = this.connections.get(deviceId);
     if (existing && existing.socket === socket) {
       this.connections.delete(deviceId);
+      this.flushAndClearDroppedFrameLog(socket);
       if (this.connections.size === 0) {
         this.stopHeartbeatSweep();
       }
@@ -506,6 +533,7 @@ export class DeviceTunnelRegistry {
     const conn = this.connections.get(deviceId);
     if (conn) {
       this.connections.delete(deviceId);
+      this.flushAndClearDroppedFrameLog(conn.socket);
       if (this.connections.size === 0) {
         this.stopHeartbeatSweep();
       }
@@ -545,6 +573,7 @@ export class DeviceTunnelRegistry {
     const conn = this.connections.get(deviceId);
     if (conn) {
       this.connections.delete(deviceId);
+      this.flushAndClearDroppedFrameLog(conn.socket);
       if (this.connections.size === 0) {
         this.stopHeartbeatSweep();
       }
@@ -817,6 +846,86 @@ export class DeviceTunnelRegistry {
     });
   }
 
+  private flushAndClearDroppedFrameLog(socket: WebSocket): void {
+    const state = this.droppedFrameLogBySocket.get(socket);
+    if (!state) return;
+    this.droppedFrameLogBySocket.delete(socket);
+    if (state.suppressedCount > 0) {
+      console.warn(
+        JSON.stringify({
+          level: 'warn',
+          event: 'device_rpc_frame_dropped',
+          frameType: state.lastFrameType,
+          senderDeviceId: state.lastSenderDeviceId,
+          rpcId: truncateRpcIdForLog(state.lastRpcId),
+          reason: state.lastReason,
+          droppedCount: state.suppressedCount,
+        }),
+      );
+    }
+  }
+
+  private logDroppedRpcFrame(
+    frameType: 'rpc.stream' | 'rpc.response',
+    senderDeviceId: string,
+    senderSocket: WebSocket,
+    rpcId: string,
+    reason: string,
+  ): void {
+    const now = this.now();
+    const state = this.droppedFrameLogBySocket.get(senderSocket);
+    if (!state) {
+      console.warn(
+        JSON.stringify({
+          level: 'warn',
+          event: 'device_rpc_frame_dropped',
+          frameType,
+          senderDeviceId,
+          rpcId: truncateRpcIdForLog(rpcId),
+          reason,
+          droppedCount: 1,
+        }),
+      );
+      this.droppedFrameLogBySocket.set(senderSocket, {
+        windowStartMs: now,
+        suppressedCount: 0,
+        lastFrameType: frameType,
+        lastSenderDeviceId: senderDeviceId,
+        lastRpcId: rpcId,
+        lastReason: reason,
+      });
+      return;
+    }
+
+    if (now - state.windowStartMs < this.droppedFrameLogWindowMs) {
+      state.suppressedCount += 1;
+      state.lastFrameType = frameType;
+      state.lastSenderDeviceId = senderDeviceId;
+      state.lastRpcId = rpcId;
+      state.lastReason = reason;
+      return;
+    }
+
+    const droppedCount = state.suppressedCount + 1;
+    console.warn(
+      JSON.stringify({
+        level: 'warn',
+        event: 'device_rpc_frame_dropped',
+        frameType,
+        senderDeviceId,
+        rpcId: truncateRpcIdForLog(rpcId),
+        reason,
+        droppedCount,
+      }),
+    );
+    state.windowStartMs = now;
+    state.suppressedCount = 0;
+    state.lastFrameType = frameType;
+    state.lastSenderDeviceId = senderDeviceId;
+    state.lastRpcId = rpcId;
+    state.lastReason = reason;
+  }
+
   private resolveOwnedPendingRpc(
     frameType: 'rpc.stream' | 'rpc.response',
     senderDeviceId: string,
@@ -832,16 +941,7 @@ export class DeviceTunnelRegistry {
           : !entry
             ? 'unknown_or_unowned_rpc_id'
             : 'socket_mismatch';
-      console.warn(
-        JSON.stringify({
-          level: 'warn',
-          event: 'device_rpc_frame_dropped',
-          frameType,
-          senderDeviceId,
-          rpcId,
-          reason,
-        }),
-      );
+      this.logDroppedRpcFrame(frameType, senderDeviceId, senderSocket, rpcId, reason);
       return undefined;
     }
     return entry;
@@ -907,6 +1007,7 @@ export class DeviceTunnelRegistry {
       retryable: true,
     });
     for (const [deviceId, conn] of this.connections.entries()) {
+      this.flushAndClearDroppedFrameLog(conn.socket);
       try {
         conn.socket.close(1001, 'SERVER_SHUTDOWN');
       } catch {

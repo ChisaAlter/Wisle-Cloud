@@ -1481,11 +1481,17 @@ export class MobileGatewayService implements DeviceEventBroadcaster {
     const authenticate = async (token: string, requestedSpaceId?: string): Promise<boolean> => {
       try {
         const verified = await this.deps.authService.verifyBearerToken(token);
+        if (socketClosed) {
+          return false;
+        }
         const spaceId = requestedSpaceId || extracted.spaceIdQuery || verified.activeSpaceId;
         const execCtx = this.deps.identityService.resolveExecutionContext(
           verified.actorUserId,
           spaceId,
         );
+        if (socketClosed) {
+          return false;
+        }
         actorUserId = execCtx.actorUserId;
         cleanupPreAuthListener();
         authSessionId = verified.sessionId;
@@ -1533,6 +1539,9 @@ export class MobileGatewayService implements DeviceEventBroadcaster {
         );
         return true;
       } catch (err) {
+        if (socketClosed) {
+          return false;
+        }
         const code = err instanceof AppError ? err.code : 'UNAUTHORIZED';
         socket.close(code === 'RBAC_SPACE_ACCESS_DENIED' ? 4003 : 4001, code);
         return false;

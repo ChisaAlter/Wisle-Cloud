@@ -1367,6 +1367,7 @@ function peerRpcErrorHttpStatus(code: string): number {
     case 'TUNNEL_BACKPRESSURE':
     case 'BACKPRESSURE_OVERFLOW':
     case 'STREAM_LIMIT_EXCEEDED':
+    case 'RATE_LIMITED':
       return 429;
     default:
       return 502;
