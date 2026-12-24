@@ -104,15 +104,6 @@ async function registerAndConnectDevice(
   await ackPromise;
 
   if (options?.enableCloudShare && options.machineId) {
-    ws.send(
-      JSON.stringify({
-        type: 'share.state_sync',
-        machineId: options.machineId,
-        deviceId,
-        enabled: true,
-        shareCapabilities: ['conversations', 'workspaces', 'bots', 'streams'],
-      }),
-    );
     const sessions = options.sessions ?? [];
     const workspaceIds = Array.from(new Set(sessions.map((s) => s.workspaceId)));
     ws.send(
@@ -260,8 +251,12 @@ describe('WebSocket connection error handling, payload limits, and per-device RP
           const healthyMobileWs = new WebSocket(`${server.wsBaseUrl}/mobile/v2/ws`, ['wisle.v1'], {
             headers: { authorization: `Bearer ${user.token}` },
           });
+          const healthyHelloPromise = nextWsJson(
+            healthyMobileWs,
+            (m) => m.type === 'mobile.hello_ack',
+          );
           await waitForWsOpen(healthyMobileWs);
-          await nextWsJson(healthyMobileWs, (m) => m.type === 'mobile.hello_ack');
+          await healthyHelloPromise;
 
           const oversizedPayload = 'A'.repeat(80 * 1024);
           // 1. Oversized frames (> maxPayload) against all 3 endpoints must close with 1009
@@ -873,8 +868,9 @@ describe('WebSocket connection error handling, payload limits, and per-device RP
       const mobileWs = new WebSocket(`${server.wsBaseUrl}/mobile/v2/ws`, ['wisle.v1'], {
         headers: { authorization: `Bearer ${user.token}` },
       });
+      const mobileHelloPromise = nextWsJson(mobileWs, (m) => m.type === 'mobile.hello_ack');
       await waitForWsOpen(mobileWs);
-      await nextWsJson(mobileWs, (m) => m.type === 'mobile.hello_ack');
+      await mobileHelloPromise;
 
       const images = Array.from({ length: 5 }, (_, idx) => ({
         type: 'image',
@@ -1147,21 +1143,142 @@ describe('WebSocket connection error handling, payload limits, and per-device RP
       expect(logs[1].droppedCount).toBe(4);
       expect(logs[1].rpcId).toBe('drop_5');
 
-      // Two more drops within new window, then connection closes -> flushes suppressedCount = 2 and cleans state
+      // Two more drops within new window (including a long rpcId), then connection closes ->
+      // flushes suppressedCount = 2 with truncated rpcId and cleans state
       nowMs += 500;
+      const longCoalescedRpcId = `coalesced_${'y'.repeat(240)}`;
       registry.handleRpcResponse('dev_log_test', socket, { rpcId: 'drop_6', ok: true });
-      registry.handleRpcResponse('dev_log_test', socket, { rpcId: 'drop_7', ok: true });
+      registry.handleRpcResponse('dev_log_test', socket, { rpcId: longCoalescedRpcId, ok: true });
       expect(parseDropLogs()).toHaveLength(2);
+
+      const logStateMap = (
+        registry as unknown as {
+          droppedFrameLogBySocket: WeakMap<WebSocket, { lastRpcId: string }>;
+        }
+      ).droppedFrameLogBySocket;
+      expect(logStateMap.get(socket)?.lastRpcId).toBe(longCoalescedRpcId.slice(0, 128));
+      expect(logStateMap.get(socket)?.lastRpcId).toHaveLength(128);
 
       registry.unregisterConnection('dev_log_test', socket);
       logs = parseDropLogs();
       expect(logs).toHaveLength(3);
       expect(logs[2].droppedCount).toBe(2);
-      expect(logs[2].rpcId).toBe('drop_7');
+      expect(logs[2].rpcId).toHaveLength(128);
+      expect(logs[2].rpcId).toBe(longCoalescedRpcId.slice(0, 128));
+      expect(logStateMap.has(socket)).toBe(false);
 
       // Re-registering/closing without new drops does not emit duplicate summary
       registry.closeAll();
       expect(parseDropLogs()).toHaveLength(3);
+    } finally {
+      warnSpy.mockRestore();
+      registry.closeAll();
+    }
+  });
+
+  it('flushes dropped frame summaries when a connection is replaced and when the replaced socket later closes', () => {
+    let nowMs = 10_000;
+    const registry = new DeviceTunnelRegistry({
+      droppedFrameLogWindowMs: 5_000,
+      now: () => nowMs,
+    });
+    const oldSocket = { readyState: 1, send: vi.fn(), close: vi.fn() } as unknown as WebSocket;
+    const newSocket = { readyState: 1, send: vi.fn(), close: vi.fn() } as unknown as WebSocket;
+
+    registry.registerConnection({
+      deviceId: 'dev_replace_log_test',
+      spaceId: 'spc_1',
+      ownerUserId: 'usr_1',
+      clientVersion: '0.4.0',
+      trustMode: 'enforce',
+      sealIntact: true,
+      socket: oldSocket,
+      connectedAtMs: nowMs,
+      lastHeartbeatMs: nowMs,
+      activeJobs: 0,
+    });
+
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const parseDropLogs = () =>
+        warnSpy.mock.calls
+          .map((call) => {
+            try {
+              return JSON.parse(String(call[0]));
+            } catch {
+              return null;
+            }
+          })
+          .filter((entry) => entry?.event === 'device_rpc_frame_dropped');
+
+      const logStateMap = (
+        registry as unknown as {
+          droppedFrameLogBySocket: WeakMap<WebSocket, { suppressedCount: number }>;
+        }
+      ).droppedFrameLogBySocket;
+
+      // 1. Drops on oldSocket before replacement (1 immediate + 2 coalesced)
+      registry.handleRpcResponse('dev_replace_log_test', oldSocket, { rpcId: 'pre_1', ok: true });
+      nowMs += 200;
+      registry.handleRpcStream('dev_replace_log_test', oldSocket, {
+        rpcId: 'pre_2',
+        seq: 1,
+        channel: 'stdout',
+        data: 'x',
+      });
+      nowMs += 200;
+      registry.handleRpcResponse('dev_replace_log_test', oldSocket, { rpcId: 'pre_3', ok: true });
+      expect(parseDropLogs()).toHaveLength(1);
+      expect(parseDropLogs()[0].droppedCount).toBe(1);
+
+      // Replacing oldSocket with newSocket must flush oldSocket's suppressed count (2) immediately
+      registry.registerConnection({
+        deviceId: 'dev_replace_log_test',
+        spaceId: 'spc_1',
+        ownerUserId: 'usr_1',
+        clientVersion: '0.4.0',
+        trustMode: 'enforce',
+        sealIntact: true,
+        socket: newSocket,
+        connectedAtMs: nowMs,
+        lastHeartbeatMs: nowMs,
+        activeJobs: 0,
+      });
+
+      let logs = parseDropLogs();
+      expect(logs).toHaveLength(2);
+      expect(logs[1].droppedCount).toBe(2);
+      expect(logs[1].rpcId).toBe('pre_3');
+      expect(logStateMap.has(oldSocket)).toBe(false);
+
+      // 2. Replaced oldSocket continues sending RPC frames before closing (1 immediate + 2 coalesced)
+      nowMs += 200;
+      registry.handleRpcResponse('dev_replace_log_test', oldSocket, { rpcId: 'post_1', ok: true });
+      nowMs += 200;
+      registry.handleRpcStream('dev_replace_log_test', oldSocket, {
+        rpcId: 'post_2',
+        seq: 1,
+        channel: 'stdout',
+        data: 'y',
+      });
+      nowMs += 200;
+      registry.handleRpcResponse('dev_replace_log_test', oldSocket, { rpcId: 'post_3', ok: true });
+      expect(parseDropLogs()).toHaveLength(3);
+      expect(parseDropLogs()[2].droppedCount).toBe(1);
+
+      // Closing replaced oldSocket via unregisterConnection flushes remaining 2 drops and cleans state
+      registry.unregisterConnection('dev_replace_log_test', oldSocket);
+      logs = parseDropLogs();
+      expect(logs).toHaveLength(4);
+      expect(logs[3].droppedCount).toBe(2);
+      expect(logs[3].rpcId).toBe('post_3');
+      expect(logStateMap.has(oldSocket)).toBe(false);
+
+      // Total droppedCount across all emitted logs equals total dropped frames (3 pre + 3 post = 6)
+      const totalLoggedDrops = logs.reduce((sum, entry) => sum + Number(entry.droppedCount), 0);
+      expect(totalLoggedDrops).toBe(6);
+      // Active connection remains newSocket
+      expect(registry.getConnection('dev_replace_log_test')?.socket).toBe(newSocket);
     } finally {
       warnSpy.mockRestore();
       registry.closeAll();

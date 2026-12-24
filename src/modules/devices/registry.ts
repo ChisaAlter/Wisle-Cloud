@@ -141,7 +141,10 @@ interface DroppedFrameLogState {
 }
 
 function truncateRpcIdForLog(rpcId: string): string {
-  return rpcId.length > MAX_LOGGED_RPC_ID_LEN ? rpcId.slice(0, MAX_LOGGED_RPC_ID_LEN) : rpcId;
+  // Copy the prefix so the retained log state does not reference the original string.
+  return rpcId.length > MAX_LOGGED_RPC_ID_LEN
+    ? Buffer.from(rpcId.slice(0, MAX_LOGGED_RPC_ID_LEN), 'utf8').toString('utf8')
+    : rpcId;
 }
 
 export interface DeviceTunnelRegistryOptions {
@@ -366,10 +369,10 @@ export class DeviceTunnelRegistry {
   }
 
   unregisterConnection(deviceId: string, socket: WebSocket): void {
+    this.flushAndClearDroppedFrameLog(socket);
     const existing = this.connections.get(deviceId);
     if (existing && existing.socket === socket) {
       this.connections.delete(deviceId);
-      this.flushAndClearDroppedFrameLog(socket);
       if (this.connections.size === 0) {
         this.stopHeartbeatSweep();
       }
@@ -873,6 +876,7 @@ export class DeviceTunnelRegistry {
     reason: string,
   ): void {
     const now = this.now();
+    const loggedRpcId = truncateRpcIdForLog(rpcId);
     const state = this.droppedFrameLogBySocket.get(senderSocket);
     if (!state) {
       console.warn(
@@ -881,7 +885,7 @@ export class DeviceTunnelRegistry {
           event: 'device_rpc_frame_dropped',
           frameType,
           senderDeviceId,
-          rpcId: truncateRpcIdForLog(rpcId),
+          rpcId: loggedRpcId,
           reason,
           droppedCount: 1,
         }),
@@ -891,7 +895,7 @@ export class DeviceTunnelRegistry {
         suppressedCount: 0,
         lastFrameType: frameType,
         lastSenderDeviceId: senderDeviceId,
-        lastRpcId: rpcId,
+        lastRpcId: loggedRpcId,
         lastReason: reason,
       });
       return;
@@ -901,7 +905,7 @@ export class DeviceTunnelRegistry {
       state.suppressedCount += 1;
       state.lastFrameType = frameType;
       state.lastSenderDeviceId = senderDeviceId;
-      state.lastRpcId = rpcId;
+      state.lastRpcId = loggedRpcId;
       state.lastReason = reason;
       return;
     }
@@ -913,7 +917,7 @@ export class DeviceTunnelRegistry {
         event: 'device_rpc_frame_dropped',
         frameType,
         senderDeviceId,
-        rpcId: truncateRpcIdForLog(rpcId),
+        rpcId: loggedRpcId,
         reason,
         droppedCount,
       }),
@@ -922,7 +926,7 @@ export class DeviceTunnelRegistry {
     state.suppressedCount = 0;
     state.lastFrameType = frameType;
     state.lastSenderDeviceId = senderDeviceId;
-    state.lastRpcId = rpcId;
+    state.lastRpcId = loggedRpcId;
     state.lastReason = reason;
   }
 
