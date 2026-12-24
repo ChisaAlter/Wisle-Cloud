@@ -44,6 +44,7 @@ export interface ActiveRpcInfo {
 interface PendingRpc {
   rpcId: string;
   deviceId: string;
+  socket: WebSocket;
   spaceId: string;
   actorUserId: string;
   method: string;
@@ -125,21 +126,28 @@ function mapDeviceRpcErrorCode(rawCode?: string): { code: ErrorCode; status: num
 const DEFAULT_HEARTBEAT_INTERVAL_MS = 30_000;
 const DEFAULT_HEARTBEAT_TIMEOUT_MS = 90_000;
 const DEFAULT_HEARTBEAT_SWEEP_INTERVAL_MS = 30_000;
+const DEFAULT_MAX_IN_FLIGHT_RPCS_PER_DEVICE = 32;
+const DEFAULT_MAX_GLOBAL_IN_FLIGHT_RPCS = 1024;
 
 export interface DeviceTunnelRegistryOptions {
   heartbeatIntervalMs?: number;
   heartbeatTimeoutMs?: number;
   sweepIntervalMs?: number;
+  maxInFlightRpcsPerDevice?: number;
+  maxGlobalInFlightRpcs?: number;
   now?: () => number;
   onStaleDisconnected?: (conn: ActiveDeviceConnection) => void;
 }
 
 export class DeviceTunnelRegistry {
   private readonly connections = new Map<string, ActiveDeviceConnection>();
-  private readonly pendingRpcs = new Map<string, PendingRpc>();
+  private readonly pendingRpcsByDevice = new Map<string, Map<string, PendingRpc>>();
+  private totalPendingRpcs = 0;
   private readonly heartbeatIntervalMs: number;
   private readonly heartbeatTimeoutMs: number;
   private readonly sweepIntervalMs: number;
+  private readonly maxInFlightRpcsPerDevice: number;
+  private readonly maxGlobalInFlightRpcs: number;
   private readonly now: () => number;
   private readonly onStaleDisconnected?: (conn: ActiveDeviceConnection) => void;
   private pingTimer: ReturnType<typeof setInterval> | null = null;
@@ -156,8 +164,53 @@ export class DeviceTunnelRegistry {
       opts.heartbeatIntervalMs > 0
         ? opts.heartbeatIntervalMs
         : DEFAULT_HEARTBEAT_SWEEP_INTERVAL_MS);
+    this.maxInFlightRpcsPerDevice =
+      opts.maxInFlightRpcsPerDevice !== undefined &&
+      Number.isFinite(opts.maxInFlightRpcsPerDevice) &&
+      opts.maxInFlightRpcsPerDevice > 0
+        ? Math.trunc(opts.maxInFlightRpcsPerDevice)
+        : DEFAULT_MAX_IN_FLIGHT_RPCS_PER_DEVICE;
+    this.maxGlobalInFlightRpcs =
+      opts.maxGlobalInFlightRpcs !== undefined &&
+      Number.isFinite(opts.maxGlobalInFlightRpcs) &&
+      opts.maxGlobalInFlightRpcs > 0
+        ? Math.trunc(opts.maxGlobalInFlightRpcs)
+        : DEFAULT_MAX_GLOBAL_IN_FLIGHT_RPCS;
     this.now = opts.now ?? (() => Date.now());
     this.onStaleDisconnected = opts.onStaleDisconnected;
+  }
+
+  private getPendingRpc(deviceId: string, rpcId: string): PendingRpc | undefined {
+    return this.pendingRpcsByDevice.get(deviceId)?.get(rpcId);
+  }
+
+  private addPendingRpc(deviceId: string, rpcId: string, entry: PendingRpc): void {
+    let deviceMap = this.pendingRpcsByDevice.get(deviceId);
+    if (!deviceMap) {
+      deviceMap = new Map<string, PendingRpc>();
+      this.pendingRpcsByDevice.set(deviceId, deviceMap);
+    }
+    if (!deviceMap.has(rpcId)) {
+      this.totalPendingRpcs += 1;
+    }
+    deviceMap.set(rpcId, entry);
+  }
+
+  private deletePendingRpc(deviceId: string, rpcId: string): PendingRpc | undefined {
+    const deviceMap = this.pendingRpcsByDevice.get(deviceId);
+    if (!deviceMap) return undefined;
+    const entry = deviceMap.get(rpcId);
+    if (!entry) return undefined;
+    deviceMap.delete(rpcId);
+    if (deviceMap.size === 0) {
+      this.pendingRpcsByDevice.delete(deviceId);
+    }
+    this.totalPendingRpcs = Math.max(0, this.totalPendingRpcs - 1);
+    return entry;
+  }
+
+  getTotalPendingRpcCount(): number {
+    return this.totalPendingRpcs;
   }
 
   getHeartbeatIntervalMs(): number {
@@ -436,10 +489,12 @@ export class DeviceTunnelRegistry {
     actorUserId: string,
     reason = 'REMOTE_GRANT_REVOKED',
   ): number {
+    const deviceMap = this.pendingRpcsByDevice.get(deviceId);
+    if (!deviceMap) return 0;
     let cancelled = 0;
-    for (const [rpcId, entry] of Array.from(this.pendingRpcs.entries())) {
-      if (entry.deviceId === deviceId && entry.actorUserId === actorUserId) {
-        if (this.cancelRpc(rpcId, reason)) {
+    for (const [rpcId, entry] of Array.from(deviceMap.entries())) {
+      if (entry.actorUserId === actorUserId) {
+        if (this.cancelRpc(deviceId, rpcId, reason)) {
           cancelled += 1;
         }
       }
@@ -510,20 +565,35 @@ export class DeviceTunnelRegistry {
   }
 
   private rejectPendingForDevice(deviceId: string, err: Error): void {
-    for (const [rpcId, entry] of this.pendingRpcs.entries()) {
-      if (entry.deviceId === deviceId) {
-        clearTimeout(entry.timer);
-        entry.cleanupAbort?.();
-        this.pendingRpcs.delete(rpcId);
-        entry.reject(err);
-      }
+    const deviceMap = this.pendingRpcsByDevice.get(deviceId);
+    if (!deviceMap) return;
+    for (const [rpcId, entry] of Array.from(deviceMap.entries())) {
+      clearTimeout(entry.timer);
+      entry.cleanupAbort?.();
+      this.deletePendingRpc(deviceId, rpcId);
+      entry.reject(err);
     }
   }
 
   listActiveRpcs(deviceId?: string): ActiveRpcInfo[] {
     const items: ActiveRpcInfo[] = [];
-    for (const entry of this.pendingRpcs.values()) {
-      if (!deviceId || entry.deviceId === deviceId) {
+    if (deviceId) {
+      const deviceMap = this.pendingRpcsByDevice.get(deviceId);
+      if (!deviceMap) return items;
+      for (const entry of deviceMap.values()) {
+        items.push({
+          rpcId: entry.rpcId,
+          deviceId: entry.deviceId,
+          spaceId: entry.spaceId,
+          actorUserId: entry.actorUserId,
+          method: entry.method,
+          startedAtMs: entry.startedAtMs,
+        });
+      }
+      return items;
+    }
+    for (const deviceMap of this.pendingRpcsByDevice.values()) {
+      for (const entry of deviceMap.values()) {
         items.push({
           rpcId: entry.rpcId,
           deviceId: entry.deviceId,
@@ -537,13 +607,12 @@ export class DeviceTunnelRegistry {
     return items;
   }
 
-  cancelRpc(rpcId: string, reason = 'CANCELLED_BY_CALLER'): boolean {
-    const entry = this.pendingRpcs.get(rpcId);
+  cancelRpc(deviceId: string, rpcId: string, reason = 'CANCELLED_BY_CALLER'): boolean {
+    const entry = this.deletePendingRpc(deviceId, rpcId);
     if (!entry) return false;
 
     clearTimeout(entry.timer);
     entry.cleanupAbort?.();
-    this.pendingRpcs.delete(rpcId);
 
     const conn = this.connections.get(entry.deviceId);
     if (conn) {
@@ -611,7 +680,8 @@ export class DeviceTunnelRegistry {
     }
 
     const rpcId = input.rpcId?.trim() || `rpc_${randomUUID().replace(/-/g, '')}`;
-    if (this.pendingRpcs.has(rpcId)) {
+    const deviceMap = this.pendingRpcsByDevice.get(input.deviceId);
+    if (deviceMap?.has(rpcId)) {
       return Promise.reject(
         new AppError({
           code: 'VALIDATION_ERROR',
@@ -621,21 +691,43 @@ export class DeviceTunnelRegistry {
       );
     }
 
+    if ((deviceMap?.size ?? 0) >= this.maxInFlightRpcsPerDevice) {
+      return Promise.reject(
+        new AppError({
+          code: 'RATE_LIMITED',
+          status: 429,
+          message: `Device ${input.deviceId} reached max in-flight RPC limit (${this.maxInFlightRpcsPerDevice})`,
+          retryable: true,
+        }),
+      );
+    }
+
+    if (this.totalPendingRpcs >= this.maxGlobalInFlightRpcs) {
+      return Promise.reject(
+        new AppError({
+          code: 'RATE_LIMITED',
+          status: 429,
+          message: `Global max in-flight RPC limit (${this.maxGlobalInFlightRpcs}) reached`,
+          retryable: true,
+        }),
+      );
+    }
+
     const timeoutMs = input.timeoutMs ?? 15_000;
     const startedAtMs = Date.now();
+    const boundSocket = conn.socket;
 
     return new Promise((resolve, reject) => {
       let cleanupAbort: (() => void) | undefined;
 
       const timer = setTimeout(() => {
-        const entry = this.pendingRpcs.get(rpcId);
+        const entry = this.deletePendingRpc(input.deviceId, rpcId);
         if (!entry) return;
-        this.pendingRpcs.delete(rpcId);
         entry.cleanupAbort?.();
         conn.activeJobs = Math.max(0, conn.activeJobs - 1);
-        if (conn.socket.readyState === 1) {
+        if (boundSocket.readyState === 1) {
           try {
-            conn.socket.send(
+            boundSocket.send(
               JSON.stringify({
                 type: 'rpc.cancel',
                 rpcId,
@@ -664,15 +756,16 @@ export class DeviceTunnelRegistry {
               : input.signal?.reason instanceof Error
                 ? input.signal.reason.message
                 : 'ABORTED';
-          this.cancelRpc(rpcId, reason);
+          this.cancelRpc(input.deviceId, rpcId, reason);
         };
         input.signal.addEventListener('abort', onAbort, { once: true });
         cleanupAbort = () => input.signal?.removeEventListener('abort', onAbort);
       }
 
-      this.pendingRpcs.set(rpcId, {
+      this.addPendingRpc(input.deviceId, rpcId, {
         rpcId,
         deviceId: input.deviceId,
+        socket: boundSocket,
         spaceId: input.spaceId,
         actorUserId: input.actorUserId,
         method: input.method,
@@ -706,11 +799,11 @@ export class DeviceTunnelRegistry {
         standingGrantId: input.standingGrantId ?? null,
       };
       try {
-        conn.socket.send(JSON.stringify(frame));
+        boundSocket.send(JSON.stringify(frame));
       } catch {
         clearTimeout(timer);
         cleanupAbort?.();
-        this.pendingRpcs.delete(rpcId);
+        this.deletePendingRpc(input.deviceId, rpcId);
         conn.activeJobs = Math.max(0, conn.activeJobs - 1);
         reject(
           new AppError({
@@ -724,28 +817,67 @@ export class DeviceTunnelRegistry {
     });
   }
 
-  handleRpcStream(frame: RpcStreamFrame): void {
-    const entry = this.pendingRpcs.get(frame.rpcId);
+  private resolveOwnedPendingRpc(
+    frameType: 'rpc.stream' | 'rpc.response',
+    senderDeviceId: string,
+    senderSocket: WebSocket,
+    rpcId: string,
+  ): PendingRpc | undefined {
+    const activeConn = this.connections.get(senderDeviceId);
+    const entry = this.getPendingRpc(senderDeviceId, rpcId);
+    if (!activeConn || activeConn.socket !== senderSocket || !entry || entry.socket !== senderSocket) {
+      const reason =
+        !activeConn || activeConn.socket !== senderSocket
+          ? 'stale_or_unregistered_socket'
+          : !entry
+            ? 'unknown_or_unowned_rpc_id'
+            : 'socket_mismatch';
+      console.warn(
+        JSON.stringify({
+          level: 'warn',
+          event: 'device_rpc_frame_dropped',
+          frameType,
+          senderDeviceId,
+          rpcId,
+          reason,
+        }),
+      );
+      return undefined;
+    }
+    return entry;
+  }
+
+  handleRpcStream(senderDeviceId: string, senderSocket: WebSocket, frame: RpcStreamFrame): void {
+    const entry = this.resolveOwnedPendingRpc('rpc.stream', senderDeviceId, senderSocket, frame.rpcId);
     if (!entry) return;
     entry.onStream?.(frame);
   }
 
-  handleRpcResponse(frame: {
-    rpcId: string;
-    ok: boolean;
-    result?: unknown;
-    error?: {
-      code?: string;
-      message?: string;
-      details?: Record<string, unknown>;
-      retryable?: boolean;
-    };
-  }): void {
-    const entry = this.pendingRpcs.get(frame.rpcId);
+  handleRpcResponse(
+    senderDeviceId: string,
+    senderSocket: WebSocket,
+    frame: {
+      rpcId: string;
+      ok: boolean;
+      result?: unknown;
+      error?: {
+        code?: string;
+        message?: string;
+        details?: Record<string, unknown>;
+        retryable?: boolean;
+      };
+    },
+  ): void {
+    const entry = this.resolveOwnedPendingRpc(
+      'rpc.response',
+      senderDeviceId,
+      senderSocket,
+      frame.rpcId,
+    );
     if (!entry) return;
     clearTimeout(entry.timer);
     entry.cleanupAbort?.();
-    this.pendingRpcs.delete(frame.rpcId);
+    this.deletePendingRpc(senderDeviceId, frame.rpcId);
     if (frame.ok) {
       entry.resolve(frame.result);
       return;
@@ -768,22 +900,25 @@ export class DeviceTunnelRegistry {
 
   closeAll(): void {
     this.stopHeartbeatSweep();
+    const shutdownErr = new AppError({
+      code: 'DEVICE_OFFLINE',
+      status: 503,
+      message: 'Server shutting down',
+      retryable: true,
+    });
     for (const [deviceId, conn] of this.connections.entries()) {
       try {
         conn.socket.close(1001, 'SERVER_SHUTDOWN');
       } catch {
         // Ignore shutdown errors
       }
-      this.rejectPendingForDevice(
-        deviceId,
-        new AppError({
-          code: 'DEVICE_OFFLINE',
-          status: 503,
-          message: 'Server shutting down',
-          retryable: true,
-        }),
-      );
+      this.rejectPendingForDevice(deviceId, shutdownErr);
+    }
+    for (const deviceId of Array.from(this.pendingRpcsByDevice.keys())) {
+      this.rejectPendingForDevice(deviceId, shutdownErr);
     }
     this.connections.clear();
+    this.pendingRpcsByDevice.clear();
+    this.totalPendingRpcs = 0;
   }
 }

@@ -111,6 +111,10 @@ export interface WisleCloudConfig {
   maxDriveArtifactBytes: number;
   wakeSchedulerIntervalMs: number;
   authGcIntervalMs: number;
+  wsRelayMaxPayloadBytes: number;
+  wsPreAuthMaxBytes: number;
+  maxInFlightRpcsPerDevice: number;
+  maxGlobalInFlightRpcs: number;
 }
 
 export interface ConfigOverrides {
@@ -193,6 +197,10 @@ export interface ConfigOverrides {
   maxDriveArtifactBytes?: number;
   wakeSchedulerIntervalMs?: number;
   authGcIntervalMs?: number;
+  wsRelayMaxPayloadBytes?: number;
+  wsPreAuthMaxBytes?: number;
+  maxInFlightRpcsPerDevice?: number;
+  maxGlobalInFlightRpcs?: number;
 }
 
 const ExternalOAuthProviderSchema = z.object({
@@ -308,6 +316,10 @@ const EnvSchema = z.object({
   WISLE_MAX_DRIVE_ARTIFACT_BYTES: z.coerce.number().int().positive().optional(),
   WISLE_WAKE_SCHEDULER_INTERVAL_MS: z.coerce.number().int().min(0).optional(),
   WISLE_AUTH_GC_INTERVAL_MS: z.coerce.number().int().min(0).optional(),
+  WISLE_WS_RELAY_MAX_PAYLOAD_BYTES: z.coerce.number().int().positive().optional(),
+  WISLE_WS_PRE_AUTH_MAX_BYTES: z.coerce.number().int().positive().optional(),
+  WISLE_MAX_IN_FLIGHT_RPCS_PER_DEVICE: z.coerce.number().int().positive().optional(),
+  WISLE_MAX_GLOBAL_IN_FLIGHT_RPCS: z.coerce.number().int().positive().optional(),
 });
 
 const DEFAULT_MODELS: DefaultModelConfig[] = [
@@ -560,6 +572,18 @@ export function createConfig(
     overrides.wakeSchedulerIntervalMs ?? parsedEnv.WISLE_WAKE_SCHEDULER_INTERVAL_MS ?? 30_000;
   const authGcIntervalMs =
     overrides.authGcIntervalMs ?? parsedEnv.WISLE_AUTH_GC_INTERVAL_MS ?? 300_000;
+  const maxHandoffPackBytes =
+    overrides.maxHandoffPackBytes ?? parsedEnv.WISLE_MAX_HANDOFF_PACK_BYTES ?? 50 * 1024 * 1024;
+  const wsRelayMaxPayloadBytes =
+    overrides.wsRelayMaxPayloadBytes ??
+    parsedEnv.WISLE_WS_RELAY_MAX_PAYLOAD_BYTES ??
+    Math.ceil((maxHandoffPackBytes * 4) / 3) + 1024 * 1024;
+  const wsPreAuthMaxBytes =
+    overrides.wsPreAuthMaxBytes ?? parsedEnv.WISLE_WS_PRE_AUTH_MAX_BYTES ?? 64 * 1024;
+  const maxInFlightRpcsPerDevice =
+    overrides.maxInFlightRpcsPerDevice ?? parsedEnv.WISLE_MAX_IN_FLIGHT_RPCS_PER_DEVICE ?? 32;
+  const maxGlobalInFlightRpcs =
+    overrides.maxGlobalInFlightRpcs ?? parsedEnv.WISLE_MAX_GLOBAL_IN_FLIGHT_RPCS ?? 1024;
 
   const rawAdminApiToken = overrides.adminApiToken ?? parsedEnv.WISLE_ADMIN_API_TOKEN;
   const adminApiToken = rawAdminApiToken?.trim() ? rawAdminApiToken.trim() : undefined;
@@ -740,8 +764,7 @@ export function createConfig(
         parsedEnv.WISLE_SANDBOX_ENFORCE_STORAGE_OPT === '1'),
     mobileWebDistDir,
     handoffStorageRoot,
-    maxHandoffPackBytes:
-      overrides.maxHandoffPackBytes ?? parsedEnv.WISLE_MAX_HANDOFF_PACK_BYTES ?? 50 * 1024 * 1024,
+    maxHandoffPackBytes,
     defaultHandoffTtlSec:
       overrides.defaultHandoffTtlSec ?? parsedEnv.WISLE_DEFAULT_HANDOFF_TTL_SEC ?? 3600,
     bundleStorageRoot,
@@ -799,5 +822,9 @@ export function createConfig(
     maxDriveArtifactBytes,
     wakeSchedulerIntervalMs,
     authGcIntervalMs,
+    wsRelayMaxPayloadBytes,
+    wsPreAuthMaxBytes,
+    maxInFlightRpcsPerDevice,
+    maxGlobalInFlightRpcs,
   };
 }

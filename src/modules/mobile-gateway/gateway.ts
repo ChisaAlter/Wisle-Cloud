@@ -1334,12 +1334,6 @@ export class MobileGatewayService implements DeviceEventBroadcaster {
   handleConnection(socket: WebSocket, req: IncomingMessage): void {
     this.activeSockets.add(socket);
 
-    const extracted = this.extractJwtFromRequest(req);
-    if (extracted.rejectedQueryToken) {
-      socket.close(4001, 'JWT_IN_QUERY_FORBIDDEN');
-      return;
-    }
-
     let actorUserId: string | null = null;
     let authSessionId: string | null = null;
     let activeSpaceId: string | null = null;
@@ -1352,36 +1346,25 @@ export class MobileGatewayService implements DeviceEventBroadcaster {
     let botsEventsSpaceId: string | null = null;
     let botsEventsWanted = false;
     let socketClosed = false;
+    let cleanedUp = false;
     let muxEpoch = 0;
+    let authTimer: ReturnType<typeof setTimeout> | null = null;
+    let cleanupPreAuthListener = () => {};
     const downstreamId = `mobile_ws_${++this.downstreamSeq}`;
 
-    const subscribeBotsEventsForSpace = (userId: string, spaceId: string) => {
-      botsEventsUnsub?.();
-      botsEventsUnsub = null;
-      botsEventsSpaceId = null;
-      this.deps.liveShare?.unsubscribeBotEvents(downstreamId);
-      if (this.deps.liveShare && this.isVerifiedAccountHubSpace(userId, spaceId)) {
-        botsEventsUnsub = this.deps.liveShare.subscribeBotEvents(
-          userId,
-          spaceId,
-          downstreamId,
-          (evt) => {
-            if (socketClosed || socket.readyState !== WebSocket.OPEN) return;
-            socket.send(
-              JSON.stringify({
-                type: 'dshBots.events.frame',
-                spaceId,
-                payload: evt,
-              }),
-            );
-          },
-        );
+    const clearAuthTimer = () => {
+      if (authTimer) {
+        clearTimeout(authTimer);
+        authTimer = null;
       }
-      botsEventsSpaceId = spaceId;
     };
 
     const cleanup = () => {
       socketClosed = true;
+      clearAuthTimer();
+      cleanupPreAuthListener();
+      if (cleanedUp) return;
+      cleanedUp = true;
       muxWanted = false;
       botsEventsWanted = false;
       muxEpoch += 1;
@@ -1416,6 +1399,60 @@ export class MobileGatewayService implements DeviceEventBroadcaster {
       }
     };
 
+    // Bind socket error and close listeners synchronously before any early return or frame handling
+    socket.on('error', (err) => {
+      console.warn(
+        JSON.stringify({
+          level: 'warn',
+          event: 'mobile_gateway_socket_error',
+          userId: actorUserId,
+          spaceId: activeSpaceId,
+          code: (err as NodeJS.ErrnoException)?.code,
+          message: err instanceof Error ? err.message : String(err),
+        }),
+      );
+      cleanup();
+      try {
+        if (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING) {
+          socket.terminate();
+        }
+      } catch {
+        // Ignore terminate error on broken socket
+      }
+    });
+    socket.on('close', cleanup);
+
+    const extracted = this.extractJwtFromRequest(req);
+    if (extracted.rejectedQueryToken) {
+      socket.close(4001, 'JWT_IN_QUERY_FORBIDDEN');
+      return;
+    }
+
+    const subscribeBotsEventsForSpace = (userId: string, spaceId: string) => {
+      botsEventsUnsub?.();
+      botsEventsUnsub = null;
+      botsEventsSpaceId = null;
+      this.deps.liveShare?.unsubscribeBotEvents(downstreamId);
+      if (this.deps.liveShare && this.isVerifiedAccountHubSpace(userId, spaceId)) {
+        botsEventsUnsub = this.deps.liveShare.subscribeBotEvents(
+          userId,
+          spaceId,
+          downstreamId,
+          (evt) => {
+            if (socketClosed || socket.readyState !== WebSocket.OPEN) return;
+            socket.send(
+              JSON.stringify({
+                type: 'dshBots.events.frame',
+                spaceId,
+                payload: evt,
+              }),
+            );
+          },
+        );
+      }
+      botsEventsSpaceId = spaceId;
+    };
+
     this.connectionEvictors.set(socket, {
       usesSpace: (spaceId) =>
         activeSpaceId === spaceId || muxSpaceId === spaceId || botsEventsSpaceId === spaceId,
@@ -1441,8 +1478,6 @@ export class MobileGatewayService implements DeviceEventBroadcaster {
       },
     });
 
-    socket.on('close', cleanup);
-
     const authenticate = async (token: string, requestedSpaceId?: string): Promise<boolean> => {
       try {
         const verified = await this.deps.authService.verifyBearerToken(token);
@@ -1452,6 +1487,7 @@ export class MobileGatewayService implements DeviceEventBroadcaster {
           spaceId,
         );
         actorUserId = execCtx.actorUserId;
+        cleanupPreAuthListener();
         authSessionId = verified.sessionId;
         activeSpaceId = execCtx.spaceId;
         activeRole = execCtx.role;
@@ -1503,12 +1539,36 @@ export class MobileGatewayService implements DeviceEventBroadcaster {
       }
     };
 
-    let authTimer: ReturnType<typeof setTimeout> | null = null;
     let readyPromise: Promise<boolean> | null = null;
+    const maxPreAuthBytes = this.deps.config.wsPreAuthMaxBytes;
 
     if (extracted.token) {
       readyPromise = authenticate(extracted.token);
     } else {
+      let preAuthBytes = 0;
+      const rawTcpSocket = req.socket;
+      const onPreAuthData = (chunk: Buffer | string) => {
+        if (actorUserId) return;
+        preAuthBytes += typeof chunk === 'string' ? Buffer.byteLength(chunk, 'utf8') : chunk.length;
+        if (preAuthBytes > maxPreAuthBytes) {
+          cleanup();
+          try {
+            socket.terminate();
+          } catch {
+            // Ignore terminate error
+          }
+          try {
+            rawTcpSocket?.destroy();
+          } catch {
+            // Ignore destroy error
+          }
+        }
+      };
+      cleanupPreAuthListener = () => {
+        rawTcpSocket?.off?.('data', onPreAuthData);
+      };
+      rawTcpSocket?.on?.('data', onPreAuthData);
+
       authTimer = setTimeout(() => {
         if (!actorUserId) {
           socket.close(4001, 'AUTH_TIMEOUT');
@@ -1517,6 +1577,22 @@ export class MobileGatewayService implements DeviceEventBroadcaster {
     }
 
     socket.on('message', async (raw) => {
+      if (!extracted.token && !actorUserId) {
+        const rawByteLength = Buffer.isBuffer(raw)
+          ? raw.length
+          : Array.isArray(raw)
+            ? raw.reduce((sum, buf) => sum + buf.length, 0)
+            : raw.byteLength;
+        if (rawByteLength > maxPreAuthBytes) {
+          cleanup();
+          try {
+            socket.terminate();
+          } catch {
+            // Ignore terminate error
+          }
+          return;
+        }
+      }
       if (readyPromise) {
         const ok = await readyPromise;
         readyPromise = null;

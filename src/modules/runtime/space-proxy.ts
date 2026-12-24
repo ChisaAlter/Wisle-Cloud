@@ -2795,6 +2795,39 @@ export class SpaceWsProxyService {
         earlyClientFrames.push({ data, isBinary });
       }
     };
+    let earlyClientErrored = false;
+    let rawReleaseStream: (() => void) | null = null;
+    let streamReleased = false;
+    const releaseStreamOnce = () => {
+      if (streamReleased || !rawReleaseStream) return;
+      streamReleased = true;
+      const fn = rawReleaseStream;
+      rawReleaseStream = null;
+      fn();
+    };
+    const onEarlyClientError = (err: Error) => {
+      earlyClientErrored = true;
+      console.warn(
+        JSON.stringify({
+          level: 'warn',
+          event: 'space_mux_early_socket_error',
+          spaceId,
+          code: (err as NodeJS.ErrnoException)?.code,
+          message: err instanceof Error ? err.message : String(err),
+        }),
+      );
+      clientWs.off('message', onEarlyClientMessage);
+      earlyClientFrames.length = 0;
+      releaseStreamOnce();
+      try {
+        if (clientWs.readyState === WebSocket.OPEN || clientWs.readyState === WebSocket.CONNECTING) {
+          clientWs.terminate();
+        }
+      } catch {
+        // Ignore terminate error on broken socket
+      }
+    };
+    clientWs.on('error', onEarlyClientError);
     clientWs.on('message', onEarlyClientMessage);
 
     const extracted = this.extractJwt(req);
@@ -2808,7 +2841,6 @@ export class SpaceWsProxyService {
     let execCtx: ReturnType<IdentityService['resolveExecutionContext']>;
     let upstreamDescriptor: Awaited<ReturnType<SpaceRuntimeService['ensureUpstreamForSpace']>> | null = null;
     let upstreamUrl: string | null = null;
-    let releaseStream = () => {};
     let accountHubActive = false;
 
     try {
@@ -2847,7 +2879,9 @@ export class SpaceWsProxyService {
         );
         if (upstreamDescriptor.upstreamBaseUrl) {
           upstreamUrl = `${toWsBaseUrl(upstreamDescriptor.upstreamBaseUrl)}/api/remote.mux`;
-          releaseStream = this.deps.runtimeService.acquireUpstreamStream(spaceId);
+          if (!earlyClientErrored && clientWs.readyState === WebSocket.OPEN) {
+            rawReleaseStream = this.deps.runtimeService.acquireUpstreamStream(spaceId);
+          }
         } else if (
           !(accountHubActive && hasActiveLivePeers(this.deps.liveShare, verified.actorUserId, spaceId))
         ) {
@@ -2890,9 +2924,10 @@ export class SpaceWsProxyService {
       return;
     }
 
-    if (clientWs.readyState !== WebSocket.OPEN) {
+    if (earlyClientErrored || clientWs.readyState !== WebSocket.OPEN) {
       clientWs.off('message', onEarlyClientMessage);
-      releaseStream();
+      earlyClientFrames.length = 0;
+      releaseStreamOnce();
       return;
     }
 
@@ -3230,7 +3265,7 @@ export class SpaceWsProxyService {
       if (sessionSet && sessionSet.size === 0) {
         this.socketsBySession.delete(verified.sessionId);
       }
-      releaseStream();
+      releaseStreamOnce();
 
       if (clientWs.readyState === WebSocket.OPEN || clientWs.readyState === WebSocket.CONNECTING) {
         try {
@@ -3958,6 +3993,7 @@ export class SpaceWsProxyService {
     }
     earlyClientFrames.length = 0;
 
+    clientWs.off('error', onEarlyClientError);
     clientWs.on('close', () => cleanup());
     clientWs.on('error', () => cleanup());
   }
