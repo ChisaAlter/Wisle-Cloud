@@ -645,20 +645,49 @@ export function createWisleCloudApp(options: CreateAppOptions = {}): WisleCloudA
   }
 
   const attachWebSockets = (httpServer: HttpServer) => {
-    const deviceWss = new WebSocketServer({ noServer: true });
-    const mobileWss = new WebSocketServer({
-      noServer: true,
-      handleProtocols(protocols) {
-        if (protocols.has('wisle.v1')) return 'wisle.v1';
-        return false;
+    const createManagedWebSocketServer = (
+      serverName: 'device_tunnel' | 'mobile_gateway' | 'space_mux',
+      opts: {
+        maxPayload: number;
+        handleProtocols?: (protocols: Set<string>, request: IncomingMessage) => string | false;
       },
+    ): WebSocketServer => {
+      const wss = new WebSocketServer({
+        noServer: true,
+        maxPayload: opts.maxPayload,
+        ...(opts.handleProtocols ? { handleProtocols: opts.handleProtocols } : {}),
+      });
+      wss.on('error', (err) => {
+        console.error(
+          JSON.stringify({
+            level: 'error',
+            event: 'ws_server_error',
+            server: serverName,
+            error:
+              err instanceof Error
+                ? { name: err.name, message: err.message }
+                : String(err),
+          }),
+        );
+      });
+      return wss;
+    };
+
+    const selectWisleProtocol = (protocols: Set<string>): string | false => {
+      if (protocols.has('wisle.v1')) return 'wisle.v1';
+      return false;
+    };
+
+    const deviceWss = createManagedWebSocketServer('device_tunnel', {
+      maxPayload: config.wsRelayMaxPayloadBytes,
     });
-    const spaceMuxWss = new WebSocketServer({
-      noServer: true,
-      handleProtocols(protocols) {
-        if (protocols.has('wisle.v1')) return 'wisle.v1';
-        return false;
-      },
+    const mobileWss = createManagedWebSocketServer('mobile_gateway', {
+      maxPayload: config.wsRelayMaxPayloadBytes,
+      handleProtocols: selectWisleProtocol,
+    });
+    const spaceMuxWss = createManagedWebSocketServer('space_mux', {
+      maxPayload: config.maxProxyBodyBytes,
+      handleProtocols: selectWisleProtocol,
     });
 
     deviceWss.on('connection', (socket, req) => {

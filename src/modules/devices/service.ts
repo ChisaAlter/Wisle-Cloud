@@ -302,6 +302,8 @@ export class DevicesService {
     this.broadcaster = options.broadcaster;
     const userOnStale = options.registryOptions?.onStaleDisconnected;
     this.registry = new DeviceTunnelRegistry({
+      maxInFlightRpcsPerDevice: this.config.maxInFlightRpcsPerDevice,
+      maxGlobalInFlightRpcs: this.config.maxGlobalInFlightRpcs,
       ...options.registryOptions,
       onStaleDisconnected: (conn) => {
         this.handleStaleDisconnected(conn);
@@ -1162,7 +1164,7 @@ export class DevicesService {
       return { cancelled: false, rpcId };
     }
     return {
-      cancelled: this.registry.cancelRpc(rpcId, reason),
+      cancelled: this.registry.cancelRpc(deviceId, rpcId, reason),
       rpcId,
     };
   }
@@ -1171,6 +1173,104 @@ export class DevicesService {
    * Handle outbound WebSocket device tunnel connection (`WSS /api/v1/devices/tunnel`).
    */
   handleTunnelConnection(socket: WebSocket, req: IncomingMessage): void {
+    let authenticatedDeviceId: string | null = null;
+    let goingOfflineNotified = false;
+    let disconnectHandled = false;
+    let handshakeTimer: ReturnType<typeof setTimeout> | null = null;
+    let preAuthBytes = 0;
+    const rawTcpSocket = req.socket;
+    const maxPreAuthBytes = this.config.wsPreAuthMaxBytes;
+
+    const onPreAuthData = (chunk: Buffer | string) => {
+      if (authenticatedDeviceId) return;
+      preAuthBytes += typeof chunk === 'string' ? Buffer.byteLength(chunk, 'utf8') : chunk.length;
+      if (preAuthBytes > maxPreAuthBytes) {
+        cleanupPreAuthListener();
+        clearHandshakeTimer();
+        try {
+          socket.terminate();
+        } catch {
+          // Ignore terminate error on broken socket
+        }
+        try {
+          rawTcpSocket?.destroy();
+        } catch {
+          // Ignore destroy error on underlying TCP socket
+        }
+      }
+    };
+
+    const cleanupPreAuthListener = () => {
+      rawTcpSocket?.off?.('data', onPreAuthData);
+    };
+
+    const clearHandshakeTimer = () => {
+      if (handshakeTimer) {
+        clearTimeout(handshakeTimer);
+        handshakeTimer = null;
+      }
+    };
+
+    const handleDisconnect = (code?: number) => {
+      clearHandshakeTimer();
+      cleanupPreAuthListener();
+      if (disconnectHandled) return;
+      disconnectHandled = true;
+      if (authenticatedDeviceId) {
+        const existingConn = this.registry.getConnection(authenticatedDeviceId);
+        const wasCurrent = existingConn?.socket === socket;
+        this.registry.unregisterConnection(authenticatedDeviceId, socket);
+        if (wasCurrent && existingConn) {
+          this.accountRemote.onDeviceDisconnected(authenticatedDeviceId);
+          if (!goingOfflineNotified && code !== 4003) {
+            this.liveShare?.handleUnexpectedDisconnect({
+              ownerUserId: existingConn.ownerUserId,
+              spaceId: existingConn.spaceId,
+              deviceId: authenticatedDeviceId,
+              machineId: existingConn.machineId ?? undefined,
+            });
+          }
+          if (!goingOfflineNotified) {
+            const row = this.db
+              .select()
+              .from(devices)
+              .where(eq(devices.id, authenticatedDeviceId))
+              .get();
+            if (row && row.revokedAtMs === null) {
+              this.emitDevicesUpdated(row.ownerUserId, {
+                spaceId: row.spaceId,
+                action: 'offline',
+                device: this.toPublicView(row),
+              });
+            }
+          }
+        }
+      }
+    };
+
+    // Bind socket error listener synchronously before any early return, close, or frame handling
+    socket.on('error', (err) => {
+      console.warn(
+        JSON.stringify({
+          level: 'warn',
+          event: 'device_tunnel_socket_error',
+          deviceId: authenticatedDeviceId,
+          code: (err as NodeJS.ErrnoException)?.code,
+          message: err instanceof Error ? err.message : String(err),
+        }),
+      );
+      handleDisconnect();
+      try {
+        if (socket.readyState === 0 || socket.readyState === 1) {
+          socket.terminate();
+        }
+      } catch {
+        // Ignore terminate error on broken socket
+      }
+    });
+
+    rawTcpSocket?.on?.('data', onPreAuthData);
+
     const headerDeviceId =
       typeof req.headers['x-wisle-device-id'] === 'string'
         ? req.headers['x-wisle-device-id'].trim()
@@ -1180,19 +1280,29 @@ export class DevicesService {
     const headerSecretMatch = /^Device\s+(.+)$/i.exec(authHeader);
     const headerSecret = headerSecretMatch?.[1]?.trim();
 
-    let authenticatedDeviceId: string | null = null;
-    let goingOfflineNotified = false;
-    const handshakeTimer = setTimeout(() => {
+    handshakeTimer = setTimeout(() => {
       if (!authenticatedDeviceId) {
         socket.close(4001, 'HANDSHAKE_TIMEOUT');
       }
     }, 5000);
 
     socket.on('message', (rawData) => {
-      const rawText = rawData.toString('utf8');
       const rawByteLength = Buffer.isBuffer(rawData)
         ? rawData.length
-        : Buffer.byteLength(rawText, 'utf8');
+        : Array.isArray(rawData)
+          ? rawData.reduce((sum, buf) => sum + buf.length, 0)
+          : rawData.byteLength;
+      if (!authenticatedDeviceId && rawByteLength > maxPreAuthBytes) {
+        cleanupPreAuthListener();
+        clearHandshakeTimer();
+        try {
+          socket.terminate();
+        } catch {
+          // Ignore terminate error
+        }
+        return;
+      }
+      const rawText = rawData.toString('utf8');
       let parsed: unknown;
       try {
         parsed = JSON.parse(rawText);
@@ -1279,7 +1389,8 @@ export class DevicesService {
           return;
         }
 
-        clearTimeout(handshakeTimer);
+        clearHandshakeTimer();
+        cleanupPreAuthListener();
         authenticatedDeviceId = row.id;
 
         const now = this.now();
@@ -1627,49 +1738,19 @@ export class DevicesService {
           error: frame.error,
         });
       } else if (frame.type === 'rpc.stream') {
-        this.registry.handleRpcStream({
+        this.registry.handleRpcStream(authenticatedDeviceId, socket, {
           rpcId: frame.rpcId,
           seq: frame.seq,
           channel: frame.channel,
           data: frame.data,
         });
       } else if (frame.type === 'rpc.response') {
-        this.registry.handleRpcResponse(frame);
+        this.registry.handleRpcResponse(authenticatedDeviceId, socket, frame);
       }
     });
 
     socket.on('close', (code) => {
-      clearTimeout(handshakeTimer);
-      if (authenticatedDeviceId) {
-        const existingConn = this.registry.getConnection(authenticatedDeviceId);
-        const wasCurrent = existingConn?.socket === socket;
-        this.registry.unregisterConnection(authenticatedDeviceId, socket);
-        if (wasCurrent && existingConn) {
-          this.accountRemote.onDeviceDisconnected(authenticatedDeviceId);
-          if (!goingOfflineNotified && code !== 4003) {
-            this.liveShare?.handleUnexpectedDisconnect({
-              ownerUserId: existingConn.ownerUserId,
-              spaceId: existingConn.spaceId,
-              deviceId: authenticatedDeviceId,
-              machineId: existingConn.machineId ?? undefined,
-            });
-          }
-          if (!goingOfflineNotified) {
-            const row = this.db
-              .select()
-              .from(devices)
-              .where(eq(devices.id, authenticatedDeviceId))
-              .get();
-            if (row && row.revokedAtMs === null) {
-              this.emitDevicesUpdated(row.ownerUserId, {
-                spaceId: row.spaceId,
-                action: 'offline',
-                device: this.toPublicView(row),
-              });
-            }
-          }
-        }
-      }
+      handleDisconnect(code);
     });
   }
 }
