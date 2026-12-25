@@ -1525,4 +1525,73 @@ describe('Cloud Sharing Plane A: Live Federation, Tunnel, Aggregated Gateway & 0
     expect(errors[0].error.code).toBe('BACKPRESSURE_OVERFLOW');
     router.close();
   });
+
+  it('retries session/follow with progressively smaller windows on pre-item BACKPRESSURE_OVERFLOW', async () => {
+    const { LiveShareStreamRouter } = await import('../src/modules/live-share/stream-router.js');
+    const items: any[] = [];
+    const errors: any[] = [];
+    const sent: any[] = [];
+    const router = new LiveShareStreamRouter({
+      sendTunnelFrame: (_dev, frame) => { sent.push(frame); return true; },
+    });
+    router.openStream(
+      {
+        ownerUserId: 'u_1',
+        spaceId: 'sp_1',
+        machineId: MACHINE_A,
+        deviceId: 'dev_1',
+        hostName: 'Ayase',
+        downstreamId: 'ds_1',
+        endpoint: 'session/follow',
+        payload: {
+          args: {
+            request: {
+              address: { kind: 'session', sessionId: 'sess_big' },
+              maxMessages: 500,
+              turnWindow: { minMessages: 50, minTurns: 2 },
+            },
+          },
+        },
+        streamId: 'str_retry_1',
+      },
+      {
+        onItem: (f) => items.push(f),
+        onError: (e) => errors.push(e),
+      },
+    );
+    expect(sent).toHaveLength(1);
+
+    // First overflow -> downsizes to 20 / {10, 1}
+    router.handleTunnelStreamFrame('dev_1', {
+      type: 'stream.error',
+      streamId: 'str_retry_1',
+      error: { code: 'BACKPRESSURE_OVERFLOW', message: 'too big' },
+    });
+    expect(errors).toHaveLength(0);
+    expect(sent).toHaveLength(2);
+    expect(sent[1].payload.args.request.maxMessages).toBe(20);
+    expect(sent[1].payload.args.request.turnWindow).toEqual({ minMessages: 10, minTurns: 1 });
+
+    // Second overflow -> downsizes to 8 and removes turnWindow
+    router.handleTunnelStreamFrame('dev_1', {
+      type: 'stream.error',
+      streamId: 'str_retry_1',
+      error: { code: 'BACKPRESSURE_OVERFLOW', message: 'still too big' },
+    });
+    expect(errors).toHaveLength(0);
+    expect(sent).toHaveLength(3);
+    expect(sent[2].payload.args.request.maxMessages).toBe(8);
+    expect(sent[2].payload.args.request.turnWindow).toBeUndefined();
+
+    // Snapshot arrives cleanly on the same streamId
+    router.handleTunnelStreamFrame('dev_1', {
+      type: 'stream.item',
+      streamId: 'str_retry_1',
+      seq: 1,
+      value: { type: 'snapshot', header: { id: 'sess_big' }, records: [] },
+    });
+    expect(items).toHaveLength(1);
+    expect(items[0].value.header.id).toBe(`peer~${MACHINE_A}~sess_big`);
+    router.close();
+  });
 });

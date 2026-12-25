@@ -40,6 +40,36 @@ export interface StreamRouterDeps {
   now?: () => number;
 }
 
+const SESSION_FOLLOW_OVERFLOW_WINDOWS: ReadonlyArray<{
+  maxMessages: number;
+  turnWindow?: { minMessages: number; minTurns: number };
+}> = [
+  { maxMessages: 20, turnWindow: { minMessages: 10, minTurns: 1 } },
+  { maxMessages: 8 },
+  { maxMessages: 2 },
+  { maxMessages: 1 },
+];
+
+function rewriteSessionFollowWindow(
+  payload: Record<string, unknown>,
+  win: { maxMessages: number; turnWindow?: { minMessages: number; minTurns: number } },
+): Record<string, unknown> {
+  const args = isRecord(payload.args) ? payload.args : null;
+  const req = args && isRecord(args.request) ? args.request : null;
+  const nextReq: Record<string, unknown> = {
+    ...(req ?? args ?? payload),
+    maxMessages: win.maxMessages,
+  };
+  if (win.turnWindow) {
+    nextReq.turnWindow = win.turnWindow;
+  } else {
+    delete nextReq.turnWindow;
+  }
+  if (args && req) return { ...payload, args: { ...args, request: nextReq } };
+  if (args) return { ...payload, args: nextReq };
+  return nextReq;
+}
+
 interface ActiveStreamEntry {
   streamId: string;
   ownerUserId: string;
@@ -50,6 +80,9 @@ interface ActiveStreamEntry {
   downstreamId: string;
   endpoint: AllowedStreamEndpoint;
   localSessionId: string | null;
+  strippedPayload: Record<string, unknown>;
+  hasReceivedItem: boolean;
+  overflowRetryIndex: number;
   callbacks: PeerStreamCallbacks;
   openedAtMs: number;
   lastActivityAtMs: number;
@@ -304,6 +337,9 @@ export class LiveShareStreamRouter {
       endpoint: endpoint as AllowedStreamEndpoint,
       localSessionId:
         endpoint === 'session/follow' ? extractLocalSessionIdFromPayload(strippedPayload) : null,
+      strippedPayload,
+      hasReceivedItem: false,
+      overflowRetryIndex: 0,
       callbacks,
       openedAtMs: now,
       lastActivityAtMs: now,
@@ -385,6 +421,7 @@ export class LiveShareStreamRouter {
         return;
       }
 
+      entry.hasReceivedItem = true;
       const prefixedValue = prefixStreamItemValue(entry.endpoint, entry.machineId, frame.value);
       try {
         entry.callbacks.onItem({
@@ -411,6 +448,24 @@ export class LiveShareStreamRouter {
     }
 
     if (frame.type === 'stream.error') {
+      if (
+        entry.endpoint === 'session/follow' &&
+        frame.error.code === 'BACKPRESSURE_OVERFLOW' &&
+        !entry.hasReceivedItem &&
+        entry.overflowRetryIndex < SESSION_FOLLOW_OVERFLOW_WINDOWS.length
+      ) {
+        const nextWin = SESSION_FOLLOW_OVERFLOW_WINDOWS[entry.overflowRetryIndex]!;
+        const nextPayload = rewriteSessionFollowWindow(entry.strippedPayload, nextWin);
+        entry.overflowRetryIndex += 1;
+        entry.strippedPayload = nextPayload;
+        const resent = this.deps.sendTunnelFrame(entry.deviceId, {
+          type: 'stream.open',
+          streamId: entry.streamId,
+          endpoint: entry.endpoint,
+          payload: nextPayload,
+        });
+        if (resent) return;
+      }
       this.removeEntry(frame.streamId);
       try {
         entry.callbacks.onError?.(frame);
