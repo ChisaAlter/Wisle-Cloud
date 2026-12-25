@@ -64,13 +64,15 @@ SET status = :nextStatus,
     decided_by_user_id = :actorUserId,
     decided_via = :channel,
     decided_at_ms = :now
-WHERE id = :approvalId AND status = 'pending';
+WHERE id = :approvalId AND status = 'pending' AND expires_at_ms > :now;
 ```
+
+过期收敛：在列出待处理审批或处理审批之前，服务端先将 `status = 'pending' AND expires_at_ms <= :now` 的记录原子更新为 `unavailable`（`decided_via = 'expired'`、`decided_by_user_id = NULL`），并仅对状态真正发生变更的记录触发一次 `approval/resolved`（`outcome = 'unavailable'`）广播，以便各端自动清除已过期弹窗。
 
 返回三态之一（对齐 `ApprovalClaimResult`）：
 - `{ "status": "accepted", "outcome": "allowed-once" }`：首个有效应答者抢占成功，唤醒挂起的云端 Agent 并向其他所有端广播 `approval/resolved`（清除弹窗/更新 IM 卡片为已处理）。
 - `{ "status": "already-resolved", "outcome": "allowed-once" }`：慢一步的其他端收到此结果并提示“已由其他端处理”。
-- `{ "status": "not-pending" }`：已取消、已过期或请求不存在。
+- `{ "status": "not-pending" }`：已取消（`cancelled`）、已过期/不可用（`unavailable`）或请求不存在。
 
 ---
 
@@ -117,14 +119,24 @@ WHERE id = :approvalId AND status = 'pending';
 1. **硬性有效期上限**：`expiresAtMs - createdAtMs <= 30 * 24 * 3600 * 1000`（**最长 30 天**）。服务端拒绝任何超过 30 天或永久有效的签发请求，且到期不自动续期。
 2. **禁止通配符提权**：
    - `allowedTier` 仅允许 `"read-only"` 或 `"run"`；**严禁**签发覆盖 `"computer-use"` 的 `standing-grant`。
-   - 至少必须显式锁定 `spaceId`、`botId`（或 `agentPreset`）、`toolAllowlist`（非空精确工具名数组）；若涉及 `run` 级别本地命令或文件写改，必须指定 `logicalRepoKey` 或 `pathPrefixes` 或 `commandPrefixes`，禁止 `*` 全盘通配。
-3. **本机设备隧道双签铁律（Local Native Attestation）**：
-   - 若 `standing-grant` 包含 `deviceId`（即授权云端免密调用某台个人电脑的 `run` 原语）：
+   - 至少必须显式锁定 `spaceId`、`botId`（或 `agentPreset`）、`toolAllowlist`（非空精确工具名数组，首尾无空格且不含 `*`、`?`、`[`、`]`）；若为带 `deviceId` 的设备授权，工具名还必须已在设备隧道方法白名单中登记且级别不高于 `allowedTier`（沙箱授权如 `bash`、`read_file` 不受设备方法表限制）。
+   - 若涉及 `run` 级别授权，必须指定至少一个非空的 `logicalRepoKey`、`pathPrefixes` 或 `commandPrefixes`；若包含 `subprocess.exec` 或 `dev_loop_start`，则 `commandPrefixes` 必须非空。
+   - `pathPrefixes` 不允许空串、`*` 或 `..` 段（`.` 表示整个工作区相对路径；沙箱授权允许绝对路径）；`commandPrefixes` 不允许空串、`*` 或命令连接字符（``/[;|&`$\r\n<>]/``）。
+3. **本机设备隧道归属与双签铁律（Local Native Attestation）**：
+   - 若 `standing-grant` 包含 `deviceId`（无论 `read-only` 还是 `run`），服务端都会核对 `devices` 表：设备必须存在且属于当前空间（否则返回 `404 DEVICE_NOT_FOUND`），且未撤销、`sealIntact === true`、`ownerUserId === actorUserId`（否则返回 `403 DEVICE_TRUST_DENIED`）。
+   - 对于带 `deviceId` 的 `run` 级授权：
      - 桌面端主进程必须在本地弹出系统原生 **`dialog.showMessageBox`（默认焦点在「取消」）**。
-     - 用户确认后，桌面端将白名单摘要与本地随机数签名（连同本机 `device-trust.json(.seal)` 有效证明）提交到服务端 `localAttestation` 字段。
+     - 用户确认后，桌面端将证明对象以 JSON 字符串提交到服务端 `localAttestation` 字段，服务端校验以下字段（允许包含其他扩展字段）：
+       - `scheme`：必须为 `"wisle-seal-attestation-v1"`；
+       - `trustMode`：必须为 `"enforce"`、`"observe"` 或 `"off"`；
+       - `nonce`：匹配 `/^[A-Za-z0-9_-]{16,128}$/`；
+       - `issuedAtMs`：正整数时间戳，与服务端时间相差不超过 24 小时（含边界，兼容确认框停留与时钟偏差）；
+       - `digest`：43 位 base64url 字符串（解码后 32 字节）。
      - **云端严禁在缺少有效本机 `localAttestation` 的情况下为设备隧道激活 `run` 级 `standing-grant`**。
 
 ### 4.2 Standing Grant 数据结构与接口
+
+> 说明：带 `commandPrefixes` 的授权仅匹配携带命令参数的调用（如 `subprocess.exec`、`dev_loop_start`），不适用于不携带命令的文件或工作树操作，因此命令与文件/工作树操作应分别签发。
 
 ```json
 {
@@ -135,7 +147,7 @@ WHERE id = :approvalId AND status = 'pending';
   "deviceId": "dev_win_01",
   "logicalRepoKey": "github.com/wisle-ai/wisle-cloud",
   "allowedTier": "run",
-  "toolAllowlist": ["worktree_ensure", "handoff_restore", "subprocess.exec"],
+  "toolAllowlist": ["subprocess.exec"],
   "pathPrefixes": ["."],
   "commandPrefixes": ["npm test", "npm run build"],
   "createdAtMs": 1796100000000,
@@ -144,7 +156,21 @@ WHERE id = :approvalId AND status = 'pending';
 }
 ```
 
-- **`POST /api/v1/spaces/:spaceId/standing-grants`**：签发白名单（校验 30 天上限、禁止 `computer-use`、设备级强制校验 `localAttestation`）。
+- **编号关系**：云端签发的 `grantId` 与桌面本机生成的 `grantId` 为两个独立编号（均以 `sg_` 为前缀）；云端 REST 接口、设备 RPC 的 `standingGrantId` 以及撤销通知中的 `grantId` 一律使用**云端编号**（对应桌面本机记录中的 `remoteGrantId`）。
+- **`POST /api/v1/spaces/:spaceId/standing-grants`**：签发白名单（校验 30 天上限、禁止 `computer-use`、范围约束、设备归属与 `localAttestation`）。
 - **`GET /api/v1/spaces/:spaceId/standing-grants`**：列出当前有效与已过期的白名单。
-- **`DELETE /api/v1/spaces/:spaceId/standing-grants/:grantId`**：立即吊销并通知在线设备隧道使对应 `grantId` 失效。
+- **`DELETE /api/v1/spaces/:spaceId/standing-grants/:grantId`**：立即吊销并返回真实状态：
+  - 首次撤销：返回 `200 { "revoked": true }`，并向在线设备隧道下发 `standing_grant.revoked` 通知帧（绑定设备仅发给该空间内的对应设备，未绑定设备则发给该空间内全部在线设备）；
+  - 重复撤销已吊销记录：返回 `200 { "revoked": false, "alreadyRevoked": true }`，不修改原撤销时间，也不重复发送通知；
+  - 本空间不存在该授权：返回 `404 VALIDATION_ERROR`。
+  - 隧道通知帧格式：
+    ```json
+    {
+      "type": "standing_grant.revoked",
+      "spaceId": "spc_01J...",
+      "grantId": "sg_01J...",
+      "deviceId": "dev_win_01",
+      "revokedAtMs": 1796101234567
+    }
+    ```
 - **匹配审计**：每次命中 `standing-grant` 自动放行时，必须在会话日志写入含 `standingGrantId` 的 `approval/asked` 与 `approval/decided` 审计记录，保证事后可追溯。
