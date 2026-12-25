@@ -3,6 +3,11 @@ import { z } from 'zod';
 import type { WisleCloudConfig } from '../../config.js';
 import { AppError } from '../../shared/errors.js';
 import { getRequestId, okJson, parseJsonBody, type AppEnv } from '../../shared/http.js';
+import {
+  createRateLimitError,
+  RATE_LIMIT_RULES,
+  type FixedWindowRateLimiter,
+} from '../../shared/rate-limit.js';
 import { createRequireAdminMiddleware } from '../admin/auth.js';
 import type { AdminAuditTx } from '../admin/audit.js';
 import type {
@@ -108,6 +113,7 @@ export function createBillingRoutes(
     authService?: AuthService;
     identityService?: IdentityService;
     requireAdmin?: MiddlewareHandler<AppEnv>;
+    rateLimiter?: FixedWindowRateLimiter;
     onAdminAudit?: (entry: BillingRoutesAdminAuditInput) => void;
     onAdminAuditInTx?: (tx: AdminAuditTx, entry: BillingRoutesAdminAuditInput) => void;
     onSubscriptionUpdated?: (event: { userId: string; updatedAtMs: number }) => void;
@@ -120,6 +126,7 @@ export function createBillingRoutes(
       config: options.config,
       authService: options.authService,
       identityService: options.identityService,
+      rateLimiter: options.rateLimiter,
     });
   const subService = options.subscriptionService;
   const billingEnabled = options.config ? options.config.billingEnabled : false;
@@ -191,7 +198,29 @@ export function createBillingRoutes(
     }
     const auth = c.get('auth');
     const body = await parseJsonBody(c, RedeemSchema);
-    const result = await subService.redeemCode(auth.actorUserId, body);
+    const consumed = options.rateLimiter?.consume({
+      key: `redeem:user:${auth.actorUserId}`,
+      limit: RATE_LIMIT_RULES.redeemUser.limit,
+      windowMs: RATE_LIMIT_RULES.redeemUser.windowMs,
+      scope: 'redeem',
+    });
+    if (consumed && !consumed.allowed) {
+      throw createRateLimitError(consumed.retryAfterSec, consumed.scope);
+    }
+
+    let result: Awaited<ReturnType<SubscriptionService['redeemCode']>>;
+    try {
+      result = await subService.redeemCode(auth.actorUserId, body);
+      if (consumed?.allowed) {
+        options.rateLimiter?.refundAll(consumed.reservations);
+      }
+    } catch (err) {
+      if (consumed?.allowed && !(err instanceof AppError && err.status < 500)) {
+        options.rateLimiter?.refundAll(consumed.reservations);
+      }
+      throw err;
+    }
+
     try {
       options.onSubscriptionUpdated?.({
         userId: result.subscription.ownerUserId,

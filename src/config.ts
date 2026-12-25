@@ -115,6 +115,8 @@ export interface WisleCloudConfig {
   wsPreAuthMaxBytes: number;
   maxInFlightRpcsPerDevice: number;
   maxGlobalInFlightRpcs: number;
+  rateLimitEnabled: boolean;
+  rateLimitMaxEntries: number;
 }
 
 export interface ConfigOverrides {
@@ -201,6 +203,8 @@ export interface ConfigOverrides {
   wsPreAuthMaxBytes?: number;
   maxInFlightRpcsPerDevice?: number;
   maxGlobalInFlightRpcs?: number;
+  rateLimitEnabled?: boolean;
+  rateLimitMaxEntries?: number;
 }
 
 const ExternalOAuthProviderSchema = z.object({
@@ -320,6 +324,8 @@ const EnvSchema = z.object({
   WISLE_WS_PRE_AUTH_MAX_BYTES: z.coerce.number().int().positive().optional(),
   WISLE_MAX_IN_FLIGHT_RPCS_PER_DEVICE: z.coerce.number().int().positive().optional(),
   WISLE_MAX_GLOBAL_IN_FLIGHT_RPCS: z.coerce.number().int().positive().optional(),
+  WISLE_RATE_LIMIT_ENABLED: z.enum(['true', 'false', '1', '0']).optional(),
+  WISLE_RATE_LIMIT_MAX_ENTRIES: z.coerce.number().int().min(1000).max(1_000_000).optional(),
 });
 
 const DEFAULT_MODELS: DefaultModelConfig[] = [
@@ -584,6 +590,17 @@ export function createConfig(
     overrides.maxInFlightRpcsPerDevice ?? parsedEnv.WISLE_MAX_IN_FLIGHT_RPCS_PER_DEVICE ?? 32;
   const maxGlobalInFlightRpcs =
     overrides.maxGlobalInFlightRpcs ?? parsedEnv.WISLE_MAX_GLOBAL_IN_FLIGHT_RPCS ?? 1024;
+  const rateLimitEnabled =
+    overrides.rateLimitEnabled !== undefined
+      ? overrides.rateLimitEnabled
+      : parsedEnv.WISLE_RATE_LIMIT_ENABLED !== undefined
+        ? parsedEnv.WISLE_RATE_LIMIT_ENABLED === 'true' ||
+          parsedEnv.WISLE_RATE_LIMIT_ENABLED === '1'
+        : true;
+  const rateLimitMaxEntries =
+    overrides.rateLimitMaxEntries !== undefined
+      ? Math.max(1, Math.trunc(overrides.rateLimitMaxEntries))
+      : (parsedEnv.WISLE_RATE_LIMIT_MAX_ENTRIES ?? 10_000);
 
   const rawAdminApiToken = overrides.adminApiToken ?? parsedEnv.WISLE_ADMIN_API_TOKEN;
   const adminApiToken = rawAdminApiToken?.trim() ? rawAdminApiToken.trim() : undefined;
@@ -826,5 +843,7 @@ export function createConfig(
     wsPreAuthMaxBytes,
     maxInFlightRpcsPerDevice,
     maxGlobalInFlightRpcs,
+    rateLimitEnabled,
+    rateLimitMaxEntries,
   };
 }

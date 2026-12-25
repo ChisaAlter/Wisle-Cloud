@@ -13,6 +13,14 @@ import {
 import { AppError } from '../../shared/errors.js';
 import type { AuthMethod, AuthProvenance } from '../../shared/http.js';
 import {
+  createRateLimitError,
+  FixedWindowRateLimiter,
+  hashRateLimitAccount,
+  RATE_LIMIT_RULES,
+  type ClientSource,
+  type RateLimitCheckSpec,
+} from '../../shared/rate-limit.js';
+import {
   decryptCredentialPayload,
   encryptCredentialPayload,
   type EncryptedBlob,
@@ -240,13 +248,22 @@ export class AuthService {
   private readonly revokedListeners = new Set<(sessionId: string) => void>();
   private readonly inFlightIdempotentRefreshes = new Map<string, Promise<TokenPairResult>>();
   private readonly familyOpChains = new Map<string, Promise<void>>();
+  private readonly rateLimiter: FixedWindowRateLimiter;
 
   constructor(
     private readonly config: WisleCloudConfig,
     private readonly db: SqliteDb,
     private readonly identity: IdentityService,
     private readonly githubExchanger?: GithubCodeExchanger,
-  ) {}
+    options?: { rateLimiter?: FixedWindowRateLimiter },
+  ) {
+    this.rateLimiter =
+      options?.rateLimiter ??
+      new FixedWindowRateLimiter({
+        enabled: config.rateLimitEnabled,
+        maxEntries: config.rateLimitMaxEntries,
+      });
+  }
 
   onSessionRevoked(listener: (sessionId: string) => void): () => void {
     this.revokedListeners.add(listener);
@@ -385,13 +402,31 @@ export class AuthService {
           message: 'Current password is required',
         });
       }
-      const valid = await verifyPassword(input.currentPassword, user.passwordHash);
-      if (!valid) {
-        throw new AppError({
-          code: 'AUTH_INVALID_CREDENTIALS',
-          status: 401,
-          message: 'Current password is incorrect',
-        });
+      const rateLimitKey = `password_change:user:${userId}`;
+      const consumed = this.rateLimiter.consume({
+        key: rateLimitKey,
+        limit: RATE_LIMIT_RULES.changePasswordUser.limit,
+        windowMs: RATE_LIMIT_RULES.changePasswordUser.windowMs,
+        scope: 'password_change',
+      });
+      if (!consumed.allowed) {
+        throw createRateLimitError(consumed.retryAfterSec, consumed.scope);
+      }
+      try {
+        const valid = await verifyPassword(input.currentPassword, user.passwordHash);
+        if (!valid) {
+          throw new AppError({
+            code: 'AUTH_INVALID_CREDENTIALS',
+            status: 401,
+            message: 'Current password is incorrect',
+          });
+        }
+        this.rateLimiter.reset(rateLimitKey);
+      } catch (err) {
+        if (!(err instanceof AppError && err.code === 'AUTH_INVALID_CREDENTIALS')) {
+          this.rateLimiter.refundAll(consumed.reservations);
+        }
+        throw err;
       }
     }
 
@@ -759,13 +794,35 @@ export class AuthService {
     return revokedIds.length;
   }
 
-  async registerWithPassword(input: {
-    username: string;
-    email: string;
-    password: string;
-    displayName?: string;
-  }): Promise<TokenPairResult> {
+  async registerWithPassword(
+    input: {
+      username: string;
+      email: string;
+      password: string;
+      displayName?: string;
+    },
+    clientSource: ClientSource,
+  ): Promise<TokenPairResult> {
     this.assertPasswordEnabled();
+    const registerSpec: RateLimitCheckSpec =
+      clientSource.kind === 'ip'
+        ? {
+            key: `register:src:${clientSource.key}`,
+            limit: RATE_LIMIT_RULES.registerSource.limit,
+            windowMs: RATE_LIMIT_RULES.registerSource.windowMs,
+            scope: 'register',
+          }
+        : {
+            key: 'register:global',
+            limit: RATE_LIMIT_RULES.registerGlobalFallback.limit,
+            windowMs: RATE_LIMIT_RULES.registerGlobalFallback.windowMs,
+            scope: 'register',
+          };
+    const consumed = this.rateLimiter.consume(registerSpec);
+    if (!consumed.allowed) {
+      throw createRateLimitError(consumed.retryAfterSec, consumed.scope);
+    }
+
     const normalizedEmail = input.email.trim().toLowerCase();
     if (this.config.adminEmails.includes(normalizedEmail)) {
       throw new AppError({
@@ -785,47 +842,111 @@ export class AuthService {
     return this.issueSessionTokens(user.id, defaultSpace.id);
   }
 
-  async authenticatePassword(usernameOrEmail: string, password: string): Promise<{
+  async authenticatePassword(
+    usernameOrEmail: string,
+    password: string,
+    clientSource: ClientSource,
+  ): Promise<{
     userId: string;
     spaceId: string;
   }> {
     this.assertPasswordEnabled();
-    const user = this.identity.getUserByLogin(usernameOrEmail);
-    if (!user || !user.passwordHash) {
-      throw new AppError({
-        code: 'AUTH_INVALID_CREDENTIALS',
-        status: 401,
-        message: 'Invalid username/email or password',
-      });
+    const accountHash = hashRateLimitAccount(usernameOrEmail);
+    const accountKey =
+      clientSource.kind === 'ip'
+        ? `login:acct_src:${accountHash}:${clientSource.key}`
+        : `login:acct:${accountHash}`;
+    const specs: RateLimitCheckSpec[] =
+      clientSource.kind === 'ip'
+        ? [
+            {
+              key: accountKey,
+              limit: RATE_LIMIT_RULES.loginAccountSource.limit,
+              windowMs: RATE_LIMIT_RULES.loginAccountSource.windowMs,
+              scope: 'login',
+            },
+            {
+              key: `login:src:${clientSource.key}`,
+              limit: RATE_LIMIT_RULES.loginSource.limit,
+              windowMs: RATE_LIMIT_RULES.loginSource.windowMs,
+              scope: 'login',
+            },
+          ]
+        : [
+            {
+              key: accountKey,
+              limit: RATE_LIMIT_RULES.loginAccountFallback.limit,
+              windowMs: RATE_LIMIT_RULES.loginAccountFallback.windowMs,
+              scope: 'login',
+            },
+          ];
+
+    const consumed = this.rateLimiter.consumeAll(specs);
+    if (!consumed.allowed) {
+      throw createRateLimitError(consumed.retryAfterSec, consumed.scope);
     }
-    const valid = await verifyPassword(password, user.passwordHash);
-    if (!valid) {
-      throw new AppError({
-        code: 'AUTH_INVALID_CREDENTIALS',
-        status: 401,
-        message: 'Invalid username/email or password',
-      });
+
+    try {
+      const user = this.identity.getUserByLogin(usernameOrEmail);
+      if (!user || !user.passwordHash) {
+        throw new AppError({
+          code: 'AUTH_INVALID_CREDENTIALS',
+          status: 401,
+          message: 'Invalid username/email or password',
+        });
+      }
+      const valid = await verifyPassword(password, user.passwordHash);
+      if (!valid) {
+        throw new AppError({
+          code: 'AUTH_INVALID_CREDENTIALS',
+          status: 401,
+          message: 'Invalid username/email or password',
+        });
+      }
+      const space = this.identity.getPersonalSpace(user.id);
+      if (!space) {
+        throw new AppError({
+          code: 'INTERNAL_ERROR',
+          status: 500,
+          message: 'Personal space missing for user',
+        });
+      }
+      this.rateLimiter.reset(accountKey);
+      if (consumed.reservations.length > 1) {
+        this.rateLimiter.refund(consumed.reservations[1]!);
+      }
+      return { userId: user.id, spaceId: space.id };
+    } catch (err) {
+      if (!(err instanceof AppError && err.code === 'AUTH_INVALID_CREDENTIALS')) {
+        this.rateLimiter.refundAll(consumed.reservations);
+      }
+      throw err;
     }
-    const space = this.identity.getPersonalSpace(user.id);
-    if (!space) {
-      throw new AppError({
-        code: 'INTERNAL_ERROR',
-        status: 500,
-        message: 'Personal space missing for user',
-      });
-    }
-    return { userId: user.id, spaceId: space.id };
   }
 
-  async loginWithPassword(input: {
-    usernameOrEmail: string;
-    password: string;
-  }): Promise<TokenPairResult> {
+  async loginWithPassword(
+    input: {
+      usernameOrEmail: string;
+      password: string;
+    },
+    clientSource: ClientSource,
+  ): Promise<TokenPairResult> {
     const { userId, spaceId } = await this.authenticatePassword(
       input.usernameOrEmail,
       input.password,
+      clientSource,
     );
     return this.issueSessionTokens(userId, spaceId);
+  }
+
+  findRefreshSessionFamilyId(refreshToken: string): string | null {
+    const hash = sha256Hex(refreshToken);
+    const row = this.db
+      .select({ familyId: authSessions.familyId })
+      .from(authSessions)
+      .where(eq(authSessions.refreshTokenHash, hash))
+      .get();
+    return row?.familyId ?? null;
   }
 
   issuePkceCode(input: {

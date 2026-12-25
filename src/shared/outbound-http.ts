@@ -130,7 +130,7 @@ const DISALLOWED_IPV4_CIDRS: ReadonlyArray<readonly [string, number]> = [
   ['240.0.0.0', 4], // Reserved & broadcast (255.255.255.255)
 ];
 
-function parseIpv6ToBigInt(rawIp: string): bigint | null {
+export function parseIpv6ToBigInt(rawIp: string): bigint | null {
   if (rawIp.includes('%')) return null; // Zone-scoped addresses are never globally routable
   const lower = rawIp.toLowerCase();
 
