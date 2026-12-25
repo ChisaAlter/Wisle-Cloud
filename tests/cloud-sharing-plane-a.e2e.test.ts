@@ -1250,4 +1250,197 @@ describe('Cloud Sharing Plane A: Live Federation, Tunnel, Aggregated Gateway & 0
       },
     );
   });
+
+  it('falls back to live-peer bots on /dsh-bots/rpc 405 and keeps /dsh-bots/events SSE open on upstream 404', async () => {
+    const { createServer } = await import('node:http');
+    const mockUpstream = createServer((req, res) => {
+      if (req.method === 'POST' && req.url === '/dsh-bots/rpc') {
+        res.writeHead(405, { allow: 'GET, HEAD' });
+        res.end();
+        return;
+      }
+      if (req.method === 'GET' && req.url?.startsWith('/dsh-bots/events')) {
+        res.writeHead(404, { 'content-type': 'text/plain' });
+        res.end('not found');
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: true }));
+    });
+    await new Promise<void>((resolve) => mockUpstream.listen(0, '127.0.0.1', () => resolve()));
+    const addr = mockUpstream.address();
+    const upstreamPort = typeof addr === 'object' && addr ? addr.port : 0;
+    const upstreamBaseUrl = `http://127.0.0.1:${upstreamPort}`;
+
+    try {
+      await withTempCloudServer(
+        {
+          config: {
+            defaultExecutionMode: 'cloud_sandbox',
+            cloudSandboxEnabled: true,
+          },
+          customDrivers: {
+            cloud_sandbox: {
+              mode: 'cloud_sandbox',
+              start: async (input) => ({
+                runnerId: 'sbx_legacy_no_whale',
+                spaceId: input.spaceId,
+                executionMode: 'cloud_sandbox',
+                executionOwnerId: input.executionOwnerId,
+                actorUserId: input.actorUserId,
+                state: 'running',
+                targetDeviceId: null,
+                port: upstreamPort,
+                upstreamBaseUrl,
+                lastActiveAtMs: Date.now(),
+                restartCount: 0,
+              }),
+              stop: async (spaceId) => ({
+                runnerId: 'sbx_legacy_no_whale',
+                spaceId,
+                executionMode: 'cloud_sandbox',
+                executionOwnerId: 'unknown',
+                actorUserId: 'unknown',
+                state: 'stopped',
+                targetDeviceId: null,
+                port: upstreamPort,
+                upstreamBaseUrl,
+                lastActiveAtMs: Date.now(),
+                restartCount: 0,
+              }),
+              wake: async (spaceId, actorUserId) => ({
+                runnerId: 'sbx_legacy_no_whale',
+                spaceId,
+                executionMode: 'cloud_sandbox',
+                executionOwnerId: actorUserId,
+                actorUserId,
+                state: 'running',
+                targetDeviceId: null,
+                port: upstreamPort,
+                upstreamBaseUrl,
+                lastActiveAtMs: Date.now(),
+                restartCount: 0,
+              }),
+            },
+          },
+        },
+        async ({ server }) => {
+          const user = await registerUser(server.baseUrl, 'botfallback', 'botfallback@example.com');
+          const reg = await apiJson(server.baseUrl, '/api/v1/devices/register', {
+            method: 'POST',
+            token: user.token,
+            body: {
+              spaceId: user.hubSpaceId,
+              name: 'Mac-Fallback',
+              hostname: 'mac-fallback.local',
+              machineId: MACHINE_A,
+              platform: 'darwin',
+              arch: 'arm64',
+              clientVersion: '0.3.19',
+              protocolVersion: '1.0',
+            },
+          });
+          const devId = reg.json.data.deviceId as string;
+          const devSecret = reg.json.data.deviceSecret as string;
+          await apiJson(
+            server.baseUrl,
+            `/api/v1/spaces/${user.hubSpaceId}/devices/${devId}/cloud-share`,
+            {
+              method: 'PUT',
+              token: user.token,
+              body: { enabled: true, machineId: MACHINE_A },
+            },
+          );
+
+          const peerWs = new WebSocket(`${server.wsBaseUrl}/api/v1/devices/tunnel`);
+          await waitForWsOpen(peerWs);
+          const ackPromise = nextWsJson(peerWs, (m) => m.type === 'device.hello_ack');
+          peerWs.send(
+            JSON.stringify({
+              type: 'device.hello',
+              deviceId: devId,
+              deviceSecret: devSecret,
+              machineId: MACHINE_A,
+              hostname: 'mac-fallback.local',
+              clientVersion: '0.3.19',
+              protocolVersion: '1.0',
+              trustMode: 'enforce',
+              sealIntact: true,
+            }),
+          );
+          await ackPromise;
+          peerWs.send(
+            JSON.stringify({
+              type: 'share.catalog_sync',
+              machineId: MACHINE_A,
+              deviceId: devId,
+              hostName: 'mac-fallback.local',
+              platform: 'darwin',
+              generatedAtMs: Date.now(),
+              workspaces: [],
+              sessions: [],
+              bots: [{ id: 'bot_yuyu', name: '鱼鱼', status: 'idle' }],
+            }),
+          );
+          await new Promise((r) => setTimeout(r, 40));
+
+          // 1. POST /dsh-bots/rpc must return 200 with live-peer bots despite upstream 405
+          const listRes = await fetch(`${server.baseUrl}/spaces/${user.hubSpaceId}/dsh-bots/rpc`, {
+            method: 'POST',
+            headers: {
+              authorization: `Bearer ${user.token}`,
+              'content-type': 'application/json',
+            },
+            body: JSON.stringify({ method: 'bots.list', params: {} }),
+          });
+          expect(listRes.status).toBe(200);
+          const listBody = (await listRes.json()) as any;
+          expect(listBody.ok).toBe(true);
+          expect(listBody.result?.bots).toEqual(
+            expect.arrayContaining([
+              expect.objectContaining({
+                id: `peer~${MACHINE_A}~bot_yuyu`,
+                name: '鱼鱼',
+                hostKind: 'device-shared',
+                shareSource: 'live-peer',
+              }),
+            ]),
+          );
+
+          // 2. GET /dsh-bots/events must return 200 SSE with event: ready and relay peer bot events despite upstream 404
+          const abort = new AbortController();
+          const sseRes = await fetch(`${server.baseUrl}/spaces/${user.hubSpaceId}/dsh-bots/events`, {
+            method: 'GET',
+            headers: { authorization: `Bearer ${user.token}`, accept: 'text/event-stream' },
+            signal: abort.signal,
+          });
+          expect(sseRes.status).toBe(200);
+          expect(sseRes.headers.get('content-type')).toContain('text/event-stream');
+          const reader = sseRes.body!.getReader();
+          const decoder = new TextDecoder();
+          let buf = '';
+          const firstChunk = await reader.read();
+          buf += decoder.decode(firstChunk.value, { stream: true });
+          expect(buf).toContain('event: ready');
+
+          peerWs.send(
+            JSON.stringify({
+              type: 'bot.events_changed',
+              machineId: MACHINE_A,
+              event: { type: 'bots:changed', botId: 'bot_yuyu' },
+            }),
+          );
+          const secondChunk = await reader.read();
+          buf += decoder.decode(secondChunk.value, { stream: true });
+          expect(buf).toContain('event: bots:changed');
+          expect(buf).toContain(`peer~${MACHINE_A}~bot_yuyu`);
+
+          abort.abort();
+          peerWs.close();
+        },
+      );
+    } finally {
+      await new Promise<void>((resolve) => mockUpstream.close(() => resolve()));
+    }
+  });
 });
