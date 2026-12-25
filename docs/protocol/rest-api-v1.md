@@ -337,6 +337,18 @@ X-Wisle-Space-Id: <space_id>   # 可选；省略时默认取 JWT 中 activeSpace
 - **`GET /api/v1/mcp-oauth/callback`**（浏览器回调端点，不依赖 JWT）
   - 原子校验并一次性消费 `state` 防 CSRF 与重放，解密 `code_verifier` 向 MCP 上游换取 OAuth Token，随后以 AES-256-GCM 存入凭据保险箱（`authKind: "oauth"`）并支持经 `POST /api/v1/credentials/:id/access-token` 单点刷新；响应绝不回传明文令牌。
 
+### 5.5 沙箱凭据接口：`POST /api/v1/runner/desktop/cloud-credentials`
+
+供云端沙箱内的 `cloud-credential-decorator` 查询 Mode A 云端凭据（动作：`resolve-ref`、`describe-ref`、`read-record`、`list-records`）：
+
+- **鉴权约束**：仅接受沙箱控制令牌（`rses_` 会话），普通用户登录 JWT 返回 `403 AUTH_FORBIDDEN`（`details.reason = "runner_session_required"`）。请求始终绑定令牌所属 `activeSpaceId`；若请求体传入 `spaceId` 且与绑定空间不一致，返回 `403 RBAC_SPACE_ACCESS_DENIED`。
+- **空间凭据范围**：
+  - 个人空间（`kind: "personal"`）：保持个人凭据优先、空间凭据其次的顺序，响应字段不变。
+  - 团队空间（`kind: "team"`）：只读取当前空间的有效空间凭据，不读取任何成员或所有者的个人凭据。
+- **团队空间新增响应字段**（保持 HTTP `200` 与 `{ "ok": true, "hit": false }`，个人空间不附加）：
+  - `localFallback: false`：指示沙箱不再回退至本地卷保存的模型密钥。适用于团队空间中 `resolve-ref` / `describe-ref`（匹配内置模型环境变量名时未命中）、`read-record`（`llm-pi-ai/<provider>` 未命中）以及 `list-records`（命中与否均返回）。非模型凭据（如 `GITHUB_TOKEN`、`mcp/*`）不附加。
+  - `reason: { "code": "SPACE_CREDENTIAL_NOT_CONFIGURED" | "CREDENTIAL_REAUTH_REQUIRED", "message": "..." }`：仅在团队空间的 `resolve-ref`（内置模型环境变量名）与 `read-record`（`llm-pi-ai/<provider>`）未命中、且同别名组不存在有效空间凭据时返回。
+
 ---
 
 ## 6. 三级模型路由解析

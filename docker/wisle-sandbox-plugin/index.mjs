@@ -3540,7 +3540,7 @@ async function executeWorkspaceGitAction(workspaceRoot, body) {
 export const name = 'wisle-sandbox-plugin';
 export const inject = ['webServer', 'connection', 'connection.authentication'];
 
-export async function apply(ctx) {
+export async function apply(ctx, applyOptions = {}) {
   const vendorDir = process.env.WISLE_VENDOR_DIR || '/opt/wisle/vendor';
   const dshHome = process.env.DSH_HOME || '/home/wisle/.dsh';
   const workspaceRoot = join(dshHome, 'workspace');
@@ -3563,6 +3563,28 @@ export async function apply(ctx) {
     }
   } catch {
     // Fallback to remote-device-tools resolver
+  }
+
+  let ResolvedLlmError = null;
+  try {
+    let llmMod;
+    if (typeof applyOptions?.importLlmModule === 'function') {
+      llmMod = await applyOptions.importLlmModule();
+    } else {
+      try {
+        llmMod = await import('@deepseek-ai/dsh-llm');
+      } catch {
+        const harnessRoot = process.env.DSH_HARNESS_ROOT || '/opt/wisle/harness';
+        const harnessReq = createRequire(join(harnessRoot, 'package.json'));
+        const resolvedPath = harnessReq.resolve('@deepseek-ai/dsh-llm');
+        llmMod = await import(pathToFileURL(resolvedPath).href);
+      }
+    }
+    if (typeof llmMod?.LlmError === 'function') {
+      ResolvedLlmError = llmMod.LlmError;
+    }
+  } catch {
+    // Package is optional outside the sandbox container image; omit onMiss when unavailable
   }
 
   const bootstrapState = {
@@ -3728,12 +3750,22 @@ export async function apply(ctx) {
         ['WISLE_CLOUD_CONTROL_TOKEN', controlToken],
       ]);
 
+      const onMiss = ResolvedLlmError
+        ? ({ data }) => {
+            const reasonMsg = typeof data?.reason?.message === 'string' ? data.reason.message.trim() : '';
+            if (reasonMsg) {
+              throw new ResolvedLlmError(reasonMsg, 'MISSING_CREDENTIAL');
+            }
+          }
+        : undefined;
+
       credHandle = credMod.registerCloudCredentialDecorator(ctx, {
         token: controlToken,
         env: {
           ...process.env,
           DSH_DESKTOP_INSTALL_URL: `${controlUrl}/api/v1/runner`,
         },
+        ...(onMiss ? { onMiss } : {}),
       });
 
       toolsHandle = toolsMod.registerRemoteDeviceTools(ctx, {

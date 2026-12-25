@@ -13,7 +13,7 @@ export function extractBearerToken(header: string | undefined): string | null {
 
 export function createRequireAuthMiddleware(
   authService: AuthService,
-  opts?: { allowRunner?: boolean },
+  opts?: { allowRunner?: boolean; requireRunnerOnly?: boolean },
 ): MiddlewareHandler<AppEnv> {
   return async (c, next) => {
     const token = extractBearerToken(c.req.header('authorization'));
@@ -26,6 +26,7 @@ export function createRequireAuthMiddleware(
     }
     const verified = await authService.verifyBearerToken(token, {
       allowRunner: opts?.allowRunner,
+      requireRunnerOnly: opts?.requireRunnerOnly,
     });
     const spaceOverride = c.req.header('x-wisle-space-id')?.trim();
     const activeSpaceId =
