@@ -1302,6 +1302,9 @@ function mapHarnessPathToPeerRpcMethod(
     case 'session/rename':
     case 'session.rename':
       return 'host.session.rename';
+    case 'session/selectModel':
+    case 'session.selectModel':
+      return 'host.session.selectModel';
     case 'session/prompt':
     case 'session.prompt':
       return 'host.session.prompt';

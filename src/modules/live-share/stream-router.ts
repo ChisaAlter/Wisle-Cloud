@@ -77,6 +77,57 @@ function extractLocalSessionIdFromPayload(payload: unknown): string | null {
   return candidate || null;
 }
 
+function prefixSinglePeerId(raw: string, machineId: string): string {
+  if (!raw || raw.trim().length === 0 || /[\0\r\n]/.test(raw)) return raw;
+  const parsed = parsePeerId(raw);
+  return parsed && parsed.machineId === machineId ? raw : formatPeerId(machineId, raw);
+}
+
+/**
+ * Narrowly rewrite only session envelope identifiers on `session/follow` frames so
+ * `records[]` and live `event` payloads stay byte-faithful to Harness wire validation.
+ */
+function prefixSessionFollowFrame(machineId: string, value: unknown): unknown {
+  if (!isRecord(value)) return value;
+  const out: Record<string, unknown> = { ...value };
+  if (typeof out.sessionId === 'string') {
+    out.sessionId = prefixSinglePeerId(out.sessionId, machineId);
+  }
+  if (isRecord(out.header)) {
+    const nextHeader: Record<string, unknown> = { ...out.header };
+    if (typeof nextHeader.id === 'string') {
+      nextHeader.id = prefixSinglePeerId(nextHeader.id, machineId);
+    }
+    if (typeof nextHeader.parentSession === 'string') {
+      nextHeader.parentSession = prefixSinglePeerId(nextHeader.parentSession, machineId);
+    }
+    out.header = nextHeader;
+  }
+  if (isRecord(out.trace) && typeof out.trace.sessionId === 'string') {
+    out.trace = {
+      ...out.trace,
+      sessionId: prefixSinglePeerId(out.trace.sessionId, machineId),
+    };
+  }
+  if (isRecord(out.projections) && isRecord(out.projections.values)) {
+    const catalog = out.projections.values.subagentCatalog;
+    if (Array.isArray(catalog)) {
+      out.projections = {
+        ...out.projections,
+        values: {
+          ...out.projections.values,
+          subagentCatalog: catalog.map((entry) =>
+            isRecord(entry) && typeof entry.id === 'string'
+              ? { ...entry, id: prefixSinglePeerId(entry.id, machineId) }
+              : entry,
+          ),
+        },
+      };
+    }
+  }
+  return out;
+}
+
 function prefixStreamItemValue(
   endpoint: AllowedStreamEndpoint,
   machineId: string,
@@ -84,6 +135,9 @@ function prefixStreamItemValue(
 ): unknown {
   if (endpoint === '/dsh-bots/events') {
     return prefixPeerEntityIds(value, machineId, { mode: 'bot' });
+  }
+  if (endpoint === 'session/follow') {
+    return prefixSessionFollowFrame(machineId, value);
   }
   const prefixed = prefixPeerEntityIds(value, machineId, { mode: 'session' });
   // `$events` emit frames carry raw sessionId strings inside `args[0]` for `api-session/removed`
@@ -97,9 +151,7 @@ function prefixStreamItemValue(
     prefixed.args[0].trim().length > 0
   ) {
     const rawSid = prefixed.args[0];
-    const parsed = parsePeerId(rawSid);
-    const prefixedSid =
-      parsed && parsed.machineId === machineId ? rawSid : formatPeerId(machineId, rawSid);
+    const prefixedSid = prefixSinglePeerId(rawSid, machineId);
     return {
       ...prefixed,
       args: [prefixedSid, ...prefixed.args.slice(1)],
@@ -303,7 +355,15 @@ export class LiveShareStreamRouter {
     if (frame.type === 'stream.item') {
       const frameBytes = Buffer.byteLength(JSON.stringify(frame), 'utf8');
       const bufferedBytes = this.deps.getTunnelBufferedAmount?.(deviceId) ?? 0;
-      if (frameBytes + bufferedBytes > this.maxStreamOutboxBytes) {
+      const isSnapshot =
+        entry.endpoint === 'session/follow' &&
+        isRecord(frame.value) &&
+        (frame.value.type === 'snapshot' || frame.value.type === 'baseline');
+      const effectiveCap =
+        isSnapshot && bufferedBytes === 0
+          ? Math.max(this.maxStreamOutboxBytes, LIVE_SHARE_QUOTAS.maxSingleSnapshotFrameBytes)
+          : this.maxStreamOutboxBytes;
+      if (frameBytes + bufferedBytes > effectiveCap) {
         this.removeEntry(frame.streamId);
         this.deps.sendTunnelFrame(deviceId, {
           type: 'stream.cancel',
@@ -316,7 +376,7 @@ export class LiveShareStreamRouter {
             streamId: frame.streamId,
             error: {
               code: 'BACKPRESSURE_OVERFLOW',
-              message: `Stream outbox exceeded ${this.maxStreamOutboxBytes} bytes`,
+              message: `Stream outbox exceeded ${effectiveCap} bytes`,
             },
           });
         } catch {

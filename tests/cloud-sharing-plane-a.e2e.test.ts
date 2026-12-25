@@ -1443,4 +1443,86 @@ describe('Cloud Sharing Plane A: Live Federation, Tunnel, Aggregated Gateway & 0
       await new Promise<void>((resolve) => mockUpstream.close(() => resolve()));
     }
   });
+
+  it('prefixes only session/follow envelope IDs, allows idle >1 MiB snapshot, and mirrors expanded bot allowlists', async () => {
+    const { PEER_BOT_SCALAR_KEYS, classifyPeerBotMethod } = await import('../src/shared/peer-id.js');
+    const { resolveDeviceMethodTier, OWNER_LIVE_SHARE_RUN_METHODS } = await import('../src/modules/devices/version-gate.js');
+    const { LiveShareStreamRouter } = await import('../src/modules/live-share/stream-router.js');
+
+    expect(PEER_BOT_SCALAR_KEYS).toContain('chatSessionId');
+    expect(PEER_BOT_SCALAR_KEYS).toContain('homeSessionId');
+    expect(PEER_BOT_SCALAR_KEYS).toContain('activeRawSessionId');
+    expect(PEER_BOT_SCALAR_KEYS).toContain('chatPaneKey');
+
+    expect(classifyPeerBotMethod('bots.taskDeck.standing.list')).toBe('read');
+    expect(classifyPeerBotMethod('bots.projects.list')).toBe('read');
+    expect(classifyPeerBotMethod('bots.avatar.upload')).toBe('mutate');
+    expect(classifyPeerBotMethod('bots.delete')).toBe('blocked');
+    expect(classifyPeerBotMethod('bots.settings.set')).toBe('blocked');
+    expect(classifyPeerBotMethod('bots.settings.update')).toBe('blocked');
+    expect(classifyPeerBotMethod('bots.connectors.update')).toBe('blocked');
+    expect(OWNER_LIVE_SHARE_RUN_METHODS.has('host.session.selectModel')).toBe(true);
+    expect(resolveDeviceMethodTier('host.session.selectModel')).toBe('run');
+
+    let bufferedBytes = 0;
+    const items: any[] = [];
+    const errors: any[] = [];
+    const sent: any[] = [];
+    const router = new LiveShareStreamRouter({
+      sendTunnelFrame: (_dev, frame) => { sent.push(frame); return true; },
+      getTunnelBufferedAmount: () => bufferedBytes,
+      maxStreamOutboxBytes: 1024 * 1024,
+    });
+    router.openStream(
+      {
+        ownerUserId: 'u_1',
+        spaceId: 'sp_1',
+        machineId: MACHINE_A,
+        deviceId: 'dev_1',
+        hostName: 'Ayase',
+        downstreamId: 'ds_1',
+        endpoint: 'session/follow',
+        payload: { args: { request: { address: { kind: 'session', sessionId: 'sess_1' } } } },
+        streamId: 'str_follow_1',
+      },
+      {
+        onItem: (f) => items.push(f),
+        onError: (e) => errors.push(e),
+      },
+    );
+
+    const bigText = 'b'.repeat(1_200_000);
+    router.handleTunnelStreamFrame('dev_1', {
+      type: 'stream.item',
+      streamId: 'str_follow_1',
+      seq: 1,
+      value: {
+        type: 'snapshot',
+        header: { id: 'sess_1', parentSession: 'sess_parent' },
+        trace: { sessionId: 'sess_1' },
+        projections: { values: { subagentCatalog: [{ id: 'sess_child', title: 'child' }] } },
+        records: [{ event: { type: 'user/message', data: { sessionId: 'do_not_rewrite', text: bigText } } }],
+      },
+    });
+    expect(items).toHaveLength(1);
+    expect(items[0].value.header.id).toBe(`peer~${MACHINE_A}~sess_1`);
+    expect(items[0].value.header.parentSession).toBe(`peer~${MACHINE_A}~sess_parent`);
+    expect(items[0].value.trace.sessionId).toBe(`peer~${MACHINE_A}~sess_1`);
+    expect(items[0].value.projections.values.subagentCatalog[0].id).toBe(`peer~${MACHINE_A}~sess_child`);
+    expect(items[0].value.records[0].event.data.sessionId).toBe('do_not_rewrite');
+
+    bufferedBytes = 32;
+    router.handleTunnelStreamFrame('dev_1', {
+      type: 'stream.item',
+      streamId: 'str_follow_1',
+      seq: 2,
+      value: {
+        type: 'snapshot',
+        records: [{ event: { type: 'user/message', data: { text: bigText } } }],
+      },
+    });
+    expect(errors).toHaveLength(1);
+    expect(errors[0].error.code).toBe('BACKPRESSURE_OVERFLOW');
+    router.close();
+  });
 });
