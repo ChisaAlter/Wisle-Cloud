@@ -538,18 +538,41 @@ describe('Wisle-Cloud Devices Tunnel, Runtime, Handoff, Confirmation & Mobile Ga
       expect(denyMissingAttestation.status).toBe(403);
       expect(denyMissingAttestation.json.error.code).toBe('DEVICE_TRUST_DENIED');
 
+      const regDev = await apiJson(server.baseUrl, '/api/v1/devices/register', {
+        method: 'POST',
+        token,
+        body: {
+          spaceId,
+          name: 'Standing-Grant-PC',
+          platform: 'win32',
+          arch: 'x64',
+          clientVersion: '0.4.0',
+          protocolVersion: '1.0',
+        },
+      });
+      expect(regDev.status).toBe(201);
+      const registeredDeviceId = regDev.json.data.deviceId as string;
+
+      const validAttestation = JSON.stringify({
+        scheme: 'wisle-seal-attestation-v1',
+        trustMode: 'enforce',
+        nonce: 'nonce_test_standing_grant_0001',
+        issuedAtMs: Date.now(),
+        digest: Buffer.alloc(32, 7).toString('base64url'),
+      });
+
       const okGrant = await apiJson(server.baseUrl, `/api/v1/spaces/${spaceId}/standing-grants`, {
         method: 'POST',
         token,
         body: {
           botId: 'bot_1',
-          deviceId: 'dev_win_1',
+          deviceId: registeredDeviceId,
           logicalRepoKey: 'github.com/wisle/wisle-cloud',
           allowedTier: 'run',
           toolAllowlist: ['worktree_ensure', 'subprocess.exec'],
           commandPrefixes: ['npm test'],
           ttlDays: 30,
-          localAttestation: 'dpapi-native-dialog-sig-001',
+          localAttestation: validAttestation,
         },
       });
       expect(okGrant.status).toBe(201);
@@ -699,12 +722,13 @@ describe('Wisle-Cloud Devices Tunnel, Runtime, Handoff, Confirmation & Mobile Ga
 
       // 1. Live push rpcId (cloud::<spaceId>::<seq>) with nested mobile contract for allowed-once, rejected, snooze
       const liveCases: Array<{
+        kind: 'tool_approval' | 'needs_you_ask';
         outcome: 'allowed-once' | 'rejected' | 'snooze';
         expectedStatus: 'allowed-once' | 'rejected' | 'snoozed';
       }> = [
-        { outcome: 'allowed-once', expectedStatus: 'allowed-once' },
-        { outcome: 'rejected', expectedStatus: 'rejected' },
-        { outcome: 'snooze', expectedStatus: 'snoozed' },
+        { kind: 'tool_approval', outcome: 'allowed-once', expectedStatus: 'allowed-once' },
+        { kind: 'tool_approval', outcome: 'rejected', expectedStatus: 'rejected' },
+        { kind: 'needs_you_ask', outcome: 'snooze', expectedStatus: 'snoozed' },
       ];
 
       for (const tc of liveCases) {
@@ -716,7 +740,7 @@ describe('Wisle-Cloud Devices Tunnel, Runtime, Handoff, Confirmation & Mobile Ga
         );
         const req = server.ctx.services.confirmation.createConfirmationRequest(userId, spaceId, {
           sessionId,
-          kind: 'tool_approval',
+          kind: tc.kind,
           permissionTier: 'run',
           toolName: 'subprocess.exec',
           title: `Live ${tc.outcome}`,

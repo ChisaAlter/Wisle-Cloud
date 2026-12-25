@@ -296,6 +296,17 @@ export function createWisleCloudApp(options: CreateAppOptions = {}): WisleCloudA
     handoff.startSweepTimer();
   }
   const confirmation = new ConfirmationService(serviceDb, identity, { now: options.now });
+  devices.setStandingGrantVerifier((input) => {
+    confirmation.verifyStandingGrant(input.actorUserId, input.spaceId, input.grantId, {
+      deviceId: input.deviceId,
+      logicalRepoKey: input.logicalRepoKey,
+      toolName: input.toolName,
+      requiredTier: input.requiredTier,
+      path: input.path,
+      command: input.command,
+      requireDeviceBinding: true,
+    });
+  });
   const session = new SpaceSessionService(serviceDb, identity, billing, {
     config,
     subscriptionService: subscription,
@@ -402,6 +413,9 @@ export function createWisleCloudApp(options: CreateAppOptions = {}): WisleCloudA
         approvalId: item.approvalId,
         outcome: item.status,
       });
+    },
+    onStandingGrantRevoked: (event) => {
+      devices.registry.broadcastStandingGrantRevoked(event);
     },
   });
 
