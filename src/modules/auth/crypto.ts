@@ -1,15 +1,72 @@
 import { createHash, randomBytes, scrypt, timingSafeEqual } from 'node:crypto';
 import { SignJWT, jwtVerify } from 'jose';
+import { AppError } from '../../shared/errors.js';
 
 const SCRYPT_KEY_LEN = 64;
 const SCRYPT_PARAMS = { N: 16384, r: 8, p: 1 } as const;
 const PKCE_VERIFIER_RE = /^[A-Za-z0-9\-._~]{43,128}$/;
 
+export const PASSWORD_HASH_MAX_CONCURRENT = 2;
+export const PASSWORD_HASH_MAX_QUEUE = 64;
+
+let activePasswordHashes = 0;
+let passwordHashInvocationCount = 0;
+const passwordHashWaiters: Array<() => void> = [];
+
+export function getPasswordHashInvocationCount(): number {
+  return passwordHashInvocationCount;
+}
+
+function acquirePasswordHashSlot(): Promise<void> {
+  if (activePasswordHashes < PASSWORD_HASH_MAX_CONCURRENT) {
+    activePasswordHashes += 1;
+    return Promise.resolve();
+  }
+  if (passwordHashWaiters.length >= PASSWORD_HASH_MAX_QUEUE) {
+    return Promise.reject(
+      new AppError({
+        code: 'RATE_LIMITED',
+        status: 429,
+        retryable: true,
+        message: 'Too many attempts. Please retry in 1 seconds.',
+        details: {
+          retryAfterSec: 1,
+          scope: 'password_hash',
+        },
+      }),
+    );
+  }
+  return new Promise<void>((resolve) => {
+    passwordHashWaiters.push(resolve);
+  });
+}
+
+function releasePasswordHashSlot(): void {
+  const next = passwordHashWaiters.shift();
+  if (next) {
+    next();
+  } else {
+    activePasswordHashes = Math.max(0, activePasswordHashes - 1);
+  }
+}
+
+export async function runWithPasswordHashSlot<T>(fn: () => Promise<T>): Promise<T> {
+  await acquirePasswordHashSlot();
+  try {
+    return await fn();
+  } finally {
+    releasePasswordHashSlot();
+  }
+}
+
 function scryptAsync(password: string, salt: Buffer): Promise<Buffer> {
-  return new Promise((resolve, reject) => {
-    scrypt(password, salt, SCRYPT_KEY_LEN, SCRYPT_PARAMS, (err, derivedKey) => {
-      if (err) reject(err);
-      else resolve(derivedKey);
+  return runWithPasswordHashSlot(() => {
+    passwordHashInvocationCount += 1;
+    return new Promise((resolve, reject) => {
+      scrypt(password, salt, SCRYPT_KEY_LEN, SCRYPT_PARAMS, (err, derivedKey) => {
+        if (err) reject(err);
+        else resolve(derivedKey);
+      });
     });
   });
 }

@@ -54,10 +54,28 @@ export function okJson<T>(c: Context<AppEnv>, data: T, status: ContentfulStatusC
   );
 }
 
+export function applyRetryAfterHeader(c: Context<AppEnv>, err: unknown): void {
+  if (!(err instanceof AppError) || err.status !== 429) {
+    return;
+  }
+  const retryAfterSec =
+    err.details && typeof err.details === 'object'
+      ? (err.details as { retryAfterSec?: unknown }).retryAfterSec
+      : undefined;
+  if (
+    typeof retryAfterSec === 'number' &&
+    Number.isInteger(retryAfterSec) &&
+    retryAfterSec > 0
+  ) {
+    c.header('Retry-After', String(retryAfterSec));
+  }
+}
+
 export function errorJson(c: Context<AppEnv>, err: unknown) {
   const requestId = getRequestId(c);
 
   if (err instanceof AppError) {
+    applyRetryAfterHeader(c, err);
     return c.json(
       {
         ok: false as const,

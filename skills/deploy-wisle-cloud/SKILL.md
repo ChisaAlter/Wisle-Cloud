@@ -47,7 +47,7 @@ node scripts/build-sandbox-image.mjs
 1. 执行 `cp .env.example .env && chmod 600 .env`。
 2. 分别运行两次 `openssl rand -hex 32` 生成两把互不相同的高熵密钥，写入 `WISLE_JWT_SECRET` 与 `WISLE_CREDENTIALS_MASTER_KEY`（`src/config.ts` 强制校验两把密钥物理独立，相同会启动失败）。
 3. 设置 `WISLE_SERVER_MODE=self-hosted`、`WISLE_SERVER_ID`（全局唯一标识，如 `srv_<domain_slug>`）、`WISLE_DISPLAY_NAME` 与 `WISLE_PUBLIC_ORIGIN=https://<domain>`。
-4. 位于 Caddy 反向代理后方时设置 `WISLE_TRUST_PROXY_HEADERS=true`。
+4. 位于 Caddy 反向代理后方时设置 `WISLE_TRUST_PROXY_HEADERS=true`（若未开启，服务无法区分代理后的真实来源，登录限流会退化为仅按账号计数并在日志输出告警）。
 
 ## 5. 配置登录方式
 

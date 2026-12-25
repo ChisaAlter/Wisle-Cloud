@@ -75,7 +75,7 @@ X-Wisle-Space-Id: <space_id>   # 可选；省略时默认取 JWT 中 activeSpace
 | `SUBSCRIPTION_REQUIRED` | `402` | `false` | 当前订阅方案（如 Free）不包含云端沙箱、Handoff 或 Bundle 同步权益，需升级至 Pro/Max |
 | `PLAN_LIMIT_EXCEEDED` | `403` | `false` | 超出当前订阅方案的并发沙箱数、机器规格、Bundle 存储容量或凭据同步数量上限 |
 | `GITHUB_APP_NOT_INSTALLED` | `412` | `false` | 目标仓库未安装或未授权 Wisle GitHub App |
-| `RATE_LIMITED` | `429` | `true` | 触发限流，需按 `Retry-After` 重试 |
+| `RATE_LIMITED` | `429` | `true` | 触发限流或并发保护，需按 `Retry-After` 响应头（正整数秒）重试；`details` 包含 `retryAfterSec` 与 `scope`（覆盖账密登录/授权、注册、修改密码、`/api/v1/auth/oauth/token`、`/oidc/token`、管理员认证失败、`/api/v1/billing/redeem` 及密码哈希队列上限） |
 | `INTERNAL_ERROR` | `500` | `true` | 未预期内部错误（绝不向响应体泄露密钥或堆栈） |
 
 ---
