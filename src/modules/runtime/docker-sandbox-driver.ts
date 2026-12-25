@@ -1813,12 +1813,16 @@ export class DockerSandboxDriver implements SandboxDriver {
     });
   }
 
-  private revokeEntrySpaceRunnerTokens(entry: ManagedDockerEntry): void {
+  private revokeSpaceRunnerTokens(spaceId: string): void {
     try {
-      this.runnerTokenProvider?.revokeSpaceTokens(entry.descriptor.spaceId);
+      this.runnerTokenProvider?.revokeSpaceTokens(spaceId);
     } catch {
       // Ignore cleanup revocation error
     }
+  }
+
+  private revokeEntrySpaceRunnerTokens(entry: ManagedDockerEntry): void {
+    this.revokeSpaceRunnerTokens(entry.descriptor.spaceId);
     entry.runnerSessionId = null;
     entry.pendingRunnerToken = null;
     entry.lastTokenRefreshAttemptAtMs = null;
@@ -3099,6 +3103,7 @@ export class DockerSandboxDriver implements SandboxDriver {
         return { descriptor: desc, stopped: true, evictedStreams };
       }
 
+      this.revokeSpaceRunnerTokens(spaceId);
       const persisted = hooks?.readPersistedRow?.() ?? null;
       const defaultTarget = {
         containerName: persisted?.containerName || getSandboxContainerName(spaceId),
@@ -3462,6 +3467,7 @@ export class DockerSandboxDriver implements SandboxDriver {
   ): Promise<boolean> {
     const now = this.now();
     if (inspectRes.outcome === 'not_found' || !inspectRes.state.running) {
+      this.revokeEntrySpaceRunnerTokens(entry);
       const tailRes = await this.settleOfflineExitTail(
         entry.descriptor,
         inspectRes,
@@ -3913,6 +3919,7 @@ export class DockerSandboxDriver implements SandboxDriver {
       }
 
       if (inspectRes.outcome === 'not_found' || !inspectRes.state.running) {
+        this.revokeSpaceRunnerTokens(persisted.spaceId);
         const tailRes = await this.settleOfflineExitTail(
           persisted,
           inspectRes,
