@@ -107,7 +107,7 @@ describe('bounded rate limiting for auth, token, admin, and redeem endpoints', (
     });
   });
 
-  it('2. resets account login failure counter after a successful login', async () => {
+  it('2. resets account login failure counter and refunds login source count on success, and enforces 100-failure login source limit', async () => {
     await withTempCloudServer({}, async ({ server }) => {
       await apiJson(server.baseUrl, '/api/v1/auth/register', {
         method: 'POST',
@@ -135,6 +135,52 @@ describe('bounded rate limiting for auth, token, admin, and redeem endpoints', (
         });
         expect(res.status).toBe(401);
       }
+    });
+
+    // Verify login source total limit (100) and source-count refund on successful login
+    await withTempCloudServer({}, async ({ server }) => {
+      const reg = await apiJson(server.baseUrl, '/api/v1/auth/register', {
+        method: 'POST',
+        body: { username: 'srcuser', email: 'srcuser@example.com', password: 'src-password-123' },
+      });
+      expect(reg.status).toBe(201);
+
+      // 99 failed attempts across distinct nonexistent accounts bring source count to 99
+      for (let i = 0; i < 99; i += 1) {
+        const res = await apiJson(server.baseUrl, '/api/v1/auth/login', {
+          method: 'POST',
+          body: { usernameOrEmail: `missing_acct_${i}`, password: 'wrong' },
+        });
+        expect(res.status).toBe(401);
+      }
+
+      // Multiple successful logins must refund source count rather than tripping the 100-failure cap
+      for (let i = 0; i < 5; i += 1) {
+        const ok = await apiJson(server.baseUrl, '/api/v1/auth/login', {
+          method: 'POST',
+          body: { usernameOrEmail: 'srcuser', password: 'src-password-123' },
+        });
+        expect(ok.status).toBe(200);
+      }
+
+      // 100th failed attempt still returns 401
+      const hundredth = await apiJson(server.baseUrl, '/api/v1/auth/login', {
+        method: 'POST',
+        body: { usernameOrEmail: 'missing_acct_99', password: 'wrong' },
+      });
+      expect(hundredth.status).toBe(401);
+
+      // 101st attempt from the same source is rate-limited (429)
+      const limited = await fetch(`${server.baseUrl}/api/v1/auth/login`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ usernameOrEmail: 'srcuser', password: 'src-password-123' }),
+      });
+      expect(limited.status).toBe(429);
+      expect(Number(limited.headers.get('retry-after'))).toBeGreaterThan(0);
+      const limitedJson = (await limited.json()) as any;
+      expect(limitedJson.error.code).toBe('RATE_LIMITED');
+      expect(limitedJson.error.details.scope).toBe('login');
     });
   });
 
@@ -455,7 +501,7 @@ describe('bounded rate limiting for auth, token, admin, and redeem endpoints', (
       ).toBe('indistinguishable');
     }
 
-    // trust=false, link-local IPv6 with zone id + forwarded -> private -> indistinguishable
+    // trust=false, link-local IPv6 with zone id + forwarded -> private -> indistinguishable (untrusted_proxy)
     expect(
       resolveClientSource(
         makeMockContext({
@@ -463,8 +509,8 @@ describe('bounded rate limiting for auth, token, admin, and redeem endpoints', (
           headers: { 'x-forwarded-for': '1.1.1.1' },
         }),
         { trustProxyHeaders: false },
-      ).kind,
-    ).toBe('indistinguishable');
+      ),
+    ).toEqual({ kind: 'indistinguishable', reason: 'untrusted_proxy' });
 
     // trust=true, with XFF -> last IP; without XFF with X-Real-IP -> X-Real-IP
     expect(
@@ -630,6 +676,37 @@ describe('bounded rate limiting for auth, token, admin, and redeem endpoints', (
         },
       );
       expect(recovered.status).toBe(200);
+    });
+
+    // Verify per-source 600-request limit on POST /api/v1/auth/oauth/token
+    await withTempCloudServer({}, async ({ server }) => {
+      for (let batch = 0; batch < 12; batch += 1) {
+        const results = await Promise.all(
+          Array.from({ length: 50 }, () =>
+            fetch(`${server.baseUrl}/api/v1/auth/oauth/token`, {
+              method: 'POST',
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({ grantType: 'authorization_code', code: 'invalid' }),
+            }),
+          ),
+        );
+        for (const res of results) {
+          expect(res.status).not.toBe(429);
+        }
+      }
+
+      const limited = await fetch(`${server.baseUrl}/api/v1/auth/oauth/token`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ grantType: 'authorization_code', code: 'invalid' }),
+      });
+      expect(limited.status).toBe(429);
+      expect(Number(limited.headers.get('retry-after'))).toBeGreaterThan(0);
+      const body = (await limited.json()) as any;
+      expect(body.ok).toBe(false);
+      expect(body.error.code).toBe('RATE_LIMITED');
+      expect(body.error.retryable).toBe(true);
+      expect(body.error.details.scope).toBe('oauth_token');
     });
   });
 
@@ -808,6 +885,56 @@ describe('bounded rate limiting for auth, token, admin, and redeem endpoints', (
         expect(ok.status).toBe(200);
       },
     );
+
+    // Verify invalid non-JWT Bearer and invalid JWT-shaped session token both count toward admin auth failures
+    await withTempCloudServer(
+      {
+        config: {
+          adminApiToken: adminToken,
+          adminUserIds: ['usr_allowlisted_placeholder'],
+          trustProxyHeaders: true,
+        },
+      },
+      async ({ server }) => {
+        // 20 invalid non-JWT Bearer tokens -> 21st request from same source returns 429
+        for (let i = 0; i < 20; i += 1) {
+          const res = await apiJson(server.baseUrl, '/api/v1/admin/session', {
+            headers: {
+              authorization: 'Bearer not-a-session-token',
+              'x-forwarded-for': '198.51.100.10',
+            },
+          });
+          expect(res.status).toBe(403);
+        }
+        const blockedNonJwt = await fetch(`${server.baseUrl}/api/v1/admin/session`, {
+          headers: {
+            'x-wisle-admin-token': adminToken,
+            'x-forwarded-for': '198.51.100.10',
+          },
+        });
+        expect(blockedNonJwt.status).toBe(429);
+        expect(Number(blockedNonJwt.headers.get('retry-after'))).toBeGreaterThan(0);
+
+        // 20 invalid JWT-shaped session tokens -> 21st request from same source returns 429
+        for (let i = 0; i < 20; i += 1) {
+          const res = await apiJson(server.baseUrl, '/api/v1/admin/session', {
+            headers: {
+              authorization: 'Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1c3JfZmFrZSJ9.invalid_sig',
+              'x-forwarded-for': '198.51.100.11',
+            },
+          });
+          expect(res.status).toBe(403);
+        }
+        const blockedInvalidJwt = await fetch(`${server.baseUrl}/api/v1/admin/session`, {
+          headers: {
+            'x-wisle-admin-token': adminToken,
+            'x-forwarded-for': '198.51.100.11',
+          },
+        });
+        expect(blockedInvalidJwt.status).toBe(429);
+        expect(Number(blockedInvalidJwt.headers.get('retry-after'))).toBeGreaterThan(0);
+      },
+    );
   });
 
   it('13. limits password change and redemption failures on the 11th attempt, and does not count redeem success or 5xx', async () => {
@@ -826,7 +953,64 @@ describe('bounded rate limiting for auth, token, admin, and redeem endpoints', (
           body: { username: 'pwredeem', email: 'pwredeem@example.com', password: 'old-password-123' },
         });
         expect(reg.status).toBe(201);
-        const token = reg.json.data!.accessToken;
+        let token = reg.json.data!.accessToken;
+
+        // Missing currentPassword does NOT count as an old-password failure:
+        // 11 consecutive requests without currentPassword all return 401, then valid change succeeds
+        for (let i = 0; i < 11; i += 1) {
+          const res = await apiJson(server.baseUrl, '/api/v1/auth/password', {
+            method: 'POST',
+            token,
+            body: { newPassword: 'changed-password-1' },
+          });
+          expect(res.status).toBe(401);
+          expect(res.json.error.code).toBe('AUTH_INVALID_CREDENTIALS');
+        }
+        const okAfterMissing = await apiJson(server.baseUrl, '/api/v1/auth/password', {
+          method: 'POST',
+          token,
+          body: { currentPassword: 'old-password-123', newPassword: 'changed-password-1' },
+        });
+        expect(okAfterMissing.status).toBe(200);
+
+        const loginAfterFirstChange = await apiJson<{ accessToken: string }>(
+          server.baseUrl,
+          '/api/v1/auth/login',
+          {
+            method: 'POST',
+            body: { usernameOrEmail: 'pwredeem', password: 'changed-password-1' },
+          },
+        );
+        expect(loginAfterFirstChange.status).toBe(200);
+        token = loginAfterFirstChange.json.data!.accessToken;
+
+        // Successful password change resets failure counter:
+        // 9 wrong attempts -> 1 valid change -> 10 more wrong attempts still return 401 before 11th returns 429
+        for (let i = 0; i < 9; i += 1) {
+          const res = await apiJson(server.baseUrl, '/api/v1/auth/password', {
+            method: 'POST',
+            token,
+            body: { currentPassword: 'wrong-old-password', newPassword: 'changed-password-2' },
+          });
+          expect(res.status).toBe(401);
+        }
+        const okResetChange = await apiJson(server.baseUrl, '/api/v1/auth/password', {
+          method: 'POST',
+          token,
+          body: { currentPassword: 'changed-password-1', newPassword: 'changed-password-2' },
+        });
+        expect(okResetChange.status).toBe(200);
+
+        const loginAfterSecondChange = await apiJson<{ accessToken: string }>(
+          server.baseUrl,
+          '/api/v1/auth/login',
+          {
+            method: 'POST',
+            body: { usernameOrEmail: 'pwredeem', password: 'changed-password-2' },
+          },
+        );
+        expect(loginAfterSecondChange.status).toBe(200);
+        token = loginAfterSecondChange.json.data!.accessToken;
 
         // Password change: 10 wrong currentPassword -> 11th returns 429
         for (let i = 0; i < 10; i += 1) {
@@ -844,7 +1028,7 @@ describe('bounded rate limiting for auth, token, admin, and redeem endpoints', (
             authorization: `Bearer ${token}`,
           },
           body: JSON.stringify({
-            currentPassword: 'old-password-123',
+            currentPassword: 'changed-password-2',
             newPassword: 'new-password-123',
           }),
         });
@@ -1051,14 +1235,48 @@ describe('bounded rate limiting for auth, token, admin, and redeem endpoints', (
       const queueFullJson = (await queueFullRes.json()) as any;
       expect(queueFullJson.error.details.scope).toBe('password_hash');
 
-      // Reject the first held task to confirm errors release slots cleanly, then resolve the rest
-      holdReleases.shift()!.reject(new Error('simulated failure'));
-      await new Promise((r) => setTimeout(r, 5));
+      // Drain held tasks
       while (holdReleases.length > 0) {
         holdReleases.shift()!.resolve();
         await new Promise((r) => setTimeout(r, 0));
       }
       await Promise.all(heldTasks);
+
+      // Reject at least PASSWORD_HASH_MAX_CONCURRENT (2) tasks sequentially, then verify
+      // subsequent concurrent tasks all complete and still observe max concurrency of 2
+      for (let i = 0; i < PASSWORD_HASH_MAX_CONCURRENT; i += 1) {
+        await expect(
+          runWithPasswordHashSlot(async () => {
+            throw new Error(`simulated hash failure ${i}`);
+          }),
+        ).rejects.toThrow(`simulated hash failure ${i}`);
+      }
+
+      let postErrActive = 0;
+      let postErrMaxActive = 0;
+      const postErrReleases: Array<() => void> = [];
+      const postErrTasks = Array.from({ length: PASSWORD_HASH_MAX_CONCURRENT + 2 }, (_, idx) =>
+        runWithPasswordHashSlot(async () => {
+          postErrActive += 1;
+          postErrMaxActive = Math.max(postErrMaxActive, postErrActive);
+          try {
+            await new Promise<void>((resolve) => {
+              postErrReleases.push(resolve);
+            });
+            return idx;
+          } finally {
+            postErrActive -= 1;
+          }
+        }),
+      );
+      await new Promise((r) => setTimeout(r, 10));
+      expect(postErrMaxActive).toBe(PASSWORD_HASH_MAX_CONCURRENT);
+      expect(postErrActive).toBe(PASSWORD_HASH_MAX_CONCURRENT);
+      while (postErrReleases.length > 0) {
+        postErrReleases.shift()!();
+        await new Promise((r) => setTimeout(r, 0));
+      }
+      expect(await Promise.all(postErrTasks)).toEqual([0, 1, 2, 3]);
 
       // Account still has all 10 login failure attempts available (queue rejection was refunded)
       for (let i = 0; i < 10; i += 1) {

@@ -395,6 +395,13 @@ export class AuthService {
     }
 
     if (user.passwordHash) {
+      if (!input.currentPassword) {
+        throw new AppError({
+          code: 'AUTH_INVALID_CREDENTIALS',
+          status: 401,
+          message: 'Current password is required',
+        });
+      }
       const rateLimitKey = `password_change:user:${userId}`;
       const consumed = this.rateLimiter.consume({
         key: rateLimitKey,
@@ -406,13 +413,6 @@ export class AuthService {
         throw createRateLimitError(consumed.retryAfterSec, consumed.scope);
       }
       try {
-        if (!input.currentPassword) {
-          throw new AppError({
-            code: 'AUTH_INVALID_CREDENTIALS',
-            status: 401,
-            message: 'Current password is required',
-          });
-        }
         const valid = await verifyPassword(input.currentPassword, user.passwordHash);
         if (!valid) {
           throw new AppError({
