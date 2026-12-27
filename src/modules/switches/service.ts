@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { and, desc, eq, notInArray } from 'drizzle-orm';
+import { and, desc, eq, notInArray, sql } from 'drizzle-orm';
 import type { WisleCloudConfig } from '../../config.js';
 import type { SqliteDb } from '../../db/index.js';
 import {
@@ -150,6 +150,10 @@ export interface ExecutionSwitchView {
   watermarks: Record<string, unknown> | null;
   state: ExecutionSwitchState;
   verifiedReceipt: VerifiedMaterializationReceipt | null;
+  activationStatus: 'not-required' | 'activated' | 'pending' | null;
+  botStateStatus: 'not-required' | 'activated' | 'pending' | null;
+  activatedAtMs: number | null;
+  serverEpoch: number | null;
   errorCode: string | null;
   errorMessage: string | null;
   createdAtMs: number;
@@ -226,6 +230,7 @@ export interface CommitSwitchResult {
   switch: ExecutionSwitchView;
   replayed: boolean;
   leaseEpoch: number;
+  serverEpoch: number;
   placement?: BotPlacementView;
   activation: {
     required: boolean;
@@ -284,6 +289,12 @@ export class ExecutionSwitchService {
       verifiedReceipt: row.verifiedReceiptJson
         ? (JSON.parse(row.verifiedReceiptJson) as VerifiedMaterializationReceipt)
         : null,
+      activationStatus:
+        (row.activationStatus as 'not-required' | 'activated' | 'pending' | null) ?? null,
+      botStateStatus:
+        (row.botStateStatus as 'not-required' | 'activated' | 'pending' | null) ?? null,
+      activatedAtMs: row.activatedAtMs ?? null,
+      serverEpoch: row.serverEpoch ?? null,
       errorCode: row.errorCode ?? null,
       errorMessage: row.errorMessage ?? null,
       createdAtMs: row.createdAtMs,
@@ -1436,6 +1447,7 @@ export class ExecutionSwitchService {
             view: this.toView(row),
             replayed: true,
             nextEpoch,
+            serverEpoch: row.serverEpoch ?? nextEpoch,
             targetHost,
             receipt: existingReceipt,
             placement: undefined as BotPlacementView | undefined,
@@ -1694,10 +1706,37 @@ export class ExecutionSwitchService {
           }
         }
 
+        // Compute strictly monotonic serverEpoch per (spaceId, resourceKind, resourceId)
+        const maxEpochRow = tx
+          .select({
+            maxEpoch: sql<number>`COALESCE(MAX(${executionSwitches.serverEpoch}), 0)`,
+          })
+          .from(executionSwitches)
+          .where(
+            and(
+              eq(executionSwitches.spaceId, spaceId),
+              eq(executionSwitches.resourceKind, row.resourceKind),
+              eq(executionSwitches.resourceId, row.resourceId),
+              eq(executionSwitches.state, 'COMMITTED'),
+            ),
+          )
+          .get();
+        const serverEpoch = Math.max((maxEpochRow?.maxEpoch ?? 0) + 1, nextEpoch);
+        const initialActivationStatus: 'not-required' | 'pending' =
+          targetHost.kind === 'cloud-sandbox' ? 'pending' : 'not-required';
+        const initialBotStateStatus: 'not-required' | 'pending' =
+          targetHost.kind === 'cloud-sandbox' && row.resourceKind === 'bot' && botStateStaged
+            ? 'pending'
+            : 'not-required';
+
         const swRes = tx
           .update(executionSwitches)
           .set({
             state: 'COMMITTED',
+            serverEpoch,
+            activationStatus: initialActivationStatus,
+            botStateStatus: initialBotStateStatus,
+            activatedAtMs: initialActivationStatus === 'not-required' ? now : null,
             updatedAtMs: now,
           })
           .where(
@@ -1724,6 +1763,7 @@ export class ExecutionSwitchService {
           view: this.toView(committed),
           replayed: false,
           nextEpoch,
+          serverEpoch,
           targetHost,
           receipt,
           placement: committedPlacement,
@@ -1735,17 +1775,38 @@ export class ExecutionSwitchService {
     );
 
     // Post-commit target activation (never rolls back committed authoritative state).
+    const alreadyFullyActivatedOnReplay =
+      txOutcome.replayed &&
+      txOutcome.view.activationStatus === 'activated' &&
+      (txOutcome.view.botStateStatus === 'activated' ||
+        txOutcome.view.botStateStatus === 'not-required' ||
+        (txOutcome.view.resourceKind !== 'bot' && !txOutcome.botStateStaged));
+
     let activation: CommitSwitchResult['activation'] = {
       required: false,
       status: 'not-required',
     };
 
-    if (
+    if (alreadyFullyActivatedOnReplay) {
+      activation = {
+        required: true,
+        status: 'activated',
+        ...(txOutcome.view.resourceKind === 'bot' && txOutcome.botStateStaged
+          ? { botStateStatus: 'activated' as const }
+          : {}),
+      };
+    } else if (
       txOutcome.targetHost.kind === 'cloud-sandbox' &&
       txOutcome.receipt &&
       txOutcome.view.rootDigest
     ) {
-      activation = { required: true, status: 'pending' };
+      activation = {
+        required: true,
+        status: 'pending',
+        ...(txOutcome.view.resourceKind === 'bot' && txOutcome.botStateStaged
+          ? { botStateStatus: 'pending' as const }
+          : {}),
+      };
       const runtimeStatus = this.runtimeService.getRuntimeStatus(actorUserId, spaceId);
       if (runtimeStatus.state === 'running' && runtimeStatus.upstreamBaseUrl) {
         const internalToken = deriveSandboxInternalToken(this.config, spaceId);
@@ -1766,9 +1827,10 @@ export class ExecutionSwitchService {
             txOutcome.receipt.rawSessionId,
           );
           this.runtimeService.touchRuntime(spaceId);
-          activation = { required: true, status: 'activated' };
+          activation = { ...activation, required: true, status: 'activated' };
         } catch (err) {
           activation = {
+            ...activation,
             required: true,
             status: 'pending',
             error: err instanceof Error ? err.message : String(err),
@@ -1802,6 +1864,49 @@ export class ExecutionSwitchService {
       }
     }
 
+    // Persist activationStatus & botStateStatus on execution_switches (fixing v1 Spike 1 gap!)
+    const persistedBotStateStatus: 'not-required' | 'activated' | 'pending' =
+      activation.botStateStatus ??
+      (txOutcome.targetHost.kind === 'cloud-sandbox' &&
+      txOutcome.view.resourceKind === 'bot' &&
+      txOutcome.botStateStaged
+        ? 'pending'
+        : 'not-required');
+    const isFullyActivated =
+      activation.status === 'not-required' ||
+      (activation.status === 'activated' &&
+        (persistedBotStateStatus === 'not-required' || persistedBotStateStatus === 'activated'));
+    const persistNow = this.now();
+    this.db
+      .update(executionSwitches)
+      .set({
+        activationStatus: activation.status,
+        botStateStatus: persistedBotStateStatus,
+        ...(isFullyActivated && txOutcome.view.activatedAtMs === null
+          ? { activatedAtMs: persistNow }
+          : {}),
+        updatedAtMs: persistNow,
+      })
+      .where(
+        and(
+          eq(executionSwitches.operationId, operationId),
+          eq(executionSwitches.spaceId, spaceId),
+        ),
+      )
+      .run();
+
+    const persistedRow = this.db
+      .select()
+      .from(executionSwitches)
+      .where(
+        and(
+          eq(executionSwitches.operationId, operationId),
+          eq(executionSwitches.spaceId, spaceId),
+        ),
+      )
+      .get();
+    const finalView = persistedRow ? this.toView(persistedRow) : txOutcome.view;
+
     if (!txOutcome.replayed && txOutcome.activatedSessionId) {
       const view = this.sessionService.getActiveSessionView(
         actorUserId,
@@ -1814,9 +1919,10 @@ export class ExecutionSwitchService {
     }
 
     return {
-      switch: txOutcome.view,
+      switch: finalView,
       replayed: txOutcome.replayed,
       leaseEpoch: txOutcome.nextEpoch,
+      serverEpoch: txOutcome.serverEpoch,
       ...(txOutcome.placement ? { placement: txOutcome.placement } : {}),
       activation,
     };

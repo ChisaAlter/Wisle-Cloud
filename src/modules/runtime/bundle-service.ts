@@ -2,7 +2,7 @@ import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, resolve, sep } from 'node:path';
 import { gunzipSync, gzipSync, zstdDecompressSync } from 'node:zlib';
-import { and, asc, eq, inArray } from 'drizzle-orm';
+import { and, asc, desc, eq, inArray } from 'drizzle-orm';
 import { z } from 'zod';
 import type { WisleCloudConfig } from '../../config.js';
 import type { SqliteDb } from '../../db/index.js';
@@ -2438,5 +2438,201 @@ export class BundleService {
     }
 
     return { deleted: true as const, bundleId: txResult.bundleId };
+  }
+
+  /**
+   * 0-Credit Cold-Snapshot Escape Hatch (Master Plan §2.5 #3):
+   * Explicitly exempted from 402 INSUFFICIENT_CREDITS, QUOTA_EXCEEDED, and SUBSCRIPTION_REQUIRED.
+   * Never wakes a stopped/sleeping sandbox; reads strictly from control-plane cold storage.
+   */
+  exportColdSessionSnapshot(
+    actorUserId: string,
+    spaceId: string,
+    sessionId: string,
+    options: ExportSessionOptions & { expectedTenantId?: string } = {},
+  ): {
+    coldSnapshot: true;
+    wakeAvoided: true;
+    billedMilliCredits: 0;
+    tenantId: string;
+    bundle: ExportedBundleV1;
+  } {
+    assertSafeId(spaceId, 'spaceId');
+    assertSafeId(sessionId, 'sessionId');
+    const execCtx = this.identity.resolveExecutionContext(actorUserId, spaceId, {
+      expectedTenantId: options.expectedTenantId,
+    });
+
+    const sessionRow = this.db
+      .select()
+      .from(spaceSessions)
+      .where(and(eq(spaceSessions.id, sessionId), eq(spaceSessions.spaceId, spaceId)))
+      .get();
+
+    if (!sessionRow) {
+      // Fallback to any cached cold session_bundles snapshot in storage
+      const cached = this.db
+        .select()
+        .from(sessionBundles)
+        .where(and(eq(sessionBundles.spaceId, spaceId), eq(sessionBundles.sessionId, sessionId)))
+        .orderBy(desc(sessionBundles.createdAtMs))
+        .get();
+      if (!cached) {
+        throw new AppError({
+          code: 'BUNDLE_NOT_FOUND',
+          status: 404,
+          message: `Cold snapshot for session ${sessionId} not found in space ${spaceId}`,
+        });
+      }
+      const manifest = JSON.parse(cached.manifestJson) as BundleManifestV1;
+      const blobs: Record<string, string> = {};
+      for (const att of manifest.attachments ?? []) {
+        const bytes = this.readSpaceBlobVerified(spaceId, att.sha256);
+        if (bytes) {
+          blobs[att.sha256] = bytes.toString('base64');
+        }
+      }
+      return {
+        coldSnapshot: true,
+        wakeAvoided: true,
+        billedMilliCredits: 0,
+        tenantId: execCtx.tenantId,
+        bundle: {
+          bundleId: cached.id,
+          bundleVersion: '1.0',
+          spaceId,
+          sessionId,
+          bundleSha256: cached.bundleSha256,
+          manifest,
+          eventsCodec: manifest.eventsDigest.codec,
+          eventsGzipBase64: cached.eventsGzipBase64,
+          blobs,
+          byteSize: cached.byteSize,
+          createdAtMs: cached.createdAtMs,
+          source: 'control-plane-db',
+          tailSeq: manifest.eventsDigest.lastSeq,
+          rootDigest: cached.bundleSha256,
+        },
+      };
+    }
+
+    const rawEvents = this.db
+      .select()
+      .from(spaceSessionEvents)
+      .where(eq(spaceSessionEvents.sessionId, sessionId))
+      .orderBy(asc(spaceSessionEvents.seq))
+      .all()
+      .filter((r) => r.type !== 'assistant/chunk');
+
+    const normalizedEvents = rawEvents.map((row, index) => {
+      const parsedData = JSON.parse(row.dataJson) as unknown;
+      const isSurface = SURFACE_EVENT_TYPES.has(row.type);
+      let surfaceOp = row.surfaceOpJson ? (JSON.parse(row.surfaceOpJson) as unknown) : undefined;
+      if (isSurface && surfaceOp === undefined) {
+        surfaceOp = 'append';
+      }
+      if (!isSurface) {
+        surfaceOp = undefined;
+      }
+      return {
+        type: row.type,
+        seq: index,
+        time: row.createdAtMs,
+        ...(surfaceOp !== undefined ? { surfaceOp } : {}),
+        ...(row.ignorable ? { ignorable: true } : {}),
+        data: sanitizeEventDataForExport(parsedData, row.type),
+      };
+    });
+
+    const ndjsonText =
+      normalizedEvents.length === 0
+        ? ''
+        : `${normalizedEvents.map((evt) => JSON.stringify(evt)).join('\n')}\n`;
+    const uncompressedBuf = Buffer.from(ndjsonText, 'utf8');
+    const compressedBuf = gzipSync(uncompressedBuf);
+    const sha256Uncompressed = sha256Hex(uncompressedBuf);
+    const sha256Compressed = sha256Hex(compressedBuf);
+
+    const logicalRepoKey =
+      options.workspaceRef?.logicalRepoKey ?? sessionRow.logicalRepoKey ?? undefined;
+    const branch = options.workspaceRef?.branch ?? sessionRow.branch ?? undefined;
+    const inferredMode: BundleManifestV1['workspaceRef']['mode'] =
+      options.workspaceRef?.mode ??
+      (logicalRepoKey && branch
+        ? 'git-repo'
+        : logicalRepoKey
+          ? 'logical-folder'
+          : 'no-directory');
+
+    const now = Date.now();
+    const manifest: BundleManifestV1 = {
+      bundleVersion: '1.0',
+      sessionId: sessionRow.id,
+      spaceId,
+      title: sessionRow.title,
+      createdAtMs: sessionRow.createdAtMs,
+      exportedAtMs: now,
+      sourceRuntime: {
+        kind: 'cloud',
+        os: process.platform,
+        arch: process.arch,
+        harnessFormatVersion: 4,
+        clientVersion: this.config.minClientVersion,
+      },
+      workspaceRef: {
+        mode: inferredMode,
+        ...(logicalRepoKey ? { logicalRepoKey } : {}),
+        ...(branch ? { branch } : {}),
+        ...(inferredMode !== 'no-directory' ? { relativeSubdir: '.' } : {}),
+      },
+      lineage: {
+        origin: 'primary',
+        parentSessionId: null,
+        isSeeded: false,
+        inheritedEventCount: 0,
+        delegationDepth: 0,
+        agentPreset: null,
+      },
+      ...(options.modelContext ? { modelContext: options.modelContext } : {}),
+      eventsDigest: {
+        codec: 'gzip',
+        sha256Uncompressed,
+        sha256Compressed,
+        uncompressedBytes: uncompressedBuf.byteLength,
+        compressedBytes: compressedBuf.byteLength,
+        eventCount: normalizedEvents.length,
+        firstSeq: normalizedEvents.length > 0 ? 0 : null,
+        lastSeq: normalizedEvents.length > 0 ? normalizedEvents.length - 1 : null,
+      },
+      attachments: [],
+    };
+
+    const bundleSha256 = computeBundleSha256(manifest);
+    const eventsGzipBase64 = compressedBuf.toString('base64');
+    const manifestJson = JSON.stringify(manifest);
+    const totalBytes = compressedBuf.byteLength + Buffer.byteLength(manifestJson, 'utf8');
+
+    return {
+      coldSnapshot: true,
+      wakeAvoided: true,
+      billedMilliCredits: 0,
+      tenantId: execCtx.tenantId,
+      bundle: {
+        bundleId: newId('cold'),
+        bundleVersion: '1.0',
+        spaceId,
+        sessionId: sessionRow.id,
+        bundleSha256,
+        manifest,
+        eventsCodec: 'gzip',
+        eventsGzipBase64,
+        blobs: {},
+        byteSize: totalBytes,
+        createdAtMs: now,
+        source: 'control-plane-db',
+        tailSeq: manifest.eventsDigest.lastSeq,
+        rootDigest: sessionRow.currentRootDigest ?? bundleSha256,
+      },
+    };
   }
 }

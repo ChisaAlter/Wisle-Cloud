@@ -1,13 +1,20 @@
 import { createHash } from 'node:crypto';
-import { and, eq } from 'drizzle-orm';
+import { and, desc, eq } from 'drizzle-orm';
 import { Hono, type Context, type MiddlewareHandler } from 'hono';
 import { z } from 'zod';
 import type { WisleCloudConfig } from '../../config.js';
 import type { SqliteDb } from '../../db/index.js';
-import { botPlacements, botWorkerReceipts, spaceSessions } from '../../db/schema.js';
+import {
+  botPlacements,
+  botWorkerReceipts,
+  executionSwitches,
+  spaceSessionEvents,
+  spaceSessions,
+} from '../../db/schema.js';
 import { AppError } from '../../shared/errors.js';
 import { getRequestId, okJson, parseJsonBody, readBodyWithLimit, type AppEnv } from '../../shared/http.js';
 import { isStrictBase64 } from '../../shared/base64.js';
+import type { DataPlaneTokenService } from '../auth/data-plane-token.js';
 import type { BillingService } from '../billing/service.js';
 import type { BotPlacementService } from '../bots/placement-service.js';
 import type { SubscriptionService } from '../billing/subscription-service.js';
@@ -151,6 +158,18 @@ const ExportActiveSessionSchema = ExportSessionBundleSchema.extend({
   upToSeq: z.number().int().min(0).optional(),
   freezeOperationId: z.string().min(1).max(128).optional(),
   includeWorkspace: z.boolean().optional(),
+});
+
+const MintDataPlaneTokenSchema = z.object({
+  audience: z.string().min(1).max(128).optional(),
+  endpoint: z.string().min(1).max(256).optional(),
+  ttlSec: z.number().int().min(1).max(300).optional(),
+  singleUse: z.boolean().optional(),
+  operationId: z.string().min(1).max(128).optional(),
+});
+
+const RevokeDataPlaneTokenSchema = z.object({
+  jti: z.string().min(1).max(128),
 });
 
 const ImportSessionBundleSchema = z.object({
@@ -363,14 +382,18 @@ export function createRuntimeRoutes(deps: {
   botPlacements?: BotPlacementService;
   workspaceLocationService?: WorkspaceLocationService;
   identityService?: IdentityService;
+  dataPlaneTokens?: DataPlaneTokenService;
   db?: SqliteDb;
   fetchImpl?: typeof fetch;
+  now?: () => number;
   config?: WisleCloudConfig;
   maxBundleBytes?: number;
   requireAuth: MiddlewareHandler<AppEnv>;
 }): Hono<AppEnv> {
   const router = new Hono<AppEnv>();
   const stopIdempotencyCache = new StopIdempotencyCache();
+  const coldExportHitsByTenant = new Map<string, number[]>();
+  const nowFn = deps.now ?? (() => Date.now());
   router.use('*', deps.requireAuth);
 
   // Space Runtime lifecycle
@@ -426,6 +449,147 @@ export function createRuntimeRoutes(deps: {
       c.req.param('spaceId'),
     );
     return okJson(c, descriptor);
+  });
+
+  // OpenCode-style runtime readiness probe (Cloud v2)
+  router.get('/:spaceId/runtime/probe', async (c) => {
+    const auth = c.get('auth');
+    const spaceId = c.req.param('spaceId');
+    const headerTenantId = c.req.header('x-wisle-tenant-id')?.trim() || undefined;
+    const execCtx = deps.identityService?.resolveExecutionContext(auth.actorUserId, spaceId, {
+      expectedTenantId: headerTenantId,
+    });
+    const descriptor = deps.runtimeService.getRuntimeStatus(auth.actorUserId, spaceId);
+
+    let probeState: 'ready' | 'waiting' | 'failed';
+    let reasonCode: string | null = null;
+    let modelCatalogReady = false;
+    let defaultModelId: string | null =
+      deps.config?.defaultModels?.[0]
+        ? `${deps.config.defaultModels[0].provider}/${deps.config.defaultModels[0].model}`
+        : null;
+
+    if (descriptor.state === 'error') {
+      probeState = 'failed';
+      reasonCode = 'RUNTIME_ERROR';
+    } else if (descriptor.state !== 'running') {
+      probeState = 'waiting';
+      reasonCode = 'RUNTIME_NOT_RUNNING';
+    } else {
+      modelCatalogReady = (deps.config?.defaultModels?.length ?? 0) > 0;
+      if (descriptor.upstreamBaseUrl) {
+        const fetchImpl = deps.fetchImpl ?? fetch;
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 2_000);
+        try {
+          const catalogUrl = `${descriptor.upstreamBaseUrl.replace(/\/+$/, '')}/api/models/catalog`;
+          const res = await fetchImpl(catalogUrl, {
+            method: 'GET',
+            headers: {
+              [SANDBOX_SPACE_ID_HEADER]: spaceId,
+              ...(deps.config
+                ? { [SANDBOX_INTERNAL_TOKEN_HEADER]: deriveSandboxInternalToken(deps.config, spaceId) }
+                : {}),
+            },
+            signal: controller.signal,
+          });
+          if (res.ok) {
+            const payload = (await res.json().catch(() => null)) as Record<string, unknown> | null;
+            const models =
+              (Array.isArray(payload?.models) ? payload.models : null) ??
+              (Array.isArray((payload?.data as Record<string, unknown> | undefined)?.models)
+                ? ((payload?.data as Record<string, unknown>).models as unknown[])
+                : null);
+            if (models && models.length > 0) {
+              modelCatalogReady = true;
+              const first = models[0] as Record<string, unknown> | undefined;
+              if (typeof first?.id === 'string' && first.id) {
+                defaultModelId = first.id;
+              } else if (typeof first?.provider === 'string' && typeof first?.model === 'string') {
+                defaultModelId = `${first.provider}/${first.model}`;
+              }
+            }
+          }
+        } catch {
+          // Upstream may be a mock or not expose /api/models/catalog; keep server default catalog readiness
+        } finally {
+          clearTimeout(timer);
+        }
+      }
+      probeState = modelCatalogReady ? 'ready' : 'waiting';
+      if (!modelCatalogReady) {
+        reasonCode = 'MODEL_CATALOG_NOT_READY';
+      }
+    }
+
+    const isolationClass =
+      descriptor.executionMode === 'cloud_sandbox' ? 'docker' : 'process';
+
+    return okJson(c, {
+      spaceId,
+      tenantId: execCtx?.tenantId ?? auth.tenantId ?? null,
+      state: probeState,
+      runtimeState: descriptor.state,
+      protocolVersion: '2.0',
+      compatible: true,
+      capabilities: {
+        sessionReadMode: 'readOpen',
+        stagedRead: true,
+        readOpen: true,
+        bots: true,
+        worktrees: true,
+        coldSnapshotExport: true,
+        creditHold: true,
+        scopedDataPlaneToken: true,
+        tenantIsolation: true,
+      },
+      modelCatalogReady,
+      defaultModelId,
+      isolationClass,
+      reasonCode,
+    });
+  });
+
+  // Scoped data-plane capability token minting (<= 300s, tenant/space/audience/endpoint bound, jti replay protection)
+  router.post('/:spaceId/data-plane-token', async (c) => {
+    if (!deps.dataPlaneTokens) {
+      throw new AppError({
+        code: 'RUNTIME_UNAVAILABLE',
+        status: 501,
+        message: 'Scoped data-plane token service is not enabled',
+      });
+    }
+    const auth = c.get('auth');
+    const spaceId = c.req.param('spaceId');
+    const rawText = await c.req.text();
+    const body = rawText.trim() ? MintDataPlaneTokenSchema.parse(JSON.parse(rawText)) : {};
+    const headerTenantId = c.req.header('x-wisle-tenant-id')?.trim() || undefined;
+    const minted = await deps.dataPlaneTokens.mintToken(
+      auth.actorUserId,
+      auth.sessionId,
+      spaceId,
+      body,
+      {
+        expectedTenantId: headerTenantId,
+        authEpoch: auth.authEpoch,
+      },
+    );
+    return okJson(c, minted, 201);
+  });
+
+  router.post('/:spaceId/data-plane-token/revoke', async (c) => {
+    if (!deps.dataPlaneTokens) {
+      throw new AppError({
+        code: 'RUNTIME_UNAVAILABLE',
+        status: 501,
+        message: 'Scoped data-plane token service is not enabled',
+      });
+    }
+    const auth = c.get('auth');
+    const spaceId = c.req.param('spaceId');
+    const body = await parseJsonBody(c, RevokeDataPlaneTokenSchema);
+    const result = deps.dataPlaneTokens.revokeJti(auth.actorUserId, spaceId, body.jti);
+    return okJson(c, result, 200);
   });
 
   // Handoff Snapshots
@@ -761,6 +925,216 @@ export function createRuntimeRoutes(deps: {
     );
     return okJson(c, exported);
   };
+
+  // Target session readiness probe (verifies session, optional stagedRead, and non-null modelSelection projection)
+  router.get('/:spaceId/sessions/:sessionId/ready', (c) => {
+    const auth = c.get('auth');
+    const spaceId = c.req.param('spaceId');
+    const sessionId = c.req.param('sessionId');
+    const headerTenantId = c.req.header('x-wisle-tenant-id')?.trim() || undefined;
+    const execCtx = deps.identityService?.resolveExecutionContext(auth.actorUserId, spaceId, {
+      expectedTenantId: headerTenantId,
+    });
+
+    const stagedReadRequested =
+      c.req.query('stagedRead') === 'true' || c.req.query('stagedRead') === '1';
+    const operationId = c.req.query('operationId')?.trim() || undefined;
+
+    if (!deps.db) {
+      throw new AppError({
+        code: 'RUNTIME_UNAVAILABLE',
+        status: 501,
+        message: 'Database handle unavailable for session readiness check',
+      });
+    }
+
+    const sessionRow = deps.db
+      .select()
+      .from(spaceSessions)
+      .where(and(eq(spaceSessions.id, sessionId), eq(spaceSessions.spaceId, spaceId)))
+      .get();
+
+    if (!sessionRow) {
+      throw new AppError({
+        code: 'SESSION_NOT_FOUND',
+        status: 404,
+        message: `Session ${sessionId} not found in space ${spaceId}`,
+      });
+    }
+
+    const latestEvents = deps.db
+      .select()
+      .from(spaceSessionEvents)
+      .where(eq(spaceSessionEvents.sessionId, sessionId))
+      .orderBy(desc(spaceSessionEvents.seq))
+      .all();
+    const appliedSeq = latestEvents[0]?.seq ?? -1;
+
+    // Resolve non-null modelSelection from session projection events or server default catalog
+    let modelSelection: { provider: string; model: string; reasoning?: boolean } | null = null;
+    for (const evt of latestEvents) {
+      if (evt.type !== 'model/selection') continue;
+      try {
+        const parsed = JSON.parse(evt.dataJson) as Record<string, unknown>;
+        const candidate =
+          (parsed.next && typeof parsed.next === 'object' ? (parsed.next as Record<string, unknown>) : null) ??
+          (parsed.lastUsed && typeof parsed.lastUsed === 'object'
+            ? (parsed.lastUsed as Record<string, unknown>)
+            : null) ??
+          parsed;
+        if (
+          typeof candidate?.provider === 'string' &&
+          candidate.provider.trim() &&
+          typeof candidate?.model === 'string' &&
+          candidate.model.trim()
+        ) {
+          modelSelection = {
+            provider: candidate.provider.trim(),
+            model: candidate.model.trim(),
+            ...(typeof candidate.reasoning === 'boolean' ? { reasoning: candidate.reasoning } : {}),
+          };
+          break;
+        }
+      } catch {
+        // Ignore malformed event
+      }
+    }
+
+    if (!modelSelection && deps.config?.defaultModels && deps.config.defaultModels.length > 0) {
+      const def = deps.config.defaultModels[0]!;
+      modelSelection = {
+        provider: def.provider,
+        model: def.model,
+        reasoning: def.reasoning,
+      };
+    }
+
+    const modelCatalogReady = Boolean(modelSelection);
+    let botStateReady = true;
+    if (sessionRow.botId) {
+      const botPlacement = deps.db
+        .select()
+        .from(botPlacements)
+        .where(and(eq(botPlacements.spaceId, spaceId), eq(botPlacements.botId, sessionRow.botId)))
+        .get();
+      if (botPlacement && botPlacement.hostState === 'switching' && !stagedReadRequested) {
+        botStateReady = false;
+      }
+      if (operationId) {
+        const sw = deps.db
+          .select()
+          .from(executionSwitches)
+          .where(
+            and(
+              eq(executionSwitches.operationId, operationId),
+              eq(executionSwitches.spaceId, spaceId),
+            ),
+          )
+          .get();
+        if (sw && sw.botStateStatus === 'pending' && !stagedReadRequested) {
+          botStateReady = false;
+        }
+      }
+    }
+
+    const isStaging = sessionRow.visibilityState === 'staging';
+    const isRetired = sessionRow.visibilityState === 'retired';
+    const stagedReadVerified = stagedReadRequested && (isStaging || sessionRow.visibilityState === 'active');
+
+    let ready = false;
+    let state: 'ready' | 'waiting' | 'failed' = 'waiting';
+    let reasonCode: string | null = null;
+
+    if (isRetired) {
+      ready = false;
+      state = 'failed';
+      reasonCode = 'SESSION_RETIRED';
+    } else if (isStaging && !stagedReadRequested) {
+      ready = false;
+      state = 'waiting';
+      reasonCode = 'SESSION_STAGING_ONLY';
+    } else if (!modelSelection) {
+      ready = false;
+      state = 'waiting';
+      reasonCode = 'MODEL_SELECTION_UNAVAILABLE';
+    } else if (!botStateReady) {
+      ready = false;
+      state = 'waiting';
+      reasonCode = 'BOT_STATE_PENDING';
+    } else {
+      ready = true;
+      state = 'ready';
+    }
+
+    return okJson(c, {
+      ready,
+      state,
+      spaceId,
+      tenantId: execCtx?.tenantId ?? auth.tenantId ?? null,
+      sessionId: sessionRow.id,
+      visibilityState: sessionRow.visibilityState,
+      stagedRead: stagedReadRequested,
+      stagedReadVerified,
+      appliedSeq,
+      modelCatalogReady,
+      modelSelection,
+      botId: sessionRow.botId ?? null,
+      botStateReady,
+      leaseEpoch: sessionRow.leaseEpoch ?? 1,
+      rootDigest: sessionRow.currentRootDigest ?? null,
+      reasonCode,
+    });
+  });
+
+  // 0-Credit Cold-Snapshot Escape Hatch (explicitly exempted from 402 INSUFFICIENT_CREDITS; DoS rate-limited only)
+  router.post('/:spaceId/sessions/:sessionId/export-cold', async (c) => {
+    if (!deps.bundleService) {
+      throw new AppError({
+        code: 'RUNTIME_UNAVAILABLE',
+        status: 501,
+        message: 'Portable session bundle service is not enabled',
+      });
+    }
+    const auth = c.get('auth');
+    const spaceId = c.req.param('spaceId');
+    const sessionId = c.req.param('sessionId');
+    const headerTenantId = c.req.header('x-wisle-tenant-id')?.trim() || undefined;
+    const execCtx = deps.identityService?.resolveExecutionContext(auth.actorUserId, spaceId, {
+      expectedTenantId: headerTenantId,
+    });
+    const rateLimitTenantKey = execCtx?.tenantId ?? auth.tenantId ?? auth.actorUserId;
+
+    const maxRequests = deps.config?.coldExportMaxRequestsPerWindow ?? 10;
+    const windowMs = deps.config?.coldExportWindowMs ?? 60_000;
+    const nowMs = nowFn();
+    const prevHits = coldExportHitsByTenant.get(rateLimitTenantKey) ?? [];
+    const recentHits = prevHits.filter((ts) => nowMs - ts < windowMs);
+    if (recentHits.length >= maxRequests) {
+      throw new AppError({
+        code: 'RATE_LIMITED',
+        status: 429,
+        retryable: true,
+        message: `Cold-snapshot export rate limit exceeded (${maxRequests} requests per ${windowMs}ms)`,
+        details: {
+          limit: maxRequests,
+          windowMs,
+        },
+      });
+    }
+    recentHits.push(nowMs);
+    coldExportHitsByTenant.set(rateLimitTenantKey, recentHits);
+
+    const rawText = await c.req.text();
+    const body = rawText.trim() ? ExportSessionBundleSchema.parse(JSON.parse(rawText)) : {};
+
+    const exported = deps.bundleService.exportColdSessionSnapshot(
+      auth.actorUserId,
+      spaceId,
+      sessionId,
+      { ...body, expectedTenantId: headerTenantId },
+    );
+    return okJson(c, exported, 200);
+  });
 
   router.post('/:spaceId/sessions/:sessionId/export', exportSessionHandler);
   router.get('/:spaceId/sessions/:sessionId/export', exportSessionHandler);

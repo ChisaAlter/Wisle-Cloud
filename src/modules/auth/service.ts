@@ -26,6 +26,7 @@ import {
   verifyPassword,
   verifyPkceS256,
 } from './crypto.js';
+import { isDataPlaneJwt } from './data-plane-token.js';
 
 export interface TokenPairResult {
   tokenType: 'Bearer';
@@ -1577,6 +1578,13 @@ export class AuthService {
     authProvenance: AuthProvenance;
     authEpoch?: number;
   }> {
+    if (isDataPlaneJwt(token)) {
+      throw new AppError({
+        code: 'AUTH_FORBIDDEN',
+        status: 403,
+        message: 'Scoped data-plane tokens cannot be used as control-plane Bearer tokens',
+      });
+    }
     try {
       const claims = await verifyAccessJwt(token, {
         secret: this.config.jwtSecret,

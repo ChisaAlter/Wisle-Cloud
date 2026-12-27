@@ -1,9 +1,46 @@
 import type { MiddlewareHandler } from 'hono';
 import { AppError } from '../../shared/errors.js';
 import type { AppEnv, AuthContext } from '../../shared/http.js';
+import type { IdentityService } from '../identity/service.js';
+import { isDataPlaneJwt } from './data-plane-token.js';
 import type { AuthService } from './service.js';
 
 export type { AuthContext };
+
+export const FORBIDDEN_QUERY_TOKEN_PARAMS = new Set([
+  'token',
+  'access_token',
+  'jwt',
+  'authorization',
+  'auth_token',
+  'bearer',
+  'data_plane_token',
+]);
+
+export function hasForbiddenTokenInQuery(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl, 'http://localhost');
+    for (const key of parsed.searchParams.keys()) {
+      if (FORBIDDEN_QUERY_TOKEN_PARAMS.has(key.toLowerCase())) {
+        return true;
+      }
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+export function assertNoTokenInQuery(rawUrl: string): void {
+  if (hasForbiddenTokenInQuery(rawUrl)) {
+    throw new AppError({
+      code: 'JWT_IN_QUERY_FORBIDDEN',
+      status: 401,
+      message: 'Authentication tokens in URL query parameters are strictly forbidden',
+      details: { wsCloseCode: 4001 },
+    });
+  }
+}
 
 export function extractBearerToken(header: string | undefined): string | null {
   if (!header) return null;
@@ -13,15 +50,23 @@ export function extractBearerToken(header: string | undefined): string | null {
 
 export function createRequireAuthMiddleware(
   authService: AuthService,
-  opts?: { allowRunner?: boolean },
+  opts?: { allowRunner?: boolean; identityService?: IdentityService },
 ): MiddlewareHandler<AppEnv> {
   return async (c, next) => {
+    assertNoTokenInQuery(c.req.url);
     const token = extractBearerToken(c.req.header('authorization'));
     if (!token) {
       throw new AppError({
         code: 'AUTH_INVALID_CREDENTIALS',
         status: 401,
         message: 'Missing Authorization Bearer token',
+      });
+    }
+    if (isDataPlaneJwt(token)) {
+      throw new AppError({
+        code: 'AUTH_FORBIDDEN',
+        status: 403,
+        message: 'Scoped data-plane tokens cannot be used on control-plane APIs',
       });
     }
     const verified = await authService.verifyBearerToken(token, {
@@ -32,10 +77,30 @@ export function createRequireAuthMiddleware(
       verified.sessionKind === 'runner'
         ? verified.activeSpaceId
         : spaceOverride || verified.activeSpaceId;
+
+    const tenantId = opts?.identityService
+      ? opts.identityService.resolveTenantIdForUser(verified.actorUserId)
+      : undefined;
+
+    const headerTenantId = c.req.header('x-wisle-tenant-id')?.trim();
+    if (headerTenantId && tenantId && headerTenantId !== tenantId) {
+      // Allow team space access only if the space actually belongs to headerTenantId AND actor is a member
+      const routeSpaceId = c.req.param('spaceId') || activeSpaceId;
+      const spaceTenantId = opts?.identityService?.resolveTenantIdForSpace(routeSpaceId);
+      if (!spaceTenantId || spaceTenantId !== headerTenantId) {
+        throw new AppError({
+          code: 'RBAC_SPACE_ACCESS_DENIED',
+          status: 403,
+          message: 'X-Wisle-Tenant-Id header does not match authorized tenant',
+        });
+      }
+    }
+
     c.set('auth', {
       actorUserId: verified.actorUserId,
       sessionId: verified.sessionId,
       activeSpaceId,
+      ...(tenantId ? { tenantId } : {}),
       sessionKind: verified.sessionKind,
       authProvenance: verified.authProvenance,
       ...(verified.authEpoch !== undefined ? { authEpoch: verified.authEpoch } : {}),

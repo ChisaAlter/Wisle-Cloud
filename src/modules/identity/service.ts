@@ -24,6 +24,7 @@ export type SpaceKind = 'personal' | 'team';
 
 export interface UserSummary {
   id: string;
+  tenantId: string;
   username: string;
   email: string;
   displayName: string;
@@ -66,6 +67,7 @@ export interface AcceptedSpaceInvitationResult {
 
 export interface SpaceSummary {
   id: string;
+  tenantId: string;
   name: string;
   kind: SpaceKind;
   ownerUserId: string;
@@ -81,9 +83,14 @@ export interface SpaceSummary {
 export interface ExecutionContext {
   actorUserId: string;
   executionOwnerId: string;
+  tenantId: string;
   spaceId: string;
   role: SpaceRole;
   space: typeof spaces.$inferSelect;
+}
+
+export function deriveTenantIdForUser(userId: string): string {
+  return `tnt_${userId}`;
 }
 
 export function newId(prefix: string): string {
@@ -123,6 +130,7 @@ function toSpaceInvitationView(
 export function toUserSummary(row: typeof users.$inferSelect): UserSummary {
   return {
     id: row.id,
+    tenantId: row.tenantId ?? deriveTenantIdForUser(row.id),
     username: row.username,
     email: row.email,
     displayName: row.displayName,
@@ -149,6 +157,7 @@ export class IdentityService {
   private buildSpaceSummary(
     space: {
       id: string;
+      tenantId?: string | null;
       name: string;
       kind: string;
       ownerUserId: string;
@@ -199,6 +208,7 @@ export class IdentityService {
 
     return {
       id: space.id,
+      tenantId: space.tenantId ?? deriveTenantIdForUser(space.ownerUserId),
       name: space.name,
       kind: space.kind as SpaceKind,
       ownerUserId: space.ownerUserId,
@@ -210,6 +220,17 @@ export class IdentityService {
       role,
       createdAtMs: space.createdAtMs,
     };
+  }
+
+  resolveTenantIdForUser(userId: string): string {
+    const user = this.getUserById(userId);
+    return user?.tenantId ?? deriveTenantIdForUser(userId);
+  }
+
+  resolveTenantIdForSpace(spaceId: string): string | null {
+    const space = this.db.select().from(spaces).where(eq(spaces.id, spaceId)).get();
+    if (!space) return null;
+    return space.tenantId ?? this.resolveTenantIdForUser(space.ownerUserId);
   }
 
   getUserById(userId: string): typeof users.$inferSelect | undefined {
@@ -424,6 +445,7 @@ export class IdentityService {
 
     return this.db.transaction((tx) => {
       const userId = newId('usr');
+      const tenantId = deriveTenantIdForUser(userId);
       const spaceId = newId('spc');
       const memberId = newId('spm');
 
@@ -436,6 +458,7 @@ export class IdentityService {
           passwordHash: null,
           authProvider: input.kind === 'github' && input.providerId === 'github' ? 'github' : 'oauth',
           externalSubject: input.providerId === 'github' ? subject : `${input.providerId}:${subject}`,
+          tenantId,
           createdAtMs: now,
           updatedAtMs: now,
         })
@@ -447,6 +470,7 @@ export class IdentityService {
           name: `${displayName} Personal`,
           kind: 'personal',
           ownerUserId: userId,
+          tenantId,
           maxMembers: 1,
           blockServerFallback: false,
           sandboxMachineSize: null,
@@ -514,6 +538,7 @@ export class IdentityService {
   }): { user: typeof users.$inferSelect; defaultSpace: SpaceSummary } {
     const now = Date.now();
     const userId = newId('usr');
+    const tenantId = deriveTenantIdForUser(userId);
     const spaceId = newId('spc');
     const memberId = newId('spm');
 
@@ -552,6 +577,7 @@ export class IdentityService {
       passwordHash: input.passwordHash,
       authProvider: input.authProvider,
       externalSubject: input.externalSubject ?? null,
+      tenantId,
       createdAtMs: now,
       updatedAtMs: now,
     };
@@ -561,6 +587,7 @@ export class IdentityService {
       name: `${userRow.displayName} Personal`,
       kind: 'personal',
       ownerUserId: userId,
+      tenantId,
       maxMembers: 1,
       blockServerFallback: false,
       sandboxMachineSize: null,
@@ -697,6 +724,7 @@ export class IdentityService {
     const now = Date.now();
     const spaceId = newId('spc');
     const memberId = newId('spm');
+    const tenantId = this.resolveTenantIdForUser(actorUserId);
 
     this.db
       .insert(spaces)
@@ -705,6 +733,7 @@ export class IdentityService {
         name: input.name.trim(),
         kind: 'team',
         ownerUserId: actorUserId,
+        tenantId,
         maxMembers,
         blockServerFallback: input.blockServerFallback ?? false,
         sandboxMachineSize: null,
@@ -778,7 +807,7 @@ export class IdentityService {
   resolveExecutionContext(
     actorUserId: string,
     spaceId: string,
-    opts: { requireWrite?: boolean; requireAdmin?: boolean } = {},
+    opts: { requireWrite?: boolean; requireAdmin?: boolean; expectedTenantId?: string } = {},
   ): ExecutionContext {
     const row = this.db
       .select({ space: spaces, member: spaceMembers })
@@ -792,6 +821,19 @@ export class IdentityService {
         code: 'RBAC_SPACE_ACCESS_DENIED',
         status: 403,
         message: `User ${actorUserId} is not a member of space ${spaceId}`,
+      });
+    }
+
+    const spaceTenantId = row.space.tenantId ?? this.resolveTenantIdForUser(row.space.ownerUserId);
+    if (opts.expectedTenantId && opts.expectedTenantId !== spaceTenantId) {
+      throw new AppError({
+        code: 'RBAC_SPACE_ACCESS_DENIED',
+        status: 403,
+        message: `Cross-tenant access denied for space ${spaceId}`,
+        details: {
+          spaceId,
+          expectedTenantId: opts.expectedTenantId,
+        },
       });
     }
 
@@ -814,6 +856,7 @@ export class IdentityService {
     return {
       actorUserId,
       executionOwnerId: row.space.ownerUserId,
+      tenantId: spaceTenantId,
       spaceId,
       role,
       space: row.space,

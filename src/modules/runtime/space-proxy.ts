@@ -13,8 +13,16 @@ import {
   parsePeerId,
   type ParsedPeerId,
 } from '../../shared/peer-id.js';
-import { extractBearerToken } from '../auth/middleware.js';
-import type { AuthService } from '../auth/service.js';
+import {
+  assertNoTokenInQuery,
+  extractBearerToken,
+  hasForbiddenTokenInQuery,
+} from '../auth/middleware.js';
+import {
+  isDataPlaneJwt,
+  type DataPlaneTokenService,
+} from '../auth/data-plane-token.js';
+import { PASSWORD_PROVENANCE, type AuthService } from '../auth/service.js';
 import type { BotPlacementService } from '../bots/placement-service.js';
 import type { ExecutionContext, IdentityService } from '../identity/service.js';
 import {
@@ -70,6 +78,8 @@ const STRIPPED_REQUEST_HEADERS = new Set([
   'x-wisle-placement-epoch',
   'x-wisle-snapshot-revision',
   'x-wisle-admin-token',
+  'x-wisle-data-plane-token',
+  'x-wisle-tenant-id',
 ]);
 
 /**
@@ -1620,11 +1630,74 @@ export function createSpaceProxyRoutes(deps: {
   liveShare?: LiveShareGateway;
   resolveVerifiedAccountHubSpaceId?: (userId: string) => string | null;
   config?: Pick<WisleCloudConfig, 'jwtSecret'>;
+  dataPlaneTokens?: DataPlaneTokenService;
   requireAuth: MiddlewareHandler<AppEnv>;
   maxProxyBodyBytes?: number;
 }): Hono<AppEnv> {
   const router = new Hono<AppEnv>();
-  router.use('*', deps.requireAuth);
+  router.use('*', async (c, next) => {
+    assertNoTokenInQuery(c.req.url);
+    const dpHeaderToken = c.req.header('x-wisle-data-plane-token')?.trim() || null;
+    const bearerToken = extractBearerToken(c.req.header('authorization'));
+    const candidateDpToken = dpHeaderToken || (bearerToken && isDataPlaneJwt(bearerToken) ? bearerToken : null);
+
+    if (candidateDpToken) {
+      if (!deps.dataPlaneTokens) {
+        throw new AppError({
+          code: 'DATA_PLANE_TOKEN_INVALID',
+          status: 401,
+          message: 'Scoped data-plane token validation is not enabled',
+        });
+      }
+      const pathname = new URL(c.req.url).pathname;
+      const match = /^\/spaces\/([^/]+)(\/api(?:\/.*)?)$/.exec(pathname);
+      if (!match) {
+        throw new AppError({
+          code: 'DATA_PLANE_TOKEN_ENDPOINT_MISMATCH',
+          status: 403,
+          message: 'Scoped data-plane token can only access /spaces/:spaceId/api/*',
+        });
+      }
+      let routeSpaceId: string;
+      try {
+        routeSpaceId = decodeURIComponent(match[1]!);
+      } catch {
+        throw new AppError({
+          code: 'VALIDATION_ERROR',
+          status: 400,
+          message: 'Malformed spaceId in path',
+        });
+      }
+      const apiSubPath = match[2] || '/api';
+      const headerTenantId = c.req.header('x-wisle-tenant-id')?.trim();
+      const verified = await deps.dataPlaneTokens.verifyToken(candidateDpToken, {
+        spaceId: routeSpaceId,
+        allowedAudiences: ['wisle-data-plane', 'space-proxy', 'staged-read'],
+        endpoint: apiSubPath,
+      });
+      if (headerTenantId && headerTenantId !== verified.tenantId) {
+        throw new AppError({
+          code: 'DATA_PLANE_TOKEN_TENANT_MISMATCH',
+          status: 403,
+          message: 'X-Wisle-Tenant-Id header does not match data-plane token tenant',
+        });
+      }
+      c.set('auth', {
+        actorUserId: verified.actorUserId,
+        sessionId: verified.sessionId,
+        activeSpaceId: verified.activeSpaceId,
+        tenantId: verified.tenantId,
+        sessionKind: 'user',
+        authProvenance: PASSWORD_PROVENANCE,
+        ...(verified.authEpoch !== undefined ? { authEpoch: verified.authEpoch } : {}),
+        dataPlaneToken: verified.dataPlaneToken,
+      });
+      await next();
+      return;
+    }
+
+    await deps.requireAuth(c, next);
+  });
   const maxBodyBytes = deps.maxProxyBodyBytes ?? DEFAULT_MAX_PROXY_BODY_BYTES;
   let sseDownstreamSeq = 0;
 
@@ -1651,8 +1724,11 @@ export function createSpaceProxyRoutes(deps: {
     const method = c.req.method.toUpperCase();
     const isReadOnly = method === 'GET' || method === 'HEAD' || method === 'OPTIONS';
 
+    const headerTenantId = c.req.header('x-wisle-tenant-id')?.trim() || undefined;
+    const expectedTenantId = auth.dataPlaneToken?.tenantId ?? headerTenantId;
     const execCtx = deps.identityService.resolveExecutionContext(auth.actorUserId, spaceId, {
       requireWrite: !isReadOnly,
+      expectedTenantId,
     });
 
     const body =
@@ -2728,6 +2804,7 @@ export class SpaceWsProxyService {
       liveShare?: LiveShareGateway;
       resolveVerifiedAccountHubSpaceId?: (userId: string) => string | null;
       config?: Pick<WisleCloudConfig, 'jwtSecret'>;
+      dataPlaneTokens?: DataPlaneTokenService;
     },
   ) {
     this.unsubRevoke = deps.authService.onSessionRevoked((sessionId) => {
@@ -2758,35 +2835,48 @@ export class SpaceWsProxyService {
     });
   }
 
-  private extractJwt(req: IncomingMessage): { token: string | null; rejectedQuery: boolean } {
-    const parsed = new URL(req.url || '/', 'http://localhost');
-    for (const key of parsed.searchParams.keys()) {
-      const lower = key.toLowerCase();
-      if (
-        lower === 'token' ||
-        lower === 'access_token' ||
-        lower === 'jwt' ||
-        lower === 'authorization'
-      ) {
-        return { token: null, rejectedQuery: true };
-      }
+  private extractJwt(req: IncomingMessage): {
+    token: string | null;
+    rejectedQuery: boolean;
+    explicitDataPlane: boolean;
+  } {
+    if (hasForbiddenTokenInQuery(req.url || '/')) {
+      return { token: null, rejectedQuery: true, explicitDataPlane: false };
+    }
+    const dpHeader =
+      typeof req.headers['x-wisle-data-plane-token'] === 'string'
+        ? req.headers['x-wisle-data-plane-token'].trim()
+        : '';
+    if (dpHeader) {
+      return { token: dpHeader, rejectedQuery: false, explicitDataPlane: true };
     }
     const headerToken = extractBearerToken(
       typeof req.headers.authorization === 'string' ? req.headers.authorization : undefined,
     );
     if (headerToken) {
-      return { token: headerToken, rejectedQuery: false };
+      return { token: headerToken, rejectedQuery: false, explicitDataPlane: false };
     }
     const protoHeader = req.headers['sec-websocket-protocol'];
     if (typeof protoHeader === 'string') {
       for (const rawPart of protoHeader.split(',')) {
         const part = rawPart.trim();
         if (part.startsWith('bearer.') && part.length > 'bearer.'.length) {
-          return { token: part.slice('bearer.'.length), rejectedQuery: false };
+          return {
+            token: part.slice('bearer.'.length),
+            rejectedQuery: false,
+            explicitDataPlane: false,
+          };
+        }
+        if (part.startsWith('auth.') && part.length > 'auth.'.length) {
+          return {
+            token: part.slice('auth.'.length),
+            rejectedQuery: false,
+            explicitDataPlane: false,
+          };
         }
       }
     }
-    return { token: null, rejectedQuery: false };
+    return { token: null, rejectedQuery: false, explicitDataPlane: false };
   }
 
   async handleMuxConnection(clientWs: WebSocket, req: IncomingMessage, spaceId: string): Promise<void> {
@@ -2860,9 +2950,43 @@ export class SpaceWsProxyService {
           message: `X-Wisle-Space-Id header '${spaceHeader}' does not match route space '${spaceId}'`,
         });
       }
-      verified = await this.deps.authService.verifyBearerToken(extracted.token);
+      const headerTenantId =
+        typeof req.headers['x-wisle-tenant-id'] === 'string'
+          ? req.headers['x-wisle-tenant-id'].trim()
+          : '';
+      let expectedTenantId: string | undefined = headerTenantId || undefined;
+      if (extracted.explicitDataPlane || isDataPlaneJwt(extracted.token)) {
+        if (!this.deps.dataPlaneTokens) {
+          throw new AppError({
+            code: 'DATA_PLANE_TOKEN_INVALID',
+            status: 401,
+            message: 'Scoped data-plane token validation is not enabled',
+          });
+        }
+        const dpVerified = await this.deps.dataPlaneTokens.verifyToken(extracted.token, {
+          spaceId,
+          allowedAudiences: ['wisle-data-plane', 'space-mux'],
+          endpoint: '/api/remote.mux',
+        });
+        if (headerTenantId && headerTenantId !== dpVerified.tenantId) {
+          throw new AppError({
+            code: 'DATA_PLANE_TOKEN_TENANT_MISMATCH',
+            status: 403,
+            message: 'X-Wisle-Tenant-Id header does not match data-plane token tenant',
+          });
+        }
+        verified = {
+          actorUserId: dpVerified.actorUserId,
+          sessionId: dpVerified.sessionId,
+          activeSpaceId: dpVerified.activeSpaceId,
+        };
+        expectedTenantId = dpVerified.tenantId;
+      } else {
+        verified = await this.deps.authService.verifyBearerToken(extracted.token);
+      }
       execCtx = this.deps.identityService.resolveExecutionContext(verified.actorUserId, spaceId, {
         requireWrite: true,
+        expectedTenantId,
       });
       accountHubActive = Boolean(
         this.deps.liveShare &&
@@ -2907,7 +3031,13 @@ export class SpaceWsProxyService {
     } catch (err) {
       const code =
         err instanceof AppError
-          ? err.code === 'RBAC_SPACE_ACCESS_DENIED' || err.code === 'SPACE_MISMATCH'
+          ? err.code === 'RBAC_SPACE_ACCESS_DENIED' ||
+            err.code === 'SPACE_MISMATCH' ||
+            err.code === 'DATA_PLANE_TOKEN_AUDIENCE_MISMATCH' ||
+            err.code === 'DATA_PLANE_TOKEN_SPACE_MISMATCH' ||
+            err.code === 'DATA_PLANE_TOKEN_TENANT_MISMATCH' ||
+            err.code === 'DATA_PLANE_TOKEN_ENDPOINT_MISMATCH' ||
+            err.code === 'DATA_PLANE_TOKEN_REPLAYED'
             ? 4003
             : err.code === 'PLAN_LIMIT_EXCEEDED' || err.code === 'AUTH_FORBIDDEN'
               ? 4403

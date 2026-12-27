@@ -11,6 +11,7 @@ export const users = sqliteTable(
     passwordHash: text('password_hash'),
     authProvider: text('auth_provider').notNull(), // 'password' | 'github' | 'oauth'
     externalSubject: text('external_subject'),
+    tenantId: text('tenant_id'),
     authEpoch: integer('auth_epoch').notNull().default(1),
     createdAtMs: integer('created_at_ms').notNull(),
     updatedAtMs: integer('updated_at_ms').notNull(),
@@ -29,6 +30,7 @@ export const spaces = sqliteTable('spaces', {
   ownerUserId: text('owner_user_id')
     .notNull()
     .references(() => users.id, { onDelete: 'cascade' }),
+  tenantId: text('tenant_id'),
   maxMembers: integer('max_members').notNull().default(10),
   blockServerFallback: integer('block_server_fallback', { mode: 'boolean' }).notNull().default(false),
   sandboxMachineSize: text('sandbox_machine_size'),
@@ -171,6 +173,8 @@ export const devices = sqliteTable(
     clientVersion: text('client_version').notNull(),
     protocolVersion: text('protocol_version').notNull(),
     secretHash: text('secret_hash').notNull(),
+    ed25519PublicKey: text('ed25519_public_key'),
+    keyFingerprint: text('key_fingerprint'),
     capabilitiesJson: text('capabilities_json').notNull(),
     trustMode: text('trust_mode').notNull().default('enforce'),
     sealIntact: integer('seal_intact', { mode: 'boolean' }).notNull().default(true),
@@ -800,6 +804,10 @@ export const executionSwitches = sqliteTable(
     watermarksJson: text('watermarks_json'),
     state: text('state').notNull(), // 'REQUESTED' | 'FREEZING' | 'SEALED' | 'PREPARED' | 'COMMITTED' | 'ABORTED'
     verifiedReceiptJson: text('verified_receipt_json'),
+    activationStatus: text('activation_status'), // 'not-required' | 'activated' | 'pending'
+    botStateStatus: text('bot_state_status'), // 'not-required' | 'activated' | 'pending'
+    activatedAtMs: integer('activated_at_ms'),
+    serverEpoch: integer('server_epoch'),
     errorCode: text('error_code'),
     errorMessage: text('error_message'),
     createdAtMs: integer('created_at_ms').notNull(),
@@ -1272,5 +1280,176 @@ export const spaceWorkspaces = sqliteTable(
   (t) => [
     primaryKey({ columns: [t.spaceId, t.workspaceId] }),
     index('space_workspaces_space_updated_idx').on(t.spaceId, t.updatedAtMs),
+  ],
+);
+
+export const dataPlaneTokenJtis = sqliteTable(
+  'data_plane_token_jtis',
+  {
+    jti: text('jti').primaryKey(),
+    tenantId: text('tenant_id').notNull(),
+    spaceId: text('space_id')
+      .notNull()
+      .references(() => spaces.id, { onDelete: 'cascade' }),
+    actorUserId: text('actor_user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    audience: text('audience').notNull(),
+    endpoint: text('endpoint').notNull(),
+    singleUse: integer('single_use', { mode: 'boolean' }).notNull().default(false),
+    operationId: text('operation_id'),
+    issuedAtMs: integer('issued_at_ms').notNull(),
+    expiresAtMs: integer('expires_at_ms').notNull(),
+    consumedAtMs: integer('consumed_at_ms'),
+    revokedAtMs: integer('revoked_at_ms'),
+  },
+  (t) => [
+    index('data_plane_token_jtis_expires_idx').on(t.expiresAtMs),
+    index('data_plane_token_jtis_space_idx').on(t.spaceId, t.tenantId),
+  ],
+);
+
+export const deviceAuthChallenges = sqliteTable(
+  'device_auth_challenges',
+  {
+    challengeId: text('challenge_id').primaryKey(),
+    deviceId: text('device_id')
+      .notNull()
+      .references(() => devices.id, { onDelete: 'cascade' }),
+    nonce: text('nonce').notNull(),
+    expiresAtMs: integer('expires_at_ms').notNull(),
+    consumedAtMs: integer('consumed_at_ms'),
+    createdAtMs: integer('created_at_ms').notNull(),
+  },
+  (t) => [
+    index('device_auth_challenges_device_idx').on(t.deviceId, t.expiresAtMs),
+  ],
+);
+
+export const creditAccounts = sqliteTable(
+  'credit_accounts',
+  {
+    id: text('id').primaryKey(),
+    tenantId: text('tenant_id').notNull(),
+    accountKind: text('account_kind').notNull(), // 'cycle_grant' | 'prepaid_wallet' | 'escrow_hold' | 'overrun_receivable' | 'grant_issuance' | 'payment_clearing' | 'revenue_settled' | 'expired_forfeit' | 'adjustment'
+    cycleId: text('cycle_id'),
+    cycleResetAtMs: integer('cycle_reset_at_ms'),
+    balanceMilliCredits: integer('balance_milli_credits').notNull().default(0),
+    version: integer('version').notNull().default(1),
+    createdAtMs: integer('created_at_ms').notNull(),
+    updatedAtMs: integer('updated_at_ms').notNull(),
+  },
+  (t) => [
+    index('credit_accounts_tenant_kind_idx').on(t.tenantId, t.accountKind),
+  ],
+);
+
+export const creditJournalEntries = sqliteTable(
+  'credit_journal_entries',
+  {
+    id: text('id').primaryKey(),
+    tenantId: text('tenant_id').notNull(),
+    spaceId: text('space_id'),
+    entryKind: text('entry_kind').notNull(), // 'cycle_grant' | 'prepaid_topup' | 'redeem' | 'hold' | 'settle' | 'refund' | 'overrun' | 'expire' | 'adjustment'
+    holdId: text('hold_id'),
+    idempotencyKey: text('idempotency_key'),
+    description: text('description').notNull().default(''),
+    metadataJson: text('metadata_json').notNull().default('{}'),
+    createdAtMs: integer('created_at_ms').notNull(),
+  },
+  (t) => [
+    index('credit_journal_entries_tenant_created_idx').on(t.tenantId, t.createdAtMs),
+    index('credit_journal_entries_hold_idx').on(t.holdId),
+  ],
+);
+
+export const creditPostings = sqliteTable(
+  'credit_postings',
+  {
+    id: text('id').primaryKey(),
+    journalEntryId: text('journal_entry_id')
+      .notNull()
+      .references(() => creditJournalEntries.id, { onDelete: 'restrict' }),
+    accountId: text('account_id')
+      .notNull()
+      .references(() => creditAccounts.id, { onDelete: 'restrict' }),
+    tenantId: text('tenant_id').notNull(),
+    amountSigned: integer('amount_signed').notNull(),
+    balanceAfter: integer('balance_after').notNull(),
+    createdAtMs: integer('created_at_ms').notNull(),
+  },
+  (t) => [
+    index('credit_postings_entry_idx').on(t.journalEntryId),
+    index('credit_postings_account_created_idx').on(t.accountId, t.createdAtMs),
+    index('credit_postings_tenant_created_idx').on(t.tenantId, t.createdAtMs),
+  ],
+);
+
+export const creditHolds = sqliteTable(
+  'credit_holds',
+  {
+    id: text('id').primaryKey(),
+    tenantId: text('tenant_id').notNull(),
+    actorUserId: text('actor_user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    spaceId: text('space_id'),
+    operationId: text('operation_id'),
+    cycleId: text('cycle_id').notNull(),
+    cycleResetAtMs: integer('cycle_reset_at_ms').notNull(),
+    amountMilliCredits: integer('amount_milli_credits').notNull(),
+    settledMilliCredits: integer('settled_milli_credits').notNull().default(0),
+    refundedMilliCredits: integer('refunded_milli_credits').notNull().default(0),
+    overrunMilliCredits: integer('overrun_milli_credits').notNull().default(0),
+    holdSourcesJson: text('hold_sources_json').notNull(),
+    status: text('status').notNull().default('HELD'), // 'HELD' | 'SETTLED' | 'REFUNDED' | 'EXPIRED'
+    version: integer('version').notNull().default(1),
+    refundReceiptId: text('refund_receipt_id'),
+    reason: text('reason'),
+    expiresAtMs: integer('expires_at_ms').notNull(),
+    createdAtMs: integer('created_at_ms').notNull(),
+    updatedAtMs: integer('updated_at_ms').notNull(),
+    finalizedAtMs: integer('finalized_at_ms'),
+  },
+  (t) => [
+    index('credit_holds_tenant_status_idx').on(t.tenantId, t.status, t.createdAtMs),
+    index('credit_holds_expiry_idx').on(t.status, t.expiresAtMs),
+  ],
+);
+
+export const creditIdempotencyKeys = sqliteTable(
+  'credit_idempotency_keys',
+  {
+    scope: text('scope').notNull(),
+    tenantId: text('tenant_id').notNull(),
+    idempotencyKey: text('idempotency_key').notNull(),
+    requestHash: text('request_hash').notNull(),
+    statusCode: integer('status_code').notNull(),
+    responseJson: text('response_json').notNull(),
+    createdAtMs: integer('created_at_ms').notNull(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.scope, t.tenantId, t.idempotencyKey] }),
+  ],
+);
+
+export const creditRedemptionCodes = sqliteTable(
+  'credit_redemption_codes',
+  {
+    id: text('id').primaryKey(),
+    codeHash: text('code_hash').notNull(),
+    codeHint: text('code_hint').notNull(),
+    amountMilliCredits: integer('amount_milli_credits').notNull(),
+    bucketKind: text('bucket_kind').notNull().default('prepaid_wallet'),
+    planId: text('plan_id'),
+    redeemedByTenantId: text('redeemed_by_tenant_id'),
+    redeemedByUserId: text('redeemed_by_user_id'),
+    redeemedAtMs: integer('redeemed_at_ms'),
+    expiresAtMs: integer('expires_at_ms'),
+    disabled: integer('disabled', { mode: 'boolean' }).notNull().default(false),
+    createdAtMs: integer('created_at_ms').notNull(),
+  },
+  (t) => [
+    uniqueIndex('credit_redemption_codes_hash_uq').on(t.codeHash),
   ],
 );

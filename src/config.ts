@@ -115,6 +115,13 @@ export interface WisleCloudConfig {
   wsPreAuthMaxBytes: number;
   maxInFlightRpcsPerDevice: number;
   maxGlobalInFlightRpcs: number;
+  creditsDefaultCycleGrantMilliCredits: number;
+  creditsCycleDurationMs: number;
+  creditsHoldTtlMs: number;
+  creditsCycleRefundGraceMs: number;
+  coldExportMaxRequestsPerWindow: number;
+  coldExportWindowMs: number;
+  dataPlaneTokenMaxTtlSec: number;
 }
 
 export interface ConfigOverrides {
@@ -201,6 +208,13 @@ export interface ConfigOverrides {
   wsPreAuthMaxBytes?: number;
   maxInFlightRpcsPerDevice?: number;
   maxGlobalInFlightRpcs?: number;
+  creditsDefaultCycleGrantMilliCredits?: number;
+  creditsCycleDurationMs?: number;
+  creditsHoldTtlMs?: number;
+  creditsCycleRefundGraceMs?: number;
+  coldExportMaxRequestsPerWindow?: number;
+  coldExportWindowMs?: number;
+  dataPlaneTokenMaxTtlSec?: number;
 }
 
 const ExternalOAuthProviderSchema = z.object({
@@ -826,5 +840,12 @@ export function createConfig(
     wsPreAuthMaxBytes,
     maxInFlightRpcsPerDevice,
     maxGlobalInFlightRpcs,
+    creditsDefaultCycleGrantMilliCredits: overrides.creditsDefaultCycleGrantMilliCredits ?? 0,
+    creditsCycleDurationMs: overrides.creditsCycleDurationMs ?? 30 * 24 * 60 * 60 * 1000,
+    creditsHoldTtlMs: overrides.creditsHoldTtlMs ?? 15 * 60 * 1000,
+    creditsCycleRefundGraceMs: overrides.creditsCycleRefundGraceMs ?? 15 * 60 * 1000,
+    coldExportMaxRequestsPerWindow: overrides.coldExportMaxRequestsPerWindow ?? 10,
+    coldExportWindowMs: overrides.coldExportWindowMs ?? 60_000,
+    dataPlaneTokenMaxTtlSec: Math.min(300, Math.max(1, overrides.dataPlaneTokenMaxTtlSec ?? 300)),
   };
 }
