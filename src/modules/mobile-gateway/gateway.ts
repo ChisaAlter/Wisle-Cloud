@@ -8,6 +8,7 @@ import {
   findPeerIdInParams,
   LIVE_PEER_DELETE_SOURCE_ONLY_CODE,
 } from '../../shared/peer-id.js';
+import { hasForbiddenTokenInQuery } from '../auth/middleware.js';
 import type { AuthService } from '../auth/service.js';
 import type { BotPlacementService } from '../bots/placement-service.js';
 import type { CredentialsService } from '../credentials/service.js';
@@ -1235,16 +1236,8 @@ export class MobileGatewayService implements DeviceEventBroadcaster {
     rejectedQueryToken: boolean;
   } {
     const parsedUrl = new URL(req.url || '/mobile/v2/ws', 'http://localhost');
-    for (const key of parsedUrl.searchParams.keys()) {
-      const lower = key.toLowerCase();
-      if (
-        lower === 'token' ||
-        lower === 'access_token' ||
-        lower === 'jwt' ||
-        lower === 'authorization'
-      ) {
-        return { token: null, rejectedQueryToken: true };
-      }
+    if (hasForbiddenTokenInQuery(req.url || '/mobile/v2/ws')) {
+      return { token: null, rejectedQueryToken: true };
     }
     const spaceIdQuery = parsedUrl.searchParams.get('spaceId') || undefined;
 

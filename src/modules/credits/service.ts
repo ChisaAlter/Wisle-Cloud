@@ -296,9 +296,11 @@ export class CreditsService {
     actorUserId: string,
     spaceId?: string | null,
     expectedTenantId?: string,
+    opts: { requireWrite?: boolean } = {},
   ): { tenantId: string; ownerUserId: string; spaceId: string | null } {
     if (spaceId) {
       const execCtx = this.identity.resolveExecutionContext(actorUserId, spaceId, {
+        requireWrite: opts.requireWrite,
         expectedTenantId,
       });
       return {
@@ -896,7 +898,14 @@ export class CreditsService {
       description?: string;
       idempotencyKey?: string;
     },
-  ): { entryId: string; tenantId: string; amountMilliCredits: number; replayed: boolean } {
+  ): {
+    entryId: string;
+    tenantId: string;
+    amountMilliCredits: number;
+    overrunRepaidMilliCredits: number;
+    creditedToPrepaidMilliCredits: number;
+    replayed: boolean;
+  } {
     const amount = assertPositiveMilliCredits(input.amountMilliCredits, 'amountMilliCredits');
     const nowMs = this.now();
     const requestHash = canonicalHash({
@@ -911,9 +920,46 @@ export class CreditsService {
           entryId: string;
           tenantId: string;
           amountMilliCredits: number;
+          overrunRepaidMilliCredits: number;
+          creditedToPrepaidMilliCredits: number;
         }>(tx, 'topup', tenantId, input.idempotencyKey, requestHash);
         if (idem.hit) {
           return { ...idem.response, replayed: true };
+        }
+
+        const accounts = this.ensureTenantCoreAccountsInTx(tx, tenantId, nowMs);
+        const overrunOwed = Math.max(0, -accounts.overrunReceivable.balanceMilliCredits);
+        const overrunRepaid = Math.min(amount, overrunOwed);
+        const toPrepaid = amount - overrunRepaid;
+
+        const postings: Array<{
+          accountId: string;
+          tenantId: string;
+          accountKind: CreditAccountKind;
+          amountSigned: number;
+        }> = [
+          {
+            accountId: PLATFORM_ACCOUNTS.paymentClearing,
+            tenantId: PLATFORM_TENANT_ID,
+            accountKind: 'payment_clearing',
+            amountSigned: -amount,
+          },
+        ];
+        if (overrunRepaid > 0) {
+          postings.push({
+            accountId: overrunReceivableAccountId(tenantId),
+            tenantId,
+            accountKind: 'overrun_receivable',
+            amountSigned: overrunRepaid,
+          });
+        }
+        if (toPrepaid > 0) {
+          postings.push({
+            accountId: prepaidWalletAccountId(tenantId),
+            tenantId,
+            accountKind: 'prepaid_wallet',
+            amountSigned: toPrepaid,
+          });
         }
 
         const { entryId } = this.postBalancedEntryInTx(tx, {
@@ -921,24 +967,21 @@ export class CreditsService {
           entryKind: 'prepaid_topup',
           idempotencyKey: input.idempotencyKey,
           description: input.description ?? 'Prepaid credits top-up',
+          metadata: {
+            overrunRepaidMilliCredits: overrunRepaid,
+            creditedToPrepaidMilliCredits: toPrepaid,
+          },
           nowMs,
-          postings: [
-            {
-              accountId: PLATFORM_ACCOUNTS.paymentClearing,
-              tenantId: PLATFORM_TENANT_ID,
-              accountKind: 'payment_clearing',
-              amountSigned: -amount,
-            },
-            {
-              accountId: prepaidWalletAccountId(tenantId),
-              tenantId,
-              accountKind: 'prepaid_wallet',
-              amountSigned: amount,
-            },
-          ],
+          postings,
         });
 
-        const payload = { entryId, tenantId, amountMilliCredits: amount };
+        const payload = {
+          entryId,
+          tenantId,
+          amountMilliCredits: amount,
+          overrunRepaidMilliCredits: overrunRepaid,
+          creditedToPrepaidMilliCredits: toPrepaid,
+        };
         this.saveIdempotencyInTx(tx, 'topup', tenantId, input.idempotencyKey, requestHash, 200, payload, nowMs);
         return { ...payload, replayed: false };
       },
@@ -1008,10 +1051,13 @@ export class CreditsService {
     tenantId: string;
     amountMilliCredits: number;
     amountCredits: number;
+    overrunRepaidMilliCredits: number;
     bucketKind: 'prepaid_wallet' | 'cycle_grant';
     replayed: boolean;
   } {
-    const ctx = this.resolveTenantContext(actorUserId, input.spaceId, input.expectedTenantId);
+    const ctx = this.resolveTenantContext(actorUserId, input.spaceId, input.expectedTenantId, {
+      requireWrite: true,
+    });
     const normalizedCode = input.code.trim().toUpperCase();
     if (!normalizedCode) {
       throw new AppError({
@@ -1036,6 +1082,7 @@ export class CreditsService {
           tenantId: string;
           amountMilliCredits: number;
           amountCredits: number;
+          overrunRepaidMilliCredits: number;
           bucketKind: 'prepaid_wallet' | 'cycle_grant';
         }>(tx, 'redeem', ctx.tenantId, input.idempotencyKey, requestHash);
         if (idem.hit) {
@@ -1096,10 +1143,6 @@ export class CreditsService {
         const accounts = this.ensureTenantCoreAccountsInTx(tx, ctx.tenantId, nowMs);
         const bucketKind =
           codeRow.bucketKind === 'cycle_grant' ? 'cycle_grant' : 'prepaid_wallet';
-        const targetAccountId =
-          bucketKind === 'cycle_grant'
-            ? accounts.cycleGrant.id
-            : accounts.prepaidWallet.id;
         const counterpartyId =
           bucketKind === 'cycle_grant'
             ? PLATFORM_ACCOUNTS.grantIssuance
@@ -1107,31 +1150,60 @@ export class CreditsService {
         const counterpartyKind: CreditAccountKind =
           bucketKind === 'cycle_grant' ? 'grant_issuance' : 'payment_clearing';
 
+        const overrunOwed = Math.max(0, -accounts.overrunReceivable.balanceMilliCredits);
+        const overrunRepaid =
+          bucketKind === 'prepaid_wallet' ? Math.min(codeRow.amountMilliCredits, overrunOwed) : 0;
+        const remainder = codeRow.amountMilliCredits - overrunRepaid;
+
+        const postings: Array<{
+          accountId: string;
+          tenantId: string;
+          accountKind: CreditAccountKind;
+          cycleId?: string | null;
+          cycleResetAtMs?: number | null;
+          amountSigned: number;
+        }> = [
+          {
+            accountId: counterpartyId,
+            tenantId: PLATFORM_TENANT_ID,
+            accountKind: counterpartyKind,
+            amountSigned: -codeRow.amountMilliCredits,
+          },
+        ];
+
+        if (overrunRepaid > 0) {
+          postings.push({
+            accountId: accounts.overrunReceivable.id,
+            tenantId: ctx.tenantId,
+            accountKind: 'overrun_receivable',
+            amountSigned: overrunRepaid,
+          });
+        }
+
+        if (remainder > 0) {
+          postings.push({
+            accountId:
+              bucketKind === 'cycle_grant'
+                ? accounts.cycleGrant.id
+                : accounts.prepaidWallet.id,
+            tenantId: ctx.tenantId,
+            accountKind: bucketKind,
+            ...(bucketKind === 'cycle_grant'
+              ? { cycleId: accounts.cycleId, cycleResetAtMs: accounts.cycleResetAtMs }
+              : {}),
+            amountSigned: remainder,
+          });
+        }
+
         const { entryId } = this.postBalancedEntryInTx(tx, {
           tenantId: ctx.tenantId,
           spaceId: ctx.spaceId,
           entryKind: 'redeem',
           idempotencyKey: input.idempotencyKey,
           description: `Redeemed code ${codeRow.codeHint}`,
-          metadata: { codeId: codeRow.id, bucketKind },
+          metadata: { codeId: codeRow.id, bucketKind, overrunRepaidMilliCredits: overrunRepaid },
           nowMs,
-          postings: [
-            {
-              accountId: counterpartyId,
-              tenantId: PLATFORM_TENANT_ID,
-              accountKind: counterpartyKind,
-              amountSigned: -codeRow.amountMilliCredits,
-            },
-            {
-              accountId: targetAccountId,
-              tenantId: ctx.tenantId,
-              accountKind: bucketKind,
-              ...(bucketKind === 'cycle_grant'
-                ? { cycleId: accounts.cycleId, cycleResetAtMs: accounts.cycleResetAtMs }
-                : {}),
-              amountSigned: codeRow.amountMilliCredits,
-            },
-          ],
+          postings,
         });
 
         const payload = {
@@ -1140,6 +1212,7 @@ export class CreditsService {
           tenantId: ctx.tenantId,
           amountMilliCredits: codeRow.amountMilliCredits,
           amountCredits: milliCreditsToCreditsDisplay(codeRow.amountMilliCredits),
+          overrunRepaidMilliCredits: overrunRepaid,
           bucketKind: bucketKind as 'prepaid_wallet' | 'cycle_grant',
         };
         this.saveIdempotencyInTx(
@@ -1179,7 +1252,9 @@ export class CreditsService {
     },
   ): { hold: CreditHoldView; entryId: string; replayed: boolean } {
     const amount = assertPositiveMilliCredits(input.amountMilliCredits, 'amountMilliCredits');
-    const ctx = this.resolveTenantContext(actorUserId, input.spaceId, input.expectedTenantId);
+    const ctx = this.resolveTenantContext(actorUserId, input.spaceId, input.expectedTenantId, {
+      requireWrite: true,
+    });
     const nowMs = this.now();
     const ttlMs = input.ttlMs ?? this.config.creditsHoldTtlMs;
     if (!Number.isSafeInteger(ttlMs) || ttlMs < 1_000 || ttlMs > 24 * 60 * 60 * 1000) {
@@ -1472,7 +1547,9 @@ export class CreditsService {
             message: `Credit hold ${holdId} not found`,
           });
         }
-        const ctx = this.resolveTenantContext(actorUserId, holdRow.spaceId, input.expectedTenantId);
+        const ctx = this.resolveTenantContext(actorUserId, holdRow.spaceId, input.expectedTenantId, {
+          requireWrite: true,
+        });
         if (holdRow.tenantId !== ctx.tenantId) {
           throw new AppError({
             code: 'RBAC_SPACE_ACCESS_DENIED',
@@ -1643,7 +1720,9 @@ export class CreditsService {
             message: `Credit hold ${holdId} not found`,
           });
         }
-        const ctx = this.resolveTenantContext(actorUserId, holdRow.spaceId, input.expectedTenantId);
+        const ctx = this.resolveTenantContext(actorUserId, holdRow.spaceId, input.expectedTenantId, {
+          requireWrite: true,
+        });
         if (holdRow.tenantId !== ctx.tenantId) {
           throw new AppError({
             code: 'RBAC_SPACE_ACCESS_DENIED',

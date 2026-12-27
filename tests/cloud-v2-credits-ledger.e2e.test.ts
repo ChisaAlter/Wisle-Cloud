@@ -1,3 +1,6 @@
+import { createHash } from 'node:crypto';
+import { mkdirSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import type { SandboxDriver } from '../src/modules/runtime/sandbox-driver.js';
 import { apiJson, withTempCloudServer } from './helpers.js';
@@ -211,7 +214,8 @@ describe('Wisle-Cloud v2: Capy/Amp double-entry milliCredits ledger & 0-credit c
         expect(frozenHold.json.error.details.overrunFrozen).toBe(true);
         expect(frozenHold.json.error.details.unmeteredFallbackAllowed).toBe(true);
 
-        // 9. Single-use atomic credit code redemption race
+        // 9. Single-use atomic credit code redemption race ALSO auto-offsets the 450 overrun_receivable
+        //    and lifts the overrun freeze cleanly (2,500 redeemed -> 450 repays overrun, 2,050 to prepaid)!
         const codeObj = server.ctx.services.credits.createRedemptionCode({
           amountMilliCredits: 2_500,
           bucketKind: 'prepaid_wallet',
@@ -225,8 +229,90 @@ describe('Wisle-Cloud v2: Capy/Amp double-entry milliCredits ledger & 0-credit c
             }),
           ),
         );
+        const redeemWinner = redeemRaces.find((r) => r.status === 200)!;
         expect(redeemRaces.filter((r) => r.status === 200).length).toBe(1);
         expect(redeemRaces.filter((r) => r.status === 409).length).toBe(9);
+        expect(redeemWinner.json.data.overrunRepaidMilliCredits).toBe(450);
+
+        const balAfterRepay = await apiJson(server.baseUrl, '/api/v1/credits/balance', { token });
+        expect(balAfterRepay.json.data.overrunMilliCredits).toBe(0);
+        expect(balAfterRepay.json.data.prepaidMilliCredits).toBe(6_050); // 4,000 + 2,050
+
+        // Overrun freeze is lifted -> new hold MUST now succeed!
+        const postRepayHold = await apiJson(server.baseUrl, '/api/v1/credits/holds', {
+          method: 'POST',
+          token,
+          body: { amountMilliCredits: 500, reason: 'post-overrun-recovery' },
+        });
+        expect(postRepayHold.status).toBe(201);
+
+        // 9b. Team-space viewer RBAC: viewer can read balance, MUST NOT hold/settle/refund/redeem owner credits!
+        const viewerReg = await apiJson(server.baseUrl, '/api/v1/auth/register', {
+          method: 'POST',
+          body: {
+            username: 'credits_viewer',
+            email: 'credits_viewer@example.com',
+            password: 'Password123!',
+          },
+        });
+        const viewerToken = viewerReg.json.data.accessToken as string;
+        const teamSpace = server.ctx.services.identity.createTeamSpace(reg.json.data.user.id, {
+          name: 'Credits Team',
+        });
+        server.ctx.services.identity.upsertSpaceMember(
+          reg.json.data.user.id,
+          teamSpace.id,
+          viewerReg.json.data.user.id,
+          'viewer',
+        );
+        const ownerTeamHold = await apiJson(server.baseUrl, '/api/v1/credits/holds', {
+          method: 'POST',
+          token,
+          body: { amountMilliCredits: 200, spaceId: teamSpace.id },
+        });
+        expect(ownerTeamHold.status).toBe(201);
+
+        const viewerReadBal = await apiJson(
+          server.baseUrl,
+          `/api/v1/credits/balance?spaceId=${teamSpace.id}`,
+          { token: viewerToken },
+        );
+        expect(viewerReadBal.status).toBe(200);
+
+        const viewerHold = await apiJson(server.baseUrl, '/api/v1/credits/holds', {
+          method: 'POST',
+          token: viewerToken,
+          body: { amountMilliCredits: 100, spaceId: teamSpace.id },
+        });
+        expect(viewerHold.status).toBe(403);
+        expect(viewerHold.json.error.code).toBe('RBAC_SPACE_ACCESS_DENIED');
+
+        const viewerSettle = await apiJson(
+          server.baseUrl,
+          `/api/v1/credits/holds/${ownerTeamHold.json.data.hold.holdId}/settle`,
+          { method: 'POST', token: viewerToken, body: { actualMilliCredits: 100 } },
+        );
+        expect(viewerSettle.status).toBe(403);
+        expect(viewerSettle.json.error.code).toBe('RBAC_SPACE_ACCESS_DENIED');
+
+        const viewerRefund = await apiJson(
+          server.baseUrl,
+          `/api/v1/credits/holds/${ownerTeamHold.json.data.hold.holdId}/refund`,
+          { method: 'POST', token: viewerToken },
+        );
+        expect(viewerRefund.status).toBe(403);
+        expect(viewerRefund.json.error.code).toBe('RBAC_SPACE_ACCESS_DENIED');
+
+        const viewerCode = server.ctx.services.credits.createRedemptionCode({
+          amountMilliCredits: 1_000,
+        });
+        const viewerRedeem = await apiJson(server.baseUrl, '/api/v1/credits/redeem', {
+          method: 'POST',
+          token: viewerToken,
+          body: { code: viewerCode.code, spaceId: teamSpace.id },
+        });
+        expect(viewerRedeem.status).toBe(403);
+        expect(viewerRedeem.json.error.code).toBe('RBAC_SPACE_ACCESS_DENIED');
 
         // 10. Ledger inspection + global double-entry zero-sum invariant check
         const ledger = await apiJson(server.baseUrl, '/api/v1/credits/ledger', { token });
@@ -329,9 +415,22 @@ describe('Wisle-Cloud v2: Capy/Amp double-entry milliCredits ledger & 0-credit c
         expect(holdFail.json.error.code).toBe('INSUFFICIENT_CREDITS');
         expect(holdFail.json.error.details.unmeteredFallbackAllowed).toBe(true);
 
-        // Seed a session directly in DB (as if user had prior cloud session before hitting 0 balance)
+        // Seed a session + CAS attachment blob directly in cold storage (as if user had prior cloud session before hitting 0 balance)
         const now = Date.now();
         const sid = 'ses_cold_escape_1';
+        const attachmentBytes = Buffer.from('important-cold-attachment-payload', 'utf8');
+        const attachmentSha = createHash('sha256').update(attachmentBytes).digest('hex');
+        const blobDir = join(
+          server.ctx.config.bundleStorageRoot,
+          'spaces',
+          spaceId,
+          'attachments',
+          'blobs',
+          attachmentSha.slice(0, 2),
+        );
+        mkdirSync(blobDir, { recursive: true });
+        writeFileSync(join(blobDir, attachmentSha), attachmentBytes);
+
         if (server.ctx.dbHandle.dialect === 'sqlite') {
           server.ctx.dbHandle.rawSqlite
             .prepare(
@@ -341,14 +440,38 @@ describe('Wisle-Cloud v2: Capy/Amp double-entry milliCredits ledger & 0-credit c
             .run(sid, spaceId, reg.json.data.user.id, reg.json.data.user.id, 'My Precious Work', now, now);
           server.ctx.dbHandle.rawSqlite
             .prepare(
+              `INSERT INTO space_attachment_blobs (space_id, sha256, execution_owner_id, byte_size, created_at_ms)
+               VALUES (?, ?, ?, ?, ?)`,
+            )
+            .run(spaceId, attachmentSha, reg.json.data.user.id, attachmentBytes.byteLength, now);
+          server.ctx.dbHandle.rawSqlite
+            .prepare(
               `INSERT INTO space_session_events (id, session_id, seq, type, data_json, created_at_ms)
                VALUES (?, ?, ?, ?, ?, ?)`,
             )
-            .run('evt_1', sid, 0, 'user/message', JSON.stringify({ text: 'save my work!' }), now);
+            .run(
+              'evt_1',
+              sid,
+              0,
+              'user/message',
+              JSON.stringify({
+                text: 'save my work!',
+                attachments: [
+                  {
+                    attachmentId: `sha256:${attachmentSha}`,
+                    sha256: attachmentSha,
+                    kind: 'file',
+                    mediaType: 'text/plain',
+                    originalName: 'notes.txt',
+                  },
+                ],
+              }),
+              now,
+            );
         }
 
         // Standard export is blocked under 0-quota subscription enforcement,
-        // while export-cold MUST SUCCEED at 0 credits without waking any sandbox!
+        // while export-cold MUST SUCCEED at 0 credits without waking any sandbox and preserve attachments/blobs!
         const cold1 = await apiJson(
           server.baseUrl,
           `/api/v1/spaces/${spaceId}/sessions/${sid}/export-cold`,
@@ -360,6 +483,11 @@ describe('Wisle-Cloud v2: Capy/Amp double-entry milliCredits ledger & 0-credit c
         expect(cold1.json.data.billedMilliCredits).toBe(0);
         expect(cold1.json.data.bundle.sessionId).toBe(sid);
         expect(cold1.json.data.bundle.manifest.eventsDigest.eventCount).toBe(1);
+        expect(cold1.json.data.bundle.manifest.attachments).toHaveLength(1);
+        expect(cold1.json.data.bundle.manifest.attachments[0].sha256).toBe(attachmentSha);
+        expect(cold1.json.data.bundle.blobs[attachmentSha]).toBe(
+          attachmentBytes.toString('base64'),
+        );
         expect(wakeOrStartCalls).toBe(0);
 
         // 2nd call within limit succeeds

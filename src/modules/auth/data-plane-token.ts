@@ -124,11 +124,11 @@ export class DataPlaneTokenService {
     }
 
     const audience = (input.audience ?? DEFAULT_DATA_PLANE_AUDIENCE).trim();
-    if (!audience || audience.length > 128) {
+    if (!audience || !ALLOWED_DATA_PLANE_AUDIENCES.has(audience)) {
       throw new AppError({
         code: 'VALIDATION_ERROR',
         status: 400,
-        message: 'Invalid data-plane token audience',
+        message: `Invalid data-plane token audience '${audience}'; allowed: ${Array.from(ALLOWED_DATA_PLANE_AUDIENCES).join(', ')}`,
       });
     }
 
@@ -321,13 +321,14 @@ export class DataPlaneTokenService {
       });
     }
 
-    // Verify authEpoch freshness so password reset / session revocation invalidates data-plane tokens
+    // Verify authEpoch freshness so password reset / session revocation invalidates data-plane tokens.
+    // authEpoch (ae) is mandatory on all data-plane capability tokens.
     const dbEpoch = this.identity.getUserAuthEpoch(sub);
-    if (dbEpoch === null || (ae !== undefined && ae < dbEpoch)) {
+    if (dbEpoch === null || ae === undefined || ae < dbEpoch) {
       throw new AppError({
         code: 'AUTH_EPOCH_STALE',
         status: 401,
-        message: 'Data-plane token authEpoch is stale',
+        message: 'Data-plane token authEpoch is missing or stale',
       });
     }
 
@@ -396,8 +397,37 @@ export class DataPlaneTokenService {
     };
   }
 
-  revokeJti(actorUserId: string, spaceId: string, jti: string): { jti: string; revoked: boolean } {
-    const execCtx = this.identity.resolveExecutionContext(actorUserId, spaceId);
+  revokeJti(
+    actorUserId: string,
+    spaceId: string,
+    jti: string,
+    opts: { expectedTenantId?: string } = {},
+  ): { jti: string; revoked: boolean } {
+    const execCtx = this.identity.resolveExecutionContext(actorUserId, spaceId, {
+      expectedTenantId: opts.expectedTenantId,
+    });
+    const jtiRow = this.db
+      .select()
+      .from(dataPlaneTokenJtis)
+      .where(
+        and(
+          eq(dataPlaneTokenJtis.jti, jti),
+          eq(dataPlaneTokenJtis.spaceId, spaceId),
+          eq(dataPlaneTokenJtis.tenantId, execCtx.tenantId),
+        ),
+      )
+      .get();
+    if (!jtiRow) {
+      return { jti, revoked: false };
+    }
+    const isAdminOrOwner = execCtx.role === 'owner' || execCtx.role === 'admin';
+    if (jtiRow.actorUserId !== actorUserId && !isAdminOrOwner) {
+      throw new AppError({
+        code: 'RBAC_SPACE_ACCESS_DENIED',
+        status: 403,
+        message: 'Only the token owner or a space owner/admin may revoke this data-plane token',
+      });
+    }
     const nowMs = this.now();
     const res = this.db
       .update(dataPlaneTokenJtis)

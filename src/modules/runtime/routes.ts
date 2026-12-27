@@ -588,7 +588,10 @@ export function createRuntimeRoutes(deps: {
     const auth = c.get('auth');
     const spaceId = c.req.param('spaceId');
     const body = await parseJsonBody(c, RevokeDataPlaneTokenSchema);
-    const result = deps.dataPlaneTokens.revokeJti(auth.actorUserId, spaceId, body.jti);
+    const headerTenantId = c.req.header('x-wisle-tenant-id')?.trim() || undefined;
+    const result = deps.dataPlaneTokens.revokeJti(auth.actorUserId, spaceId, body.jti, {
+      expectedTenantId: headerTenantId,
+    });
     return okJson(c, result, 200);
   });
 
@@ -970,22 +973,26 @@ export function createRuntimeRoutes(deps: {
       .all();
     const appliedSeq = latestEvents[0]?.seq ?? -1;
 
-    // Resolve non-null modelSelection from session projection events or server default catalog
+    // Resolve non-null modelSelection strictly from the session's OWN latest model/selection projection.
+    // Never fabricate a ready selection from config.defaultModels or fall back past a null latest event.
     let modelSelection: { provider: string; model: string; reasoning?: boolean } | null = null;
-    for (const evt of latestEvents) {
-      if (evt.type !== 'model/selection') continue;
+    const latestModelEvt = latestEvents.find((evt) => evt.type === 'model/selection');
+    if (latestModelEvt) {
       try {
-        const parsed = JSON.parse(evt.dataJson) as Record<string, unknown>;
+        const parsed = JSON.parse(latestModelEvt.dataJson) as Record<string, unknown>;
         const candidate =
-          (parsed.next && typeof parsed.next === 'object' ? (parsed.next as Record<string, unknown>) : null) ??
+          (parsed.next && typeof parsed.next === 'object'
+            ? (parsed.next as Record<string, unknown>)
+            : null) ??
           (parsed.lastUsed && typeof parsed.lastUsed === 'object'
             ? (parsed.lastUsed as Record<string, unknown>)
             : null) ??
-          parsed;
+          (parsed.next === undefined && parsed.lastUsed === undefined ? parsed : null);
         if (
-          typeof candidate?.provider === 'string' &&
+          candidate &&
+          typeof candidate.provider === 'string' &&
           candidate.provider.trim() &&
-          typeof candidate?.model === 'string' &&
+          typeof candidate.model === 'string' &&
           candidate.model.trim()
         ) {
           modelSelection = {
@@ -993,23 +1000,14 @@ export function createRuntimeRoutes(deps: {
             model: candidate.model.trim(),
             ...(typeof candidate.reasoning === 'boolean' ? { reasoning: candidate.reasoning } : {}),
           };
-          break;
         }
       } catch {
-        // Ignore malformed event
+        modelSelection = null;
       }
     }
 
-    if (!modelSelection && deps.config?.defaultModels && deps.config.defaultModels.length > 0) {
-      const def = deps.config.defaultModels[0]!;
-      modelSelection = {
-        provider: def.provider,
-        model: def.model,
-        reasoning: def.reasoning,
-      };
-    }
-
-    const modelCatalogReady = Boolean(modelSelection);
+    const modelCatalogReady =
+      Boolean(modelSelection) || (deps.config?.defaultModels?.length ?? 0) > 0;
     let botStateReady = true;
     if (sessionRow.botId) {
       const botPlacement = deps.db
@@ -1020,20 +1018,37 @@ export function createRuntimeRoutes(deps: {
       if (botPlacement && botPlacement.hostState === 'switching' && !stagedReadRequested) {
         botStateReady = false;
       }
-      if (operationId) {
-        const sw = deps.db
-          .select()
-          .from(executionSwitches)
-          .where(
-            and(
-              eq(executionSwitches.operationId, operationId),
-              eq(executionSwitches.spaceId, spaceId),
-            ),
-          )
-          .get();
-        if (sw && sw.botStateStatus === 'pending' && !stagedReadRequested) {
-          botStateReady = false;
-        }
+      const relevantSwitch = operationId
+        ? deps.db
+            .select()
+            .from(executionSwitches)
+            .where(
+              and(
+                eq(executionSwitches.operationId, operationId),
+                eq(executionSwitches.spaceId, spaceId),
+              ),
+            )
+            .get()
+        : deps.db
+            .select()
+            .from(executionSwitches)
+            .where(
+              and(
+                eq(executionSwitches.spaceId, spaceId),
+                eq(executionSwitches.resourceKind, 'bot'),
+                eq(executionSwitches.resourceId, sessionRow.botId),
+                eq(executionSwitches.state, 'COMMITTED'),
+              ),
+            )
+            .orderBy(desc(executionSwitches.serverEpoch), desc(executionSwitches.updatedAtMs))
+            .get();
+      if (
+        relevantSwitch &&
+        (relevantSwitch.botStateStatus === 'pending' ||
+          relevantSwitch.activationStatus === 'pending') &&
+        !stagedReadRequested
+      ) {
+        botStateReady = false;
       }
     }
 

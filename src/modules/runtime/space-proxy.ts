@@ -1675,6 +1675,16 @@ export function createSpaceProxyRoutes(deps: {
         allowedAudiences: ['wisle-data-plane', 'space-proxy', 'staged-read'],
         endpoint: apiSubPath,
       });
+      const reqMethod = c.req.method.toUpperCase();
+      const isReadMethod =
+        reqMethod === 'GET' || reqMethod === 'HEAD' || reqMethod === 'OPTIONS';
+      if (verified.dataPlaneToken.audience === 'staged-read' && !isReadMethod) {
+        throw new AppError({
+          code: 'DATA_PLANE_TOKEN_AUDIENCE_MISMATCH',
+          status: 403,
+          message: 'staged-read capability tokens are strictly read-only and cannot perform mutating requests',
+        });
+      }
       if (headerTenantId && headerTenantId !== verified.tenantId) {
         throw new AppError({
           code: 'DATA_PLANE_TOKEN_TENANT_MISMATCH',

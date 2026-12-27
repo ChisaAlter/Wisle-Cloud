@@ -750,38 +750,11 @@ export class BundleService {
     return bytes;
   }
 
-  exportSession(
-    actorUserId: string,
+  private collectSessionEventsAndAttachments(
     spaceId: string,
-    sessionId: string,
-    options: ExportSessionOptions = {},
-  ): ExportedBundleV1 {
-    assertSafeId(spaceId, 'spaceId');
-    assertSafeId(sessionId, 'sessionId');
-    const execCtx = this.identity.resolveExecutionContext(actorUserId, spaceId);
-    this.subscriptionService?.assertBundleAllowed(execCtx.executionOwnerId, 0);
-
-    const sessionRow = this.db
-      .select()
-      .from(spaceSessions)
-      .where(and(eq(spaceSessions.id, sessionId), eq(spaceSessions.spaceId, spaceId)))
-      .get();
-    if (!sessionRow || sessionRow.visibilityState === 'staging') {
-      throw new AppError({
-        code: 'BUNDLE_NOT_FOUND',
-        status: 404,
-        message: `Session ${sessionId} not found in space ${spaceId}`,
-      });
-    }
-
-    const rawEvents = this.db
-      .select()
-      .from(spaceSessionEvents)
-      .where(eq(spaceSessionEvents.sessionId, sessionId))
-      .orderBy(asc(spaceSessionEvents.seq))
-      .all()
-      .filter((r) => r.type !== 'assistant/chunk');
-
+    rawEvents: Array<typeof spaceSessionEvents.$inferSelect>,
+    extraAttachments?: ExportSessionOptions['attachments'],
+  ) {
     const blobsMap = new Map<string, Buffer>();
     const manifestAttachments: BundleAttachmentManifestEntry[] = [];
     const manifestAttachmentKeys = new Set<string>();
@@ -928,8 +901,8 @@ export class BundleService {
       }
     };
 
-    if (options.attachments) {
-      for (const att of options.attachments) {
+    if (extraAttachments) {
+      for (const att of extraAttachments) {
         registerAttachment(att);
       }
     }
@@ -958,6 +931,44 @@ export class BundleService {
         data: sanitizeEventDataForExport(parsedData, row.type),
       };
     });
+
+    return { normalizedEvents, manifestAttachments, blobsMap };
+  }
+
+  exportSession(
+    actorUserId: string,
+    spaceId: string,
+    sessionId: string,
+    options: ExportSessionOptions = {},
+  ): ExportedBundleV1 {
+    assertSafeId(spaceId, 'spaceId');
+    assertSafeId(sessionId, 'sessionId');
+    const execCtx = this.identity.resolveExecutionContext(actorUserId, spaceId);
+    this.subscriptionService?.assertBundleAllowed(execCtx.executionOwnerId, 0);
+
+    const sessionRow = this.db
+      .select()
+      .from(spaceSessions)
+      .where(and(eq(spaceSessions.id, sessionId), eq(spaceSessions.spaceId, spaceId)))
+      .get();
+    if (!sessionRow || sessionRow.visibilityState === 'staging') {
+      throw new AppError({
+        code: 'BUNDLE_NOT_FOUND',
+        status: 404,
+        message: `Session ${sessionId} not found in space ${spaceId}`,
+      });
+    }
+
+    const rawEvents = this.db
+      .select()
+      .from(spaceSessionEvents)
+      .where(eq(spaceSessionEvents.sessionId, sessionId))
+      .orderBy(asc(spaceSessionEvents.seq))
+      .all()
+      .filter((r) => r.type !== 'assistant/chunk');
+
+    const { normalizedEvents, manifestAttachments, blobsMap } =
+      this.collectSessionEventsAndAttachments(spaceId, rawEvents, options.attachments);
 
     const ndjsonText =
       normalizedEvents.length === 0
@@ -2524,25 +2535,8 @@ export class BundleService {
       .all()
       .filter((r) => r.type !== 'assistant/chunk');
 
-    const normalizedEvents = rawEvents.map((row, index) => {
-      const parsedData = JSON.parse(row.dataJson) as unknown;
-      const isSurface = SURFACE_EVENT_TYPES.has(row.type);
-      let surfaceOp = row.surfaceOpJson ? (JSON.parse(row.surfaceOpJson) as unknown) : undefined;
-      if (isSurface && surfaceOp === undefined) {
-        surfaceOp = 'append';
-      }
-      if (!isSurface) {
-        surfaceOp = undefined;
-      }
-      return {
-        type: row.type,
-        seq: index,
-        time: row.createdAtMs,
-        ...(surfaceOp !== undefined ? { surfaceOp } : {}),
-        ...(row.ignorable ? { ignorable: true } : {}),
-        data: sanitizeEventDataForExport(parsedData, row.type),
-      };
-    });
+    const { normalizedEvents, manifestAttachments, blobsMap } =
+      this.collectSessionEventsAndAttachments(spaceId, rawEvents, options.attachments);
 
     const ndjsonText =
       normalizedEvents.length === 0
@@ -2604,13 +2598,18 @@ export class BundleService {
         firstSeq: normalizedEvents.length > 0 ? 0 : null,
         lastSeq: normalizedEvents.length > 0 ? normalizedEvents.length - 1 : null,
       },
-      attachments: [],
+      attachments: manifestAttachments,
     };
 
     const bundleSha256 = computeBundleSha256(manifest);
     const eventsGzipBase64 = compressedBuf.toString('base64');
     const manifestJson = JSON.stringify(manifest);
-    const totalBytes = compressedBuf.byteLength + Buffer.byteLength(manifestJson, 'utf8');
+    const blobs: Record<string, string> = {};
+    let totalBytes = compressedBuf.byteLength + Buffer.byteLength(manifestJson, 'utf8');
+    for (const [sha, buf] of blobsMap.entries()) {
+      blobs[sha] = buf.toString('base64');
+      totalBytes += buf.byteLength;
+    }
 
     return {
       coldSnapshot: true,
@@ -2626,7 +2625,7 @@ export class BundleService {
         manifest,
         eventsCodec: 'gzip',
         eventsGzipBase64,
-        blobs: {},
+        blobs,
         byteSize: totalBytes,
         createdAtMs: now,
         source: 'control-plane-db',

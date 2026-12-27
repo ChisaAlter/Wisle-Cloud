@@ -1,5 +1,6 @@
 import { generateKeyPairSync, sign as cryptoSign } from 'node:crypto';
 import { createServer, type Server as HttpServer } from 'node:http';
+import { SignJWT } from 'jose';
 import { describe, expect, it } from 'vitest';
 import WebSocket, { WebSocketServer } from 'ws';
 import type { SandboxDriver } from '../src/modules/runtime/sandbox-driver.js';
@@ -179,6 +180,56 @@ describe('Wisle-Cloud v2: multi-tenant isolation, scoped data-plane tokens, quer
             expect(check.json.error.code).toBe('RBAC_SPACE_ACCESS_DENIED');
           }
 
+          // Non-member sending X-Wisle-Space-Id + X-Wisle-Tenant-Id to non-space routes MUST get 403 (zero oracle!)
+          const oracleMe = await apiJson(server.baseUrl, '/api/v1/auth/me', {
+            token: bobToken,
+            headers: {
+              'x-wisle-space-id': aliceSpaceId,
+              'x-wisle-tenant-id': aliceTenantId,
+            },
+          });
+          expect(oracleMe.status).toBe(403);
+          expect(oracleMe.json.error.code).toBe('RBAC_SPACE_ACCESS_DENIED');
+
+          const oracleDevices = await apiJson(server.baseUrl, '/api/v1/devices', {
+            token: bobToken,
+            headers: {
+              'x-wisle-space-id': aliceSpaceId,
+              'x-wisle-tenant-id': aliceTenantId,
+            },
+          });
+          expect(oracleDevices.status).toBe(403);
+          expect(oracleDevices.json.error.code).toBe('RBAC_SPACE_ACCESS_DENIED');
+
+          // Legitimate team-space member passing X-Wisle-Tenant-Id = teamSpace's tenantId MUST SUCCEED!
+          const teamSpace = server.ctx.services.identity.createTeamSpace(alice.json.data.user.id, {
+            name: 'Alice Team',
+          });
+          server.ctx.services.identity.upsertSpaceMember(
+            alice.json.data.user.id,
+            teamSpace.id,
+            bob.json.data.user.id,
+            'member',
+          );
+          const teamProbe = await apiJson(
+            server.baseUrl,
+            `/api/v1/spaces/${teamSpace.id}/runtime/probe`,
+            { token: bobToken, headers: { 'x-wisle-tenant-id': aliceTenantId } },
+          );
+          expect(teamProbe.status).toBe(200);
+          const teamSwitches = await apiJson(
+            server.baseUrl,
+            `/api/v1/spaces/${teamSpace.id}/switches`,
+            { token: bobToken, headers: { 'x-wisle-tenant-id': aliceTenantId } },
+          );
+          expect(teamSwitches.status).toBe(200);
+          const teamBalance = await apiJson(
+            server.baseUrl,
+            `/api/v1/credits/balance?spaceId=${teamSpace.id}`,
+            { token: bobToken, headers: { 'x-wisle-tenant-id': aliceTenantId } },
+          );
+          expect(teamBalance.status).toBe(200);
+
           // Forged X-Wisle-Tenant-Id header -> 403 RBAC_SPACE_ACCESS_DENIED
           const forgedTenantRes = await apiJson(
             server.baseUrl,
@@ -223,6 +274,15 @@ describe('Wisle-Cloud v2: multi-tenant isolation, scoped data-plane tokens, quer
           expect(badDevClose.code).toBe(4001);
           expect(badDevClose.reason).toBe('JWT_IN_QUERY_FORBIDDEN');
 
+          // Mobile gateway WS must also reject data_plane_token / auth_token / bearer in query string!
+          const badMobileWs = new WebSocket(
+            `${server.wsBaseUrl}/mobile/v2/ws?data_plane_token=${encodeURIComponent(aliceToken)}`,
+            'wisle.v2',
+          );
+          const badMobileClose = await waitForWsClose(badMobileWs);
+          expect(badMobileClose.code).toBe(4001);
+          expect(badMobileClose.reason).toBe('JWT_IN_QUERY_FORBIDDEN');
+
           // Keep bobSpaceId referenced
           expect(bobSpaceId).not.toBe(aliceSpaceId);
         },
@@ -266,7 +326,7 @@ describe('Wisle-Cloud v2: multi-tenant isolation, scoped data-plane tokens, quer
             body: { mode: 'cloud_sandbox' },
           });
 
-          // 1. TTL > 300s is strictly rejected
+          // 1. TTL > 300s and unlisted audiences are strictly rejected
           const badTtl = await apiJson(
             server.baseUrl,
             `/api/v1/spaces/${aliceSpaceId}/data-plane-token`,
@@ -277,6 +337,97 @@ describe('Wisle-Cloud v2: multi-tenant isolation, scoped data-plane tokens, quer
             },
           );
           expect(badTtl.status).toBe(400);
+
+          const badAudienceMint = await apiJson(
+            server.baseUrl,
+            `/api/v1/spaces/${aliceSpaceId}/data-plane-token`,
+            {
+              method: 'POST',
+              token: aliceToken,
+              body: { audience: 'unlisted-evil-audience', ttlSec: 60 },
+            },
+          );
+          expect(badAudienceMint.status).toBe(400);
+
+          // 1b. staged-read capability tokens MUST be strictly read-only (reject POST/PUT/DELETE!)
+          const mintedStagedRead = await apiJson(
+            server.baseUrl,
+            `/api/v1/spaces/${aliceSpaceId}/data-plane-token`,
+            {
+              method: 'POST',
+              token: aliceToken,
+              body: {
+                audience: 'staged-read',
+                endpoint: '/api',
+                ttlSec: 60,
+              },
+            },
+          );
+          expect(mintedStagedRead.status).toBe(201);
+          const stagedReadDpt = mintedStagedRead.json.data.token as string;
+          const stagedGet = await fetch(`${server.baseUrl}/spaces/${aliceSpaceId}/api/session/list`, {
+            headers: { authorization: `Bearer ${stagedReadDpt}` },
+          });
+          expect(stagedGet.status).toBe(200);
+          const stagedPostWrite = await apiJson(
+            server.baseUrl,
+            `/spaces/${aliceSpaceId}/api/session/prompt`,
+            { method: 'POST', token: stagedReadDpt, body: { text: 'mutating write forbidden' } },
+          );
+          expect(stagedPostWrite.status).toBe(403);
+          expect(stagedPostWrite.json.error.code).toBe('DATA_PLANE_TOKEN_AUDIENCE_MISMATCH');
+
+          // 1c. Data-plane token missing mandatory `ae` (authEpoch) claim MUST be rejected!
+          const noAeJwt = await new SignJWT({
+            sid: 'ses_fake',
+            tid: alice.json.data.user.tenantId,
+            spc: aliceSpaceId,
+            ep: '/api',
+            su: false,
+          })
+            .setProtectedHeader({ alg: 'HS256', typ: 'wisle-dp+jwt' })
+            .setIssuer(server.ctx.config.jwtIssuer)
+            .setSubject(alice.json.data.user.id)
+            .setAudience('space-proxy')
+            .setJti('dpt_missing_ae')
+            .setIssuedAt()
+            .setExpirationTime('60s')
+            .sign(new TextEncoder().encode(server.ctx.config.jwtSecret));
+          const noAeRes = await apiJson(
+            server.baseUrl,
+            `/spaces/${aliceSpaceId}/api/session/list`,
+            { token: noAeJwt },
+          );
+          expect(noAeRes.status).toBe(401);
+          expect(noAeRes.json.error.code).toBe('AUTH_EPOCH_STALE');
+
+          // 1d. Team-space viewer CANNOT revoke owner's jti!
+          const teamSpace = server.ctx.services.identity.createTeamSpace(alice.json.data.user.id, {
+            name: 'Revoke RBAC Team',
+          });
+          server.ctx.services.identity.upsertSpaceMember(
+            alice.json.data.user.id,
+            teamSpace.id,
+            bob.json.data.user.id,
+            'viewer',
+          );
+          const ownerTeamDpt = await apiJson(
+            server.baseUrl,
+            `/api/v1/spaces/${teamSpace.id}/data-plane-token`,
+            { method: 'POST', token: aliceToken, body: { audience: 'space-proxy', ttlSec: 60 } },
+          );
+          expect(ownerTeamDpt.status).toBe(201);
+          const viewerRevokeAttempt = await apiJson(
+            server.baseUrl,
+            `/api/v1/spaces/${teamSpace.id}/data-plane-token/revoke`,
+            {
+              method: 'POST',
+              token: bob.json.data.accessToken as string,
+              body: { jti: ownerTeamDpt.json.data.jti },
+            },
+          );
+          expect(viewerRevokeAttempt.status).toBe(403);
+          expect(viewerRevokeAttempt.json.error.code).toBe('RBAC_SPACE_ACCESS_DENIED');
 
           // 2. Mint valid HTTP space-proxy token bound to /api/session/list
           const mintedHttp = await apiJson(

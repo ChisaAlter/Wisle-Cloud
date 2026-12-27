@@ -7,6 +7,7 @@ import { apiJson, withTempCloudServer } from './helpers.js';
 
 async function startMockSandboxUpstream(opts: {
   failBotActivate?: () => boolean;
+  failSessionActivate?: () => boolean;
 } = {}): Promise<{
   baseUrl: string;
   calls: string[];
@@ -81,6 +82,11 @@ async function startMockSandboxUpstream(opts: {
     }
 
     if (url === '/_wisle/sessions/activate') {
+      if (opts.failSessionActivate?.()) {
+        res.writeHead(409, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: 'staging_already_promoted' }));
+        return;
+      }
       res.writeHead(200, { 'content-type': 'application/json' });
       res.end(
         JSON.stringify({
@@ -342,6 +348,18 @@ describe('Wisle-Cloud v2: capabilities, runtime/probe, sessions/ready & switch a
         expect(created.status).toBe(201);
         const sessionId = created.json.data.sessionId as string;
 
+        // 0. Session with ZERO model/selection events MUST NOT fabricate modelSelection from config.defaultModels
+        const noModelReady = await apiJson(
+          server.baseUrl,
+          `/api/v1/spaces/${spaceId}/sessions/${sessionId}/ready`,
+          { token },
+        );
+        expect(noModelReady.status).toBe(200);
+        expect(noModelReady.json.data.ready).toBe(false);
+        expect(noModelReady.json.data.state).toBe('waiting');
+        expect(noModelReady.json.data.modelSelection).toBeNull();
+        expect(noModelReady.json.data.reasonCode).toBe('MODEL_SELECTION_UNAVAILABLE');
+
         // Append user message (seq 0) + model/selection event (seq 1)
         const msg0 = await apiJson(
           server.baseUrl,
@@ -416,13 +434,48 @@ describe('Wisle-Cloud v2: capabilities, runtime/probe, sessions/ready & switch a
           provider: 'anthropic',
           model: 'claude-sonnet-4',
         });
+
+        // Restoring active state + appending a null model/selection ({ next: null, lastUsed: null })
+        // MUST report MODEL_SELECTION_UNAVAILABLE and NOT fall back to older model/selection events!
+        if (server.ctx.dbHandle.dialect === 'sqlite') {
+          server.ctx.dbHandle.rawSqlite
+            .prepare(`UPDATE space_sessions SET visibility_state = 'active' WHERE id = ?`)
+            .run(sessionId);
+        }
+        const nullModelEvt = await apiJson(
+          server.baseUrl,
+          `/api/v1/spaces/${spaceId}/sessions/${sessionId}/events`,
+          {
+            method: 'POST',
+            token,
+            body: {
+              type: 'model/selection',
+              data: { next: null, lastUsed: null },
+            },
+          },
+        );
+        expect(nullModelEvt.status).toBe(201);
+        const nullModelReady = await apiJson(
+          server.baseUrl,
+          `/api/v1/spaces/${spaceId}/sessions/${sessionId}/ready`,
+          { token },
+        );
+        expect(nullModelReady.status).toBe(200);
+        expect(nullModelReady.json.data.ready).toBe(false);
+        expect(nullModelReady.json.data.state).toBe('waiting');
+        expect(nullModelReady.json.data.modelSelection).toBeNull();
+        expect(nullModelReady.json.data.reasonCode).toBe('MODEL_SELECTION_UNAVAILABLE');
       },
     );
   });
 
-  it('persists activationStatus & botStateStatus on execution_switches, supports idempotent commit replay & monotonic serverEpoch', async () => {
+  it('persists activationStatus & botStateStatus on execution_switches, supports idempotent commit replay without downgrading activated sub-states & monotonic serverEpoch', async () => {
     let failBot = true;
-    const mockUpstream = await startMockSandboxUpstream({ failBotActivate: () => failBot });
+    let failSessionActivate = false;
+    const mockUpstream = await startMockSandboxUpstream({
+      failBotActivate: () => failBot,
+      failSessionActivate: () => failSessionActivate,
+    });
     const stateRef: { state: SandboxInstanceDescriptor['state'] } = { state: 'running' };
     try {
       await withTempCloudServer(
@@ -571,7 +624,37 @@ describe('Wisle-Cloud v2: capabilities, runtime/probe, sessions/ready & switch a
           expect(fetched1.json.data.switch.botStateStatus).toBe('pending');
           expect(fetched1.json.data.switch.serverEpoch).toBe(2);
 
-          // 3. Heal bot activation and idempotently replay commit -> persists activated/activated & same serverEpoch!
+          // Append a valid model/selection event on the bot session and verify GET /sessions/:sid/ready
+          // WITHOUT ?operationId= still catches the pending botStateStatus on the latest committed switch!
+          await apiJson(
+            server.baseUrl,
+            `/api/v1/spaces/${spaceId}/sessions/${rawSessionId}/events?includeManagedOwners=true`,
+            {
+              method: 'POST',
+              token,
+              body: {
+                type: 'model/selection',
+                data: { next: { provider: 'deepseek', model: 'deepseek-reasoner' } },
+              },
+            },
+          );
+          const pendingBotReady = await apiJson(
+            server.baseUrl,
+            `/api/v1/spaces/${spaceId}/sessions/${rawSessionId}/ready`,
+            { token },
+          );
+          expect(pendingBotReady.status).toBe(200);
+          expect(pendingBotReady.json.data.ready).toBe(false);
+          expect(pendingBotReady.json.data.botStateReady).toBe(false);
+          expect(pendingBotReady.json.data.reasonCode).toBe('BOT_STATE_PENDING');
+
+          // 3. Heal bot activation, while making session activate FAIL (simulating staging already promoted).
+          // Idempotent commit replay MUST preserve activationStatus='activated' (never re-call or downgrade!),
+          // retry ONLY bot state activation, and persist activated/activated with same serverEpoch!
+          const sessionActivateCountBeforeReplay = mockUpstream.calls.filter(
+            (c) => c === 'POST /_wisle/sessions/activate',
+          ).length;
+          failSessionActivate = true;
           failBot = false;
           const commitReplay = await apiJson(
             server.baseUrl,
@@ -586,6 +669,20 @@ describe('Wisle-Cloud v2: capabilities, runtime/probe, sessions/ready & switch a
           expect(commitReplay.json.data.switch.activationStatus).toBe('activated');
           expect(commitReplay.json.data.switch.botStateStatus).toBe('activated');
           expect(typeof commitReplay.json.data.switch.activatedAtMs).toBe('number');
+          const sessionActivateCountAfterReplay = mockUpstream.calls.filter(
+            (c) => c === 'POST /_wisle/sessions/activate',
+          ).length;
+          expect(sessionActivateCountAfterReplay).toBe(sessionActivateCountBeforeReplay);
+
+          // Now GET /sessions/:sid/ready (without operationId) reports ready: true!
+          const healedBotReady = await apiJson(
+            server.baseUrl,
+            `/api/v1/spaces/${spaceId}/sessions/${rawSessionId}/ready`,
+            { token },
+          );
+          expect(healedBotReady.status).toBe(200);
+          expect(healedBotReady.json.data.ready).toBe(true);
+          expect(healedBotReady.json.data.botStateReady).toBe(true);
 
           const fetched2 = await apiJson(
             server.baseUrl,

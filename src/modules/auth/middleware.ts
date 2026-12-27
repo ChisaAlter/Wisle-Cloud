@@ -48,6 +48,22 @@ export function extractBearerToken(header: string | undefined): string | null {
   return match?.[1]?.trim() || null;
 }
 
+export function extractSpaceIdFromRequestUrl(rawUrl: string): string | undefined {
+  try {
+    const parsed = new URL(rawUrl, 'http://localhost');
+    const pathMatch = /^(?:\/api\/v1)?\/spaces\/([^/]+)/.exec(parsed.pathname);
+    if (pathMatch?.[1]) {
+      const decoded = decodeURIComponent(pathMatch[1]).trim();
+      if (decoded) return decoded;
+    }
+    const querySpaceId = parsed.searchParams.get('spaceId')?.trim();
+    if (querySpaceId) return querySpaceId;
+  } catch {
+    // Ignore malformed URL
+  }
+  return undefined;
+}
+
 export function createRequireAuthMiddleware(
   authService: AuthService,
   opts?: { allowRunner?: boolean; identityService?: IdentityService },
@@ -83,11 +99,18 @@ export function createRequireAuthMiddleware(
       : undefined;
 
     const headerTenantId = c.req.header('x-wisle-tenant-id')?.trim();
-    if (headerTenantId && tenantId && headerTenantId !== tenantId) {
-      // Allow team space access only if the space actually belongs to headerTenantId AND actor is a member
-      const routeSpaceId = c.req.param('spaceId') || activeSpaceId;
-      const spaceTenantId = opts?.identityService?.resolveTenantIdForSpace(routeSpaceId);
-      if (!spaceTenantId || spaceTenantId !== headerTenantId) {
+    if (headerTenantId && opts?.identityService) {
+      const explicitSpaceId =
+        extractSpaceIdFromRequestUrl(c.req.url) ||
+        (verified.sessionKind !== 'runner' ? spaceOverride || undefined : undefined);
+
+      if (explicitSpaceId) {
+        // Strictly verify BOTH space membership AND space tenant ownership (eliminates spaceId<->tenantId oracle
+        // and allows legitimate team-space members passing team space's tenantId).
+        opts.identityService.resolveExecutionContext(verified.actorUserId, explicitSpaceId, {
+          expectedTenantId: headerTenantId,
+        });
+      } else if (tenantId && headerTenantId !== tenantId) {
         throw new AppError({
           code: 'RBAC_SPACE_ACCESS_DENIED',
           status: 403,

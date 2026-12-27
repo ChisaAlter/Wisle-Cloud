@@ -347,12 +347,14 @@ export class ExecutionSwitchService {
     actorUserId: string,
     spaceId: string,
     input: CreateSwitchInput,
+    opts?: { expectedTenantId?: string },
   ): { switch: ExecutionSwitchView; replayed: boolean } {
     assertSafeId(spaceId, 'spaceId');
     const operationId = assertSafeId(input.operationId, 'operationId');
     const resourceId = assertSafeId(input.resourceId, 'resourceId');
     const execCtx = this.identity.resolveExecutionContext(actorUserId, spaceId, {
       requireWrite: true,
+      expectedTenantId: opts?.expectedTenantId,
     });
 
     const sourceHost = normalizeHost(input.sourceHost);
@@ -467,10 +469,17 @@ export class ExecutionSwitchService {
     );
   }
 
-  getSwitch(actorUserId: string, spaceId: string, operationId: string): ExecutionSwitchView {
+  getSwitch(
+    actorUserId: string,
+    spaceId: string,
+    operationId: string,
+    opts?: { expectedTenantId?: string },
+  ): ExecutionSwitchView {
     assertSafeId(spaceId, 'spaceId');
     assertSafeId(operationId, 'operationId');
-    this.identity.resolveExecutionContext(actorUserId, spaceId);
+    this.identity.resolveExecutionContext(actorUserId, spaceId, {
+      expectedTenantId: opts?.expectedTenantId,
+    });
 
     const row = this.db
       .select()
@@ -500,10 +509,13 @@ export class ExecutionSwitchService {
       resourceKind?: SwitchResourceKind;
       resourceId?: string;
       pendingOnly?: boolean;
+      expectedTenantId?: string;
     } = {},
   ): ExecutionSwitchView[] {
     assertSafeId(spaceId, 'spaceId');
-    this.identity.resolveExecutionContext(actorUserId, spaceId);
+    this.identity.resolveExecutionContext(actorUserId, spaceId, {
+      expectedTenantId: filters.expectedTenantId,
+    });
 
     const conditions = [eq(executionSwitches.spaceId, spaceId)];
     if (filters.state) {
@@ -535,14 +547,16 @@ export class ExecutionSwitchService {
     spaceId: string,
     operationId: string,
     input: SealSwitchInput,
+    opts?: { expectedTenantId?: string },
   ): Promise<ExecutionSwitchView> {
     assertSafeId(spaceId, 'spaceId');
     assertSafeId(operationId, 'operationId');
     const execCtx = this.identity.resolveExecutionContext(actorUserId, spaceId, {
       requireWrite: true,
+      expectedTenantId: opts?.expectedTenantId,
     });
 
-    const current = this.getSwitch(actorUserId, spaceId, operationId);
+    const current = this.getSwitch(actorUserId, spaceId, operationId, opts);
     if (current.state === 'COMMITTED') {
       throw new AppError({
         code: 'SWITCH_ALREADY_COMMITTED',
@@ -700,14 +714,16 @@ export class ExecutionSwitchService {
     spaceId: string,
     operationId: string,
     input: PrepareSwitchInput,
+    opts?: { expectedTenantId?: string },
   ): Promise<ExecutionSwitchView> {
     assertSafeId(spaceId, 'spaceId');
     assertSafeId(operationId, 'operationId');
     const execCtx = this.identity.resolveExecutionContext(actorUserId, spaceId, {
       requireWrite: true,
+      expectedTenantId: opts?.expectedTenantId,
     });
 
-    const current = this.getSwitch(actorUserId, spaceId, operationId);
+    const current = this.getSwitch(actorUserId, spaceId, operationId, opts);
     if (current.state === 'COMMITTED') {
       throw new AppError({
         code: 'SWITCH_ALREADY_COMMITTED',
@@ -1393,6 +1409,7 @@ export class ExecutionSwitchService {
     actorUserId: string,
     spaceId: string,
     operationId: string,
+    opts?: { expectedTenantId?: string },
   ): Promise<CommitSwitchResult> {
     assertSafeId(spaceId, 'spaceId');
     assertSafeId(operationId, 'operationId');
@@ -1402,6 +1419,7 @@ export class ExecutionSwitchService {
         // Re-verify caller's Space write authorization inside the authoritative commit transaction.
         const execCtx = this.identity.resolveExecutionContext(actorUserId, spaceId, {
           requireWrite: true,
+          expectedTenantId: opts?.expectedTenantId,
         });
 
         const row = tx
@@ -1775,90 +1793,92 @@ export class ExecutionSwitchService {
     );
 
     // Post-commit target activation (never rolls back committed authoritative state).
-    const alreadyFullyActivatedOnReplay =
-      txOutcome.replayed &&
-      txOutcome.view.activationStatus === 'activated' &&
-      (txOutcome.view.botStateStatus === 'activated' ||
-        txOutcome.view.botStateStatus === 'not-required' ||
-        (txOutcome.view.resourceKind !== 'bot' && !txOutcome.botStateStaged));
+    // On idempotent commit replay, preserve any already-'activated' sub-state monotonically
+    // and only retry pending sub-state(s) so partial activation never downgrades.
+    const needsBotStateActivation =
+      txOutcome.view.resourceKind === 'bot' && txOutcome.botStateStaged;
+    const prevSessionActivated =
+      txOutcome.replayed && txOutcome.view.activationStatus === 'activated';
+    const prevBotActivated =
+      txOutcome.replayed && txOutcome.view.botStateStatus === 'activated';
 
     let activation: CommitSwitchResult['activation'] = {
       required: false,
       status: 'not-required',
     };
 
-    if (alreadyFullyActivatedOnReplay) {
-      activation = {
-        required: true,
-        status: 'activated',
-        ...(txOutcome.view.resourceKind === 'bot' && txOutcome.botStateStaged
-          ? { botStateStatus: 'activated' as const }
-          : {}),
-      };
-    } else if (
+    if (
       txOutcome.targetHost.kind === 'cloud-sandbox' &&
       txOutcome.receipt &&
       txOutcome.view.rootDigest
     ) {
       activation = {
         required: true,
-        status: 'pending',
-        ...(txOutcome.view.resourceKind === 'bot' && txOutcome.botStateStaged
-          ? { botStateStatus: 'pending' as const }
+        status: prevSessionActivated ? 'activated' : 'pending',
+        ...(needsBotStateActivation
+          ? { botStateStatus: (prevBotActivated ? 'activated' : 'pending') as 'activated' | 'pending' }
           : {}),
       };
-      const runtimeStatus = this.runtimeService.getRuntimeStatus(actorUserId, spaceId);
-      if (runtimeStatus.state === 'running' && runtimeStatus.upstreamBaseUrl) {
-        const internalToken = deriveSandboxInternalToken(this.config, spaceId);
-        try {
-          await activateStagedSessionInSandbox({
-            upstreamBaseUrl: runtimeStatus.upstreamBaseUrl,
-            spaceId,
-            internalToken,
-            operationId,
-            rootDigest: txOutcome.view.rootDigest,
-            leaseEpoch: txOutcome.nextEpoch,
-            targetInstanceId: txOutcome.receipt.targetInstanceId,
-            fetchImpl: this.fetchImpl,
-          });
-          markSessionMaterializedOnUpstream(
-            spaceId,
-            runtimeStatus.upstreamBaseUrl,
-            txOutcome.receipt.rawSessionId,
-          );
-          this.runtimeService.touchRuntime(spaceId);
-          activation = { ...activation, required: true, status: 'activated' };
-        } catch (err) {
-          activation = {
-            ...activation,
-            required: true,
-            status: 'pending',
-            error: err instanceof Error ? err.message : String(err),
-          };
-        }
 
-        if (txOutcome.view.resourceKind === 'bot' && txOutcome.botStateStaged) {
-          try {
-            await activateBotStateInSandbox({
-              upstreamBaseUrl: runtimeStatus.upstreamBaseUrl,
-              spaceId,
-              internalToken,
-              operationId,
-              botId: txOutcome.view.resourceId,
-              rootDigest: txOutcome.view.rootDigest,
-              leaseEpoch: txOutcome.nextEpoch,
-              fetchImpl: this.fetchImpl,
-            });
-            activation = {
-              ...activation,
-              botStateStatus: 'activated',
-            };
-          } catch (err) {
-            activation = {
-              ...activation,
-              botStateStatus: 'pending',
-              botStateError: err instanceof Error ? err.message : String(err),
-            };
+      const needsSessionRetry = !prevSessionActivated;
+      const needsBotRetry = needsBotStateActivation && !prevBotActivated;
+
+      if (needsSessionRetry || needsBotRetry) {
+        const runtimeStatus = this.runtimeService.getRuntimeStatus(actorUserId, spaceId);
+        if (runtimeStatus.state === 'running' && runtimeStatus.upstreamBaseUrl) {
+          const internalToken = deriveSandboxInternalToken(this.config, spaceId);
+          if (needsSessionRetry) {
+            try {
+              await activateStagedSessionInSandbox({
+                upstreamBaseUrl: runtimeStatus.upstreamBaseUrl,
+                spaceId,
+                internalToken,
+                operationId,
+                rootDigest: txOutcome.view.rootDigest,
+                leaseEpoch: txOutcome.nextEpoch,
+                targetInstanceId: txOutcome.receipt.targetInstanceId,
+                fetchImpl: this.fetchImpl,
+              });
+              markSessionMaterializedOnUpstream(
+                spaceId,
+                runtimeStatus.upstreamBaseUrl,
+                txOutcome.receipt.rawSessionId,
+              );
+              this.runtimeService.touchRuntime(spaceId);
+              activation = { ...activation, required: true, status: 'activated' };
+            } catch (err) {
+              activation = {
+                ...activation,
+                required: true,
+                status: 'pending',
+                error: err instanceof Error ? err.message : String(err),
+              };
+            }
+          }
+
+          if (needsBotRetry) {
+            try {
+              await activateBotStateInSandbox({
+                upstreamBaseUrl: runtimeStatus.upstreamBaseUrl,
+                spaceId,
+                internalToken,
+                operationId,
+                botId: txOutcome.view.resourceId,
+                rootDigest: txOutcome.view.rootDigest,
+                leaseEpoch: txOutcome.nextEpoch,
+                fetchImpl: this.fetchImpl,
+              });
+              activation = {
+                ...activation,
+                botStateStatus: 'activated',
+              };
+            } catch (err) {
+              activation = {
+                ...activation,
+                botStateStatus: 'pending',
+                botStateError: err instanceof Error ? err.message : String(err),
+              };
+            }
           }
         }
       }
@@ -1938,6 +1958,7 @@ export class ExecutionSwitchService {
     spaceId: string,
     operationId: string,
     input: AbortSwitchInput = {},
+    opts?: { expectedTenantId?: string },
   ): Promise<{ switch: ExecutionSwitchView; discardedStaging: boolean }> {
     assertSafeId(spaceId, 'spaceId');
     assertSafeId(operationId, 'operationId');
@@ -1946,6 +1967,7 @@ export class ExecutionSwitchService {
       (tx) => {
         this.identity.resolveExecutionContext(actorUserId, spaceId, {
           requireWrite: true,
+          expectedTenantId: opts?.expectedTenantId,
         });
 
         const row = tx
