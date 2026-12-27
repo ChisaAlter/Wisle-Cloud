@@ -2,7 +2,19 @@ import { Hono, type Context, type MiddlewareHandler } from 'hono';
 import { z } from 'zod';
 import type { WisleCloudConfig } from '../../config.js';
 import { AppError } from '../../shared/errors.js';
-import { okJson, parseJsonBody, type AppEnv, type AuthProvenance } from '../../shared/http.js';
+import {
+  applyRetryAfterHeader,
+  okJson,
+  parseJsonBody,
+  type AppEnv,
+  type AuthProvenance,
+} from '../../shared/http.js';
+import {
+  createRateLimitError,
+  RATE_LIMIT_RULES,
+  resolveClientSource,
+  type FixedWindowRateLimiter,
+} from '../../shared/rate-limit.js';
 import { isRunnerSessionId } from '../admin/auth.js';
 import {
   resolveExternalRequestOrigin,
@@ -300,6 +312,7 @@ export function createFederationWellKnownRoutes(
   authService: AuthService,
   config: WisleCloudConfig,
   externalOAuthService?: ExternalOAuthService,
+  options?: { rateLimiter?: FixedWindowRateLimiter },
 ): Hono<AppEnv> {
   const router = new Hono<AppEnv>();
   const passwordEnabled = config.authMethods.includes('password');
@@ -450,14 +463,23 @@ export function createFederationWellKnownRoutes(
             message: 'Username/email and password are required',
           });
         }
-        const authed = await authService.authenticatePassword(usernameOrEmail, password);
+        const authed = await authService.authenticatePassword(
+          usernameOrEmail,
+          password,
+          resolveClientSource(c, config, options?.rateLimiter),
+        );
         userId = authed.userId;
         authProvenance = PASSWORD_PROVENANCE;
       }
       issued = federation.issueOidcAuthorizationCode(validated, userId, authProvenance);
     } catch (err) {
-      if (!isJson && err instanceof AppError && (err.status === 401 || err.status === 403)) {
+      if (
+        !isJson &&
+        err instanceof AppError &&
+        (err.status === 401 || err.status === 403 || err.status === 429)
+      ) {
         setSecurityHeaders(c);
+        applyRetryAfterHeader(c, err);
         return c.html(
           renderOidcAuthorizeHtml({
             displayName: config.displayName,
@@ -466,7 +488,7 @@ export function createFederationWellKnownRoutes(
             passwordEnabled,
             errorMessage: err.message,
           }),
-          err.status as 401 | 403,
+          err.status as 401 | 403 | 429,
         );
       }
       throw err;
@@ -480,6 +502,19 @@ export function createFederationWellKnownRoutes(
   });
 
   router.post('/oidc/token', async (c) => {
+    const clientSource = resolveClientSource(c, config, options?.rateLimiter);
+    if (clientSource.kind === 'ip' && options?.rateLimiter) {
+      const sourceCheck = options.rateLimiter.consume({
+        key: `oidc_token:src:${clientSource.key}`,
+        limit: RATE_LIMIT_RULES.oidcTokenSource.limit,
+        windowMs: RATE_LIMIT_RULES.oidcTokenSource.windowMs,
+        scope: 'oidc_token',
+      });
+      if (!sourceCheck.allowed) {
+        throw createRateLimitError(sourceCheck.retryAfterSec, sourceCheck.scope);
+      }
+    }
+
     const issuer = resolveOrigin(c, config);
     const { data } = await parseFormOrJsonBody(c);
     const basic = parseBasicClientCredentials(c.req.header('authorization'));

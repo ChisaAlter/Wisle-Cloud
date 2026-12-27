@@ -66,6 +66,45 @@ const PROVIDER_ENV_REFS: Readonly<Record<string, readonly string[]>> = {
   ark: ['ARK_API_KEY', 'VOLCENGINE_API_KEY'],
 };
 
+const MODEL_ENV_REF_TO_PROVIDERS: ReadonlyMap<string, ReadonlySet<string>> = (() => {
+  const map = new Map<string, Set<string>>();
+  for (const [provider, refs] of Object.entries(PROVIDER_ENV_REFS)) {
+    const norm = provider.trim().toLowerCase();
+    for (const ref of refs) {
+      let group = map.get(ref);
+      if (!group) {
+        group = new Set<string>();
+        map.set(ref, group);
+      }
+      group.add(norm);
+    }
+  }
+  return map;
+})();
+
+function getModelEnvRefProviderGroup(ref: string): ReadonlySet<string> | null {
+  return MODEL_ENV_REF_TO_PROVIDERS.get(ref) ?? null;
+}
+
+function getProviderAliasGroup(provider: string): ReadonlySet<string> {
+  const norm = provider.trim().toLowerCase();
+  const group = new Set<string>();
+  if (!norm) return group;
+  group.add(norm);
+  const refs = PROVIDER_ENV_REFS[norm];
+  if (refs) {
+    for (const ref of refs) {
+      const siblings = MODEL_ENV_REF_TO_PROVIDERS.get(ref);
+      if (siblings) {
+        for (const sibling of siblings) {
+          group.add(sibling);
+        }
+      }
+    }
+  }
+  return group;
+}
+
 function providerMatchesEnvRef(provider: string, ref: string): boolean {
   const norm = provider.trim().toLowerCase();
   if (!norm) return false;
@@ -1529,21 +1568,11 @@ export class CredentialsService {
     };
   }
 
-  private listOrderedActiveRows(actorUserId: string, spaceId: string) {
-    this.identity.resolveExecutionContext(actorUserId, spaceId);
-    const personalRows = this.db
-      .select()
-      .from(credentials)
-      .where(
-        and(
-          eq(credentials.scope, 'personal'),
-          eq(credentials.ownerUserId, actorUserId),
-          eq(credentials.status, 'active'),
-        ),
-      )
-      .orderBy(desc(credentials.updatedAtMs))
-      .all();
-
+  private listOrderedActiveRows(actorUserId: string, spaceId: string): {
+    isTeamSpace: boolean;
+    rows: Array<typeof credentials.$inferSelect>;
+  } {
+    const execCtx = this.identity.resolveExecutionContext(actorUserId, spaceId);
     const spaceRows = this.db
       .select()
       .from(credentials)
@@ -1557,7 +1586,75 @@ export class CredentialsService {
       .orderBy(desc(credentials.updatedAtMs))
       .all();
 
-    return [...personalRows, ...spaceRows];
+    if (execCtx.space.kind === 'team') {
+      return { isTeamSpace: true, rows: spaceRows };
+    }
+
+    const personalRows = this.db
+      .select()
+      .from(credentials)
+      .where(
+        and(
+          eq(credentials.scope, 'personal'),
+          eq(credentials.ownerUserId, actorUserId),
+          eq(credentials.status, 'active'),
+        ),
+      )
+      .orderBy(desc(credentials.updatedAtMs))
+      .all();
+
+    return { isTeamSpace: false, rows: [...personalRows, ...spaceRows] };
+  }
+
+  private resolveTeamSpaceMissReason(
+    spaceId: string,
+    providerGroup: ReadonlySet<string>,
+  ): { code: 'CREDENTIAL_REAUTH_REQUIRED' | 'SPACE_CREDENTIAL_NOT_CONFIGURED'; message: string } | undefined {
+    const allSpaceRows = this.db
+      .select()
+      .from(credentials)
+      .where(and(eq(credentials.scope, 'space'), eq(credentials.spaceId, spaceId)))
+      .all();
+
+    const groupEnvRefs = new Set<string>();
+    for (const provider of providerGroup) {
+      const refs = PROVIDER_ENV_REFS[provider];
+      if (refs) {
+        for (const ref of refs) {
+          groupEnvRefs.add(ref);
+        }
+      }
+    }
+
+    const matchedRows = allSpaceRows.filter((row) => {
+      const normProvider = row.provider.trim().toLowerCase();
+      if (providerGroup.has(normProvider)) {
+        return true;
+      }
+      if (groupEnvRefs.size > 0) {
+        const storedKeys = parseStoredEnvKeys(row.envKeysJson);
+        if (storedKeys.some((k) => groupEnvRefs.has(k))) {
+          return true;
+        }
+      }
+      return false;
+    });
+
+    if (matchedRows.some((row) => row.status === 'active')) {
+      return undefined;
+    }
+    if (matchedRows.some((row) => row.status === 'reauth_required')) {
+      return {
+        code: 'CREDENTIAL_REAUTH_REQUIRED',
+        message:
+          'The space credential for this provider needs to be reconnected. Ask a space admin to re-authorize it.',
+      };
+    }
+    return {
+      code: 'SPACE_CREDENTIAL_NOT_CONFIGURED',
+      message:
+        'This team space has no key for this provider. Ask a space admin to add a space credential.',
+    };
   }
 
   private decryptApiKeyRow(actorUserId: string, row: typeof credentials.$inferSelect): ApiKeySecretPayload {
@@ -1583,7 +1680,7 @@ export class CredentialsService {
     spaceId: string,
     req: { action: string; ref?: string; key?: string },
   ): Promise<Record<string, unknown>> {
-    const orderedRows = this.listOrderedActiveRows(actorUserId, spaceId);
+    const { isTeamSpace, rows: orderedRows } = this.listOrderedActiveRows(actorUserId, spaceId);
 
     switch (req.action) {
       case 'resolve-ref': {
@@ -1603,6 +1700,13 @@ export class CredentialsService {
             return { ok: true, hit: true, value: secret.apiKey, source: 'cloud-sync' };
           }
         }
+        if (isTeamSpace) {
+          const providerGroup = getModelEnvRefProviderGroup(ref);
+          if (providerGroup) {
+            const reason = this.resolveTeamSpaceMissReason(spaceId, providerGroup);
+            return { ok: true, hit: false, localFallback: false, ...(reason ? { reason } : {}) };
+          }
+        }
         return { ok: true, hit: false };
       }
 
@@ -1618,6 +1722,9 @@ export class CredentialsService {
               providerMatchesEnvRef(row.provider, ref)),
         );
         if (!matched) {
+          if (isTeamSpace && getModelEnvRefProviderGroup(ref)) {
+            return { ok: true, hit: false, localFallback: false };
+          }
           return { ok: true, hit: false };
         }
         return {
@@ -1686,6 +1793,11 @@ export class CredentialsService {
             }
           }
         }
+        if (isTeamSpace && parsed.scope === 'llm-pi-ai') {
+          const providerGroup = getProviderAliasGroup(parsed.id);
+          const reason = this.resolveTeamSpaceMissReason(spaceId, providerGroup);
+          return { ok: true, hit: false, localFallback: false, ...(reason ? { reason } : {}) };
+        }
         return { ok: true, hit: false };
       }
 
@@ -1704,7 +1816,12 @@ export class CredentialsService {
             source: 'cloud-sync',
           });
         }
-        return { ok: true, hit: records.length > 0, records };
+        return {
+          ok: true,
+          hit: records.length > 0,
+          records,
+          ...(isTeamSpace ? { localFallback: false } : {}),
+        };
       }
 
       default:

@@ -66,7 +66,7 @@ export function extractSpaceIdFromRequestUrl(rawUrl: string): string | undefined
 
 export function createRequireAuthMiddleware(
   authService: AuthService,
-  opts?: { allowRunner?: boolean; identityService?: IdentityService },
+  opts?: { allowRunner?: boolean; requireRunnerOnly?: boolean; identityService?: IdentityService },
 ): MiddlewareHandler<AppEnv> {
   return async (c, next) => {
     assertNoTokenInQuery(c.req.url);
@@ -87,6 +87,7 @@ export function createRequireAuthMiddleware(
     }
     const verified = await authService.verifyBearerToken(token, {
       allowRunner: opts?.allowRunner,
+      requireRunnerOnly: opts?.requireRunnerOnly,
     });
     const spaceOverride = c.req.header('x-wisle-space-id')?.trim();
     const activeSpaceId =

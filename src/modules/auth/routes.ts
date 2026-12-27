@@ -7,12 +7,19 @@ import { z } from 'zod';
 import type { WisleCloudConfig } from '../../config.js';
 import { AppError } from '../../shared/errors.js';
 import {
+  applyRetryAfterHeader,
   okJson,
   parseJsonBody,
   readBodyWithLimit,
   type AppEnv,
   type AuthProvenance,
 } from '../../shared/http.js';
+import {
+  createRateLimitError,
+  RATE_LIMIT_RULES,
+  resolveClientSource,
+  type FixedWindowRateLimiter,
+} from '../../shared/rate-limit.js';
 import { isAllowlistedAdminSession, isRunnerSessionId } from '../admin/auth.js';
 import { IdentityService, toUserSummary, type UserSummary } from '../identity/service.js';
 import {
@@ -374,6 +381,7 @@ function mountPkceAuthorizePageRoutes(
   actionPath: string,
   externalOAuthService?: ExternalOAuthService,
   config?: WisleCloudConfig,
+  rateLimiter?: FixedWindowRateLimiter,
 ): void {
   router.get(basePath, (c) => {
     const origin = resolveRequestOrigin(c, config);
@@ -443,16 +451,25 @@ function mountPkceAuthorizePageRoutes(
             message: 'Username/email and password are required',
           });
         }
-        const authed = await authService.authenticatePassword(usernameOrEmail, password);
+        const authed = await authService.authenticatePassword(
+          usernameOrEmail,
+          password,
+          resolveClientSource(c, config, rateLimiter),
+        );
         userId = authed.userId;
         spaceId = authed.spaceId;
         authProvenance = PASSWORD_PROVENANCE;
       }
     } catch (err) {
-      if (!isJson && err instanceof AppError && (err.status === 401 || err.status === 403)) {
+      if (
+        !isJson &&
+        err instanceof AppError &&
+        (err.status === 401 || err.status === 403 || err.status === 429)
+      ) {
         const serverInfo = authService.getServerInfo();
         const providers = externalOAuthService?.listProviders() ?? [];
         setAuthorizeSecurityHeaders(c);
+        applyRetryAfterHeader(c, err);
         return c.html(
           renderAuthorizeHtml({
             displayName: serverInfo.displayName,
@@ -462,7 +479,7 @@ function mountPkceAuthorizePageRoutes(
             ...validated,
             errorMessage: err.message,
           }),
-          err.status as 401 | 403,
+          err.status as 401 | 403 | 429,
         );
       }
       throw err;
@@ -493,6 +510,7 @@ export function createBrowserAuthRoutes(
   authService: AuthService,
   externalOAuthService?: ExternalOAuthService,
   config?: WisleCloudConfig,
+  options?: { rateLimiter?: FixedWindowRateLimiter },
 ): Hono<AppEnv> {
   const router = new Hono<AppEnv>();
   mountPkceAuthorizePageRoutes(
@@ -502,12 +520,14 @@ export function createBrowserAuthRoutes(
     '/auth/authorize',
     externalOAuthService,
     config,
+    options?.rateLimiter,
   );
   return router;
 }
 
 export interface AuthRouteHooks {
   onUserProfileUpdated?: (user: UserSummary) => void;
+  rateLimiter?: FixedWindowRateLimiter;
 }
 
 export function createAuthRoutes(
@@ -530,13 +550,19 @@ export function createAuthRoutes(
 
   router.post('/auth/register', async (c) => {
     const body = await parseJsonBody(c, RegisterSchema);
-    const result = await authService.registerWithPassword(body);
+    const result = await authService.registerWithPassword(
+      body,
+      resolveClientSource(c, config, hooks?.rateLimiter),
+    );
     return okJson(c, result, 201);
   });
 
   router.post('/auth/login', async (c) => {
     const body = await parseJsonBody(c, LoginSchema);
-    const result = await authService.loginWithPassword(body);
+    const result = await authService.loginWithPassword(
+      body,
+      resolveClientSource(c, config, hooks?.rateLimiter),
+    );
     return okJson(c, result);
   });
 
@@ -547,6 +573,7 @@ export function createAuthRoutes(
     '/api/v1/auth/authorize',
     externalOAuthService,
     config,
+    hooks?.rateLimiter,
   );
 
   router.get('/auth/external/:provider/start', async (c) => {
@@ -671,7 +698,11 @@ export function createAuthRoutes(
       spaceId = verified.activeSpaceId;
       authProvenance = verified.authProvenance;
     } else if (body.usernameOrEmail && body.password) {
-      const authed = await authService.authenticatePassword(body.usernameOrEmail, body.password);
+      const authed = await authService.authenticatePassword(
+        body.usernameOrEmail,
+        body.password,
+        resolveClientSource(c, config, hooks?.rateLimiter),
+      );
       userId = authed.userId;
       spaceId = authed.spaceId;
       authProvenance = PASSWORD_PROVENANCE;
@@ -700,6 +731,19 @@ export function createAuthRoutes(
   });
 
   router.post('/auth/oauth/token', async (c) => {
+    const clientSource = resolveClientSource(c, config, hooks?.rateLimiter);
+    if (clientSource.kind === 'ip' && hooks?.rateLimiter) {
+      const sourceCheck = hooks.rateLimiter.consume({
+        key: `oauth_token:src:${clientSource.key}`,
+        limit: RATE_LIMIT_RULES.oauthTokenSource.limit,
+        windowMs: RATE_LIMIT_RULES.oauthTokenSource.windowMs,
+        scope: 'oauth_token',
+      });
+      if (!sourceCheck.allowed) {
+        throw createRateLimitError(sourceCheck.retryAfterSec, sourceCheck.scope);
+      }
+    }
+
     const origin = resolveRequestOrigin(c, config);
     const { data } = await parseFormOrJsonBody(c);
     const normalized = {
@@ -717,6 +761,20 @@ export function createAuthRoutes(
         allowedOrigin: origin,
       });
       return okJson(c, tokens);
+    }
+    if (hooks?.rateLimiter) {
+      const familyId = authService.findRefreshSessionFamilyId(body.refreshToken);
+      if (familyId) {
+        const refreshCheck = hooks.rateLimiter.consume({
+          key: `oauth_refresh:fam:${familyId}`,
+          limit: RATE_LIMIT_RULES.oauthTokenRefreshSession.limit,
+          windowMs: RATE_LIMIT_RULES.oauthTokenRefreshSession.windowMs,
+          scope: 'oauth_refresh',
+        });
+        if (!refreshCheck.allowed) {
+          throw createRateLimitError(refreshCheck.retryAfterSec, refreshCheck.scope);
+        }
+      }
     }
     const idempotencyKey =
       c.req.header('idempotency-key') ??

@@ -795,7 +795,10 @@ describe('Real Sandbox Plugin Switch Endpoints, Auth Hardening, Driver & Volume 
         async mintToken() {
           return { token: 'minted_ctrl_tok_1', sessionId: 'rses_1' };
         },
-        revokeToken() {},
+        isTokenUsable() {
+          return true;
+        },
+        revokeSpaceTokens() {},
       },
     });
 

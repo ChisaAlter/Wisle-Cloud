@@ -95,6 +95,10 @@ import { ExecutionSwitchService } from './modules/switches/service.js';
 import { AppError } from './shared/errors.js';
 import { errorJson, getRequestId, okJson, type AppEnv } from './shared/http.js';
 import type { OutboundHttpPolicy } from './shared/outbound-http.js';
+import {
+  FixedWindowRateLimiter,
+  warnIfProxyTrustMisconfiguredOnStartup,
+} from './shared/rate-limit.js';
 
 export interface CreateAppOptions {
   config?: ConfigOverrides;
@@ -151,6 +155,7 @@ export interface WisleCloudAppContext {
     siteConfig: SiteConfigService;
     adminQueries: AdminQueryService;
     federation: FederationService;
+    rateLimiter: FixedWindowRateLimiter;
   };
   attachWebSockets(server: HttpServer): { close(): Promise<void> };
   close(): Promise<void>;
@@ -183,8 +188,17 @@ export function createWisleCloudApp(options: CreateAppOptions = {}): WisleCloudA
   const serviceDb: SqliteDb =
     dbHandle.dialect === 'sqlite' ? dbHandle.db : createPgLegacyServiceProxy();
 
+  const rateLimiter = new FixedWindowRateLimiter({
+    enabled: config.rateLimitEnabled,
+    maxEntries: config.rateLimitMaxEntries,
+    now: options.now,
+  });
+  warnIfProxyTrustMisconfiguredOnStartup(config);
+
   const identity = new IdentityService(serviceDb);
-  const auth = new AuthService(config, serviceDb, identity, options.githubExchanger);
+  const auth = new AuthService(config, serviceDb, identity, options.githubExchanger, {
+    rateLimiter,
+  });
   const dataPlaneTokens = new DataPlaneTokenService(config, serviceDb, identity, {
     now: options.now,
   });
@@ -248,15 +262,25 @@ export function createWisleCloudApp(options: CreateAppOptions = {}): WisleCloudA
     (options.dockerDriverOptions?.healthProbe && !options.dockerDriverOptions?.fetchImpl
       ? undefined
       : {
-          mintToken: async (input: { actorUserId: string; spaceId: string; runnerId: string }) => {
+          mintToken: async (input: {
+            executionOwnerId: string;
+            spaceId: string;
+            runnerId: string;
+          }) => {
             const issued = await auth.mintRunnerAccessToken({
-              userId: input.actorUserId,
+              userId: input.executionOwnerId,
               spaceId: input.spaceId,
             });
             return { token: issued.token, sessionId: issued.sessionId };
           },
-          revokeToken: (sessionId: string) => {
-            auth.revokeRunnerSession(sessionId);
+          isTokenUsable: (input: {
+            sessionId: string;
+            executionOwnerId: string;
+            spaceId: string;
+            minRemainingMs: number;
+          }) => auth.isRunnerSessionUsable(input),
+          revokeSpaceTokens: (spaceId: string, keepSessionId?: string) => {
+            auth.revokeSpaceRunnerSessions(spaceId, keepSessionId);
           },
         });
   const runtime = new SpaceRuntimeService(
@@ -359,6 +383,7 @@ export function createWisleCloudApp(options: CreateAppOptions = {}): WisleCloudA
     config,
     authService: auth,
     identityService: identity,
+    rateLimiter,
   });
   const { handleReadyz, handleMetrics } = createObservabilityHandlers({
     config,
@@ -471,7 +496,7 @@ export function createWisleCloudApp(options: CreateAppOptions = {}): WisleCloudA
 
   const requireAuth = createRequireAuthMiddleware(auth, { identityService: identity });
   const requireRunnerAuth = createRequireAuthMiddleware(auth, {
-    allowRunner: true,
+    requireRunnerOnly: true,
     identityService: identity,
   });
   const app = new Hono<AppEnv>();
@@ -514,7 +539,7 @@ export function createWisleCloudApp(options: CreateAppOptions = {}): WisleCloudA
   app.get('/metrics', handleMetrics);
 
   // Built-in self-hosted OAuth2 PKCE authorize page + Space HTTP reverse proxy + optional Mobile SPA
-  app.route('/', createBrowserAuthRoutes(auth, externalOAuth, config));
+  app.route('/', createBrowserAuthRoutes(auth, externalOAuth, config, { rateLimiter }));
   if (config.mobileWebDistDir && existsSync(config.mobileWebDistDir)) {
     app.route('/', createMobileStaticRoutes(config.mobileWebDistDir));
   }
@@ -572,6 +597,7 @@ export function createWisleCloudApp(options: CreateAppOptions = {}): WisleCloudA
     '/',
     createAuthRoutes(auth, identity, requireAuth, externalOAuth, config, {
       onUserProfileUpdated: broadcastUserProfileUpdated,
+      rateLimiter,
     }),
   );
   v1.route('/site', createPublicSiteRoutes(siteConfig));
@@ -590,6 +616,7 @@ export function createWisleCloudApp(options: CreateAppOptions = {}): WisleCloudA
       authService: auth,
       identityService: identity,
       requireAdmin,
+      rateLimiter,
       onAdminAuditInTx: (tx, entry) => {
         adminAudit.recordInTx(tx, entry);
       },
@@ -700,7 +727,10 @@ export function createWisleCloudApp(options: CreateAppOptions = {}): WisleCloudA
   );
 
   app.route('/api/v1', v1);
-  app.route('/', createFederationWellKnownRoutes(federation, auth, config, externalOAuth));
+  app.route(
+    '/',
+    createFederationWellKnownRoutes(federation, auth, config, externalOAuth, { rateLimiter }),
+  );
   if (config.siteDir && existsSync(config.siteDir)) {
     app.route('/', createSiteStaticRoutes(config.siteDir));
   } else {
@@ -881,6 +911,7 @@ export function createWisleCloudApp(options: CreateAppOptions = {}): WisleCloudA
       siteConfig,
       adminQueries,
       federation,
+      rateLimiter,
     },
     attachWebSockets,
     async close() {

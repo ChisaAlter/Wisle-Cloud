@@ -25,17 +25,16 @@ export function createRunnerCredentialRoutes(
   router.post('/desktop/cloud-credentials', async (c) => {
     const auth = c.get('auth');
     const body = await parseJsonBody(c, RunnerCloudCredentialRequestSchema);
-    if (auth.sessionKind === 'runner' && body.spaceId && body.spaceId !== auth.activeSpaceId) {
+    if (body.spaceId && body.spaceId !== auth.activeSpaceId) {
       throw new AppError({
         code: 'RBAC_SPACE_ACCESS_DENIED',
         status: 403,
         message: 'Runner control token is scoped to its bound space',
       });
     }
-    const targetSpaceId = body.spaceId ?? auth.activeSpaceId;
     const outcome = await credentialsService.handleRunnerCredentialRequest(
       auth.actorUserId,
-      targetSpaceId,
+      auth.activeSpaceId,
       {
         action: body.action,
         ref: body.ref,

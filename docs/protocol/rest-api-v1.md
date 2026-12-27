@@ -75,7 +75,7 @@ X-Wisle-Space-Id: <space_id>   # 可选；省略时默认取 JWT 中 activeSpace
 | `SUBSCRIPTION_REQUIRED` | `402` | `false` | 当前订阅方案（如 Free）不包含云端沙箱、Handoff 或 Bundle 同步权益，需升级至 Pro/Max |
 | `PLAN_LIMIT_EXCEEDED` | `403` | `false` | 超出当前订阅方案的并发沙箱数、机器规格、Bundle 存储容量或凭据同步数量上限 |
 | `GITHUB_APP_NOT_INSTALLED` | `412` | `false` | 目标仓库未安装或未授权 Wisle GitHub App |
-| `RATE_LIMITED` | `429` | `true` | 触发限流，需按 `Retry-After` 重试 |
+| `RATE_LIMITED` | `429` | `true` | 触发限流或并发保护，需按 `Retry-After` 响应头（正整数秒）重试；`details` 包含 `retryAfterSec` 与 `scope`（覆盖账密登录/授权、注册、修改密码、`/api/v1/auth/oauth/token`、`/oidc/token`、管理员认证失败、`/api/v1/billing/redeem` 及密码哈希队列上限） |
 | `INTERNAL_ERROR` | `500` | `true` | 未预期内部错误（绝不向响应体泄露密钥或堆栈） |
 
 ---
@@ -336,6 +336,18 @@ X-Wisle-Space-Id: <space_id>   # 可选；省略时默认取 JWT 中 activeSpace
   - 生成高熵 `state` 与 PKCE `S256` `code_verifier`（以 AES-256-GCM 加密暂存于 `mcp_oauth_states`，10 分钟 TTL），返回上游 `authorizeUrl` 与云端 `redirectUri`（`<origin>/api/v1/mcp-oauth/callback`）。
 - **`GET /api/v1/mcp-oauth/callback`**（浏览器回调端点，不依赖 JWT）
   - 原子校验并一次性消费 `state` 防 CSRF 与重放，解密 `code_verifier` 向 MCP 上游换取 OAuth Token，随后以 AES-256-GCM 存入凭据保险箱（`authKind: "oauth"`）并支持经 `POST /api/v1/credentials/:id/access-token` 单点刷新；响应绝不回传明文令牌。
+
+### 5.5 沙箱凭据接口：`POST /api/v1/runner/desktop/cloud-credentials`
+
+供云端沙箱内的 `cloud-credential-decorator` 查询 Mode A 云端凭据（动作：`resolve-ref`、`describe-ref`、`read-record`、`list-records`）：
+
+- **鉴权约束**：仅接受沙箱控制令牌（`rses_` 会话），普通用户登录 JWT 返回 `403 AUTH_FORBIDDEN`（`details.reason = "runner_session_required"`）。请求始终绑定令牌所属 `activeSpaceId`；若请求体传入 `spaceId` 且与绑定空间不一致，返回 `403 RBAC_SPACE_ACCESS_DENIED`。
+- **空间凭据范围**：
+  - 个人空间（`kind: "personal"`）：保持个人凭据优先、空间凭据其次的顺序，响应字段不变。
+  - 团队空间（`kind: "team"`）：只读取当前空间的有效空间凭据，不读取任何成员或所有者的个人凭据。
+- **团队空间新增响应字段**（保持 HTTP `200` 与 `{ "ok": true, "hit": false }`，个人空间不附加）：
+  - `localFallback: false`：指示沙箱不再回退至本地卷保存的模型密钥。适用于团队空间中 `resolve-ref` / `describe-ref`（匹配内置模型环境变量名时未命中）、`read-record`（`llm-pi-ai/<provider>` 未命中）以及 `list-records`（命中与否均返回）。非模型凭据（如 `GITHUB_TOKEN`、`mcp/*`）不附加。
+  - `reason: { "code": "SPACE_CREDENTIAL_NOT_CONFIGURED" | "CREDENTIAL_REAUTH_REQUIRED", "message": "..." }`：仅在团队空间的 `resolve-ref`（内置模型环境变量名）与 `read-record`（`llm-pi-ai/<provider>`）未命中、且同别名组不存在有效空间凭据时返回。
 
 ---
 

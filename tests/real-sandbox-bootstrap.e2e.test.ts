@@ -100,12 +100,13 @@ describe('Runner Control Credentials, Sandbox Bootstrap, Real dsh Bridge & Mobil
         });
         await apiJson(server.baseUrl, '/api/v1/credentials', {
           method: 'POST',
-          token: memberToken,
+          token: ownerToken,
           body: {
-            scope: 'personal',
+            scope: 'space',
+            spaceId,
             provider: 'anthropic',
             authKind: 'oauth',
-            label: 'Member Claude OAuth',
+            label: 'Space Claude OAuth',
             secret: {
               accessToken: 'expiring_access',
               refreshToken: 'top_secret_refresh_token_never_leak',
@@ -122,7 +123,7 @@ describe('Runner Control Credentials, Sandbox Bootstrap, Real dsh Bridge & Mobil
         });
         expect(minted.token).toBeTruthy();
 
-        // 1. resolve-ref picks personal > space priority
+        // 1. resolve-ref in team space picks space key only (ignores member personal key)
         const resolvedDeepseek = await fetch(`${server.baseUrl}/api/v1/runner/desktop/cloud-credentials`, {
           method: 'POST',
           headers: {
@@ -136,7 +137,7 @@ describe('Runner Control Credentials, Sandbox Bootstrap, Real dsh Bridge & Mobil
         expect(resolvedJson).toEqual({
           ok: true,
           hit: true,
-          value: 'sk-member-personal-deepseek-2222',
+          value: 'sk-space-deepseek-shared-1111',
           source: 'cloud-sync',
         });
 
@@ -154,6 +155,7 @@ describe('Runner Control Credentials, Sandbox Bootstrap, Real dsh Bridge & Mobil
         expect(describedJson.hit).toBe(true);
         expect(describedJson.configured).toBe(true);
         expect(describedJson.writable).toBe(false);
+        expect(JSON.stringify(describedJson)).not.toContain('sk-space-deepseek-shared-1111');
         expect(JSON.stringify(describedJson)).not.toContain('sk-member-personal-deepseek-2222');
 
         // 3. read-record for OAuth mints access token > 5min and strips refreshToken
@@ -191,7 +193,7 @@ describe('Runner Control Credentials, Sandbox Bootstrap, Real dsh Bridge & Mobil
           'llm-pi-ai/deepseek',
         ]);
 
-        // Viewer cannot extract Space-shared API key via resolve-ref
+        // User login token is rejected on runner-only endpoint with 403 AUTH_FORBIDDEN
         const viewerRes = await fetch(`${server.baseUrl}/api/v1/runner/desktop/cloud-credentials`, {
           method: 'POST',
           headers: {
@@ -201,6 +203,27 @@ describe('Runner Control Credentials, Sandbox Bootstrap, Real dsh Bridge & Mobil
           body: JSON.stringify({ action: 'resolve-ref', ref: 'DEEPSEEK_API_KEY', spaceId }),
         });
         expect(viewerRes.status).toBe(403);
+        const viewerJson = (await viewerRes.json()) as any;
+        expect(viewerJson.error?.code).toBe('AUTH_FORBIDDEN');
+
+        // Runner token whose subject is a viewer is still rejected by assertCanMintCredentialToken
+        const viewerRunnerMinted = await server.ctx.services.auth.mintRunnerAccessToken({
+          userId: viewerId,
+          spaceId,
+          ttlSec: 3600,
+        });
+        const viewerRunnerRes = await fetch(
+          `${server.baseUrl}/api/v1/runner/desktop/cloud-credentials`,
+          {
+            method: 'POST',
+            headers: {
+              authorization: `Bearer ${viewerRunnerMinted.token}`,
+              'content-type': 'application/json',
+            },
+            body: JSON.stringify({ action: 'resolve-ref', ref: 'DEEPSEEK_API_KEY', spaceId }),
+          },
+        );
+        expect(viewerRunnerRes.status).toBe(403);
 
         // Revoking runner session immediately returns 401
         server.ctx.services.auth.revokeRunnerSession(minted.sessionId);

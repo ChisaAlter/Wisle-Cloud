@@ -3,6 +3,12 @@ import type { MiddlewareHandler } from 'hono';
 import type { WisleCloudConfig } from '../../config.js';
 import { AppError } from '../../shared/errors.js';
 import type { AppEnv, AuthProvenance } from '../../shared/http.js';
+import {
+  createRateLimitError,
+  RATE_LIMIT_RULES,
+  resolveClientSource,
+  type FixedWindowRateLimiter,
+} from '../../shared/rate-limit.js';
 import { extractBearerToken } from '../auth/middleware.js';
 import { isRunnerSessionId, type AuthService } from '../auth/service.js';
 import type { IdentityService } from '../identity/service.js';
@@ -16,6 +22,7 @@ export interface AdminAuthDeps {
   config?: WisleCloudConfig;
   authService?: AuthService;
   identityService?: IdentityService;
+  rateLimiter?: FixedWindowRateLimiter;
 }
 
 export function normalizeAdminIdentity(value: string | undefined | null): string {
@@ -114,9 +121,49 @@ export function createRequireAdminMiddleware(deps: AdminAuthDeps): MiddlewareHan
 
     const configuredToken = config?.adminApiToken?.trim();
     const rawHeaderToken = c.req.header('x-wisle-admin-token');
+    const bearerToken =
+      rawHeaderToken === undefined ? extractBearerToken(c.req.header('authorization')) : null;
+
+    if (rawHeaderToken === undefined && !bearerToken) {
+      throw new AppError({
+        code: 'AUTH_FORBIDDEN',
+        status: 403,
+        message: 'Invalid or missing admin API token',
+      });
+    }
+
+    const clientSource = config
+      ? resolveClientSource(c, config, deps.rateLimiter)
+      : ({ kind: 'indistinguishable', reason: 'missing_remote' } as const);
+    const adminRateLimitKey =
+      clientSource.kind === 'ip' ? `admin_auth:src:${clientSource.key}` : null;
+
+    if (adminRateLimitKey && deps.rateLimiter) {
+      const peek = deps.rateLimiter.check({
+        key: adminRateLimitKey,
+        limit: RATE_LIMIT_RULES.adminAuthSource.limit,
+        windowMs: RATE_LIMIT_RULES.adminAuthSource.windowMs,
+        scope: 'admin_auth',
+      });
+      if (!peek.allowed) {
+        throw createRateLimitError(peek.retryAfterSec, peek.scope);
+      }
+    }
+
+    const recordFailure = () => {
+      if (adminRateLimitKey && deps.rateLimiter) {
+        deps.rateLimiter.record({
+          key: adminRateLimitKey,
+          limit: RATE_LIMIT_RULES.adminAuthSource.limit,
+          windowMs: RATE_LIMIT_RULES.adminAuthSource.windowMs,
+        });
+      }
+    };
+
     if (rawHeaderToken !== undefined) {
       const candidate = rawHeaderToken.trim();
       if (!configuredToken || !candidate || !safeTokenEquals(configuredToken, candidate)) {
+        recordFailure();
         throw new AppError({
           code: 'AUTH_FORBIDDEN',
           status: 403,
@@ -129,7 +176,6 @@ export function createRequireAdminMiddleware(deps: AdminAuthDeps): MiddlewareHan
       return;
     }
 
-    const bearerToken = extractBearerToken(c.req.header('authorization'));
     if (!bearerToken) {
       throw new AppError({
         code: 'AUTH_FORBIDDEN',
@@ -146,6 +192,7 @@ export function createRequireAdminMiddleware(deps: AdminAuthDeps): MiddlewareHan
     }
 
     if (!isAdminAllowlistConfigured(config) || !deps.authService || !deps.identityService) {
+      recordFailure();
       throw new AppError({
         code: 'AUTH_FORBIDDEN',
         status: 403,
@@ -154,6 +201,7 @@ export function createRequireAdminMiddleware(deps: AdminAuthDeps): MiddlewareHan
     }
 
     if (!isJwtShape(bearerToken)) {
+      recordFailure();
       throw new AppError({
         code: 'AUTH_FORBIDDEN',
         status: 403,
@@ -177,6 +225,7 @@ export function createRequireAdminMiddleware(deps: AdminAuthDeps): MiddlewareHan
           throw err;
         }
       }
+      recordFailure();
       throw new AppError({
         code: 'AUTH_FORBIDDEN',
         status: 403,

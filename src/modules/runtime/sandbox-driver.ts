@@ -99,6 +99,7 @@ export interface SandboxInstanceDescriptor {
   executionMode: ExecutionMode;
   executionOwnerId: string;
   actorUserId: string;
+  launchedByUserId?: string;
   state: RuntimeState;
   machineSize?: SandboxMachineSize;
   targetDeviceId: string | null;

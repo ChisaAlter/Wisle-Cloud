@@ -54,13 +54,23 @@ const FORBIDDEN_SANDBOX_ENV_KEYS = new Set([
   'DSH_DESKTOP_INSTALL_TOKEN',
 ]);
 
+const RUNNER_TOKEN_BOOTSTRAP_TIMEOUT_MS = 15_000;
+const RUNNER_TOKEN_REFRESH_MARGIN_MS = 60 * 60 * 1000;
+const RUNNER_TOKEN_REFRESH_BACKOFF_MS = 30_000;
+
 export interface SandboxRunnerTokenProvider {
   mintToken(input: {
-    actorUserId: string;
+    executionOwnerId: string;
     spaceId: string;
     runnerId: string;
   }): Promise<{ token: string; sessionId: string }>;
-  revokeToken(sessionId: string): void;
+  isTokenUsable(input: {
+    sessionId: string;
+    executionOwnerId: string;
+    spaceId: string;
+    minRemainingMs: number;
+  }): boolean;
+  revokeSpaceTokens(spaceId: string, keepSessionId?: string): void;
 }
 
 export interface DockerCommandResult {
@@ -964,6 +974,9 @@ interface ManagedDockerEntry {
   restartTimer: ReturnType<typeof setTimeout> | null;
   inFlightStart: Promise<SandboxInstanceDescriptor> | null;
   runnerSessionId?: string | null;
+  pendingRunnerToken?: { token: string; sessionId: string } | null;
+  bootstrapUnsupported?: boolean;
+  lastTokenRefreshAttemptAtMs?: number | null;
 }
 
 /**
@@ -1800,38 +1813,61 @@ export class DockerSandboxDriver implements SandboxDriver {
     });
   }
 
-  private revokeEntryRunnerToken(entry: ManagedDockerEntry): void {
-    if (entry.runnerSessionId) {
-      try {
-        this.runnerTokenProvider?.revokeToken(entry.runnerSessionId);
-      } catch {
-        // Ignore cleanup revocation error
-      }
-      entry.runnerSessionId = null;
+  private revokeSpaceRunnerTokens(spaceId: string): void {
+    try {
+      this.runnerTokenProvider?.revokeSpaceTokens(spaceId);
+    } catch {
+      // Ignore cleanup revocation error
     }
+  }
+
+  private revokeEntrySpaceRunnerTokens(entry: ManagedDockerEntry): void {
+    this.revokeSpaceRunnerTokens(entry.descriptor.spaceId);
+    entry.runnerSessionId = null;
+    entry.pendingRunnerToken = null;
+    entry.lastTokenRefreshAttemptAtMs = null;
   }
 
   getInternalToken(spaceId: string): string {
     return deriveSandboxInternalToken(this.config, spaceId);
   }
 
-  private async bootstrapContainerControl(
+  private async pushRunnerControlTokenUnlocked(
     entry: ManagedDockerEntry,
     upstreamBaseUrl: string,
-    actorUserId: string,
-    spaceId: string,
-    runnerId: string,
+    trigger: 'launch' | 'reuse' | 'ensure_running' | 'watch',
   ): Promise<void> {
-    if (!this.runnerTokenProvider) return;
-    this.revokeEntryRunnerToken(entry);
+    if (!this.runnerTokenProvider || entry.bootstrapUnsupported) return;
 
-    const minted = await this.runnerTokenProvider.mintToken({
-      actorUserId,
-      spaceId,
-      runnerId,
-    });
+    const spaceId = entry.descriptor.spaceId;
+    const executionOwnerId = entry.descriptor.executionOwnerId;
+    const runnerId = entry.descriptor.runnerId;
+
+    let candidate = entry.pendingRunnerToken ?? null;
+    if (
+      !candidate ||
+      !this.runnerTokenProvider.isTokenUsable({
+        sessionId: candidate.sessionId,
+        executionOwnerId,
+        spaceId,
+        minRemainingMs: 0,
+      })
+    ) {
+      candidate = await this.runnerTokenProvider.mintToken({
+        executionOwnerId,
+        spaceId,
+        runnerId,
+      });
+      entry.pendingRunnerToken = candidate;
+    }
+
     const controlUrl = this.config.sandboxControlUrl.replace(/\/+$/, '');
     const internalToken = this.getInternalToken(spaceId);
+    const controller = new AbortController();
+    const timeoutHandle = setTimeout(() => {
+      controller.abort();
+    }, RUNNER_TOKEN_BOOTSTRAP_TIMEOUT_MS);
+    timeoutHandle.unref();
 
     try {
       const res = await this.fetchImpl(`${upstreamBaseUrl}/_wisle/bootstrap`, {
@@ -1842,36 +1878,110 @@ export class DockerSandboxDriver implements SandboxDriver {
           [SANDBOX_INTERNAL_TOKEN_HEADER]: internalToken,
         },
         body: JSON.stringify({
-          controlToken: minted.token,
+          controlToken: candidate.token,
           controlUrl,
           spaceId,
         }),
+        signal: controller.signal,
       });
       if (res.status === 404) {
-        try {
-          this.runnerTokenProvider.revokeToken(minted.sessionId);
-        } catch {
-          // Ignore revocation error
-        }
+        this.revokeEntrySpaceRunnerTokens(entry);
+        entry.bootstrapUnsupported = true;
         return;
       }
       if (!res.ok) {
         const errBody = await res.text().catch(() => '');
         throw new Error(`HTTP ${res.status}${errBody ? `: ${errBody}` : ''}`);
       }
-      entry.runnerSessionId = minted.sessionId;
-    } catch (err) {
+      entry.runnerSessionId = candidate.sessionId;
+      entry.pendingRunnerToken = null;
+      entry.lastTokenRefreshAttemptAtMs = null;
       try {
-        this.runnerTokenProvider.revokeToken(minted.sessionId);
+        this.runnerTokenProvider.revokeSpaceTokens(spaceId, candidate.sessionId);
       } catch {
-        // Ignore revocation error
+        // Ignore cleanup revocation error after new token is active
       }
+      console.info(
+        JSON.stringify({
+          event: 'sandbox.runner_token.issued',
+          spaceId,
+          runnerId,
+          sessionId: candidate.sessionId,
+          executionOwnerId,
+          launchedByUserId: entry.descriptor.launchedByUserId ?? null,
+          trigger,
+        }),
+      );
+    } catch (err) {
       throw new AppError({
         code: 'RUNTIME_UNAVAILABLE',
         status: 503,
         retryable: true,
         message: `Docker sandbox ${entry.containerName} control bootstrap failed: ${err instanceof Error ? err.message : String(err)}`,
       });
+    } finally {
+      clearTimeout(timeoutHandle);
+    }
+  }
+
+  private async ensureRunnerControlTokenFreshUnlocked(
+    entry: ManagedDockerEntry,
+    opts: {
+      trigger: 'reuse' | 'ensure_running' | 'watch';
+      minRemainingMs: number;
+    },
+  ): Promise<void> {
+    if (!this.runnerTokenProvider || this.closed) return;
+    if (entry.bootstrapUnsupported) return;
+    if (entry.descriptor.state !== 'running' || !entry.descriptor.upstreamBaseUrl) return;
+    if (
+      entry.stopTargetReason !== null ||
+      entry.pendingReconcile ||
+      entry.pendingExitFinalize ||
+      entry.inFlightStart ||
+      entry.restartTimer
+    ) {
+      return;
+    }
+
+    const currentUsable =
+      Boolean(entry.runnerSessionId) &&
+      this.runnerTokenProvider.isTokenUsable({
+        sessionId: entry.runnerSessionId!,
+        executionOwnerId: entry.descriptor.executionOwnerId,
+        spaceId: entry.descriptor.spaceId,
+        minRemainingMs: opts.minRemainingMs,
+      });
+    if (currentUsable) {
+      return;
+    }
+
+    const nowMs = this.now();
+    if (
+      entry.lastTokenRefreshAttemptAtMs !== null &&
+      entry.lastTokenRefreshAttemptAtMs !== undefined &&
+      nowMs - entry.lastTokenRefreshAttemptAtMs < RUNNER_TOKEN_REFRESH_BACKOFF_MS
+    ) {
+      return;
+    }
+
+    try {
+      await this.pushRunnerControlTokenUnlocked(
+        entry,
+        entry.descriptor.upstreamBaseUrl,
+        opts.trigger,
+      );
+    } catch (err) {
+      entry.lastTokenRefreshAttemptAtMs = this.now();
+      console.warn(
+        JSON.stringify({
+          event: 'sandbox.runner_token.refresh_failed',
+          spaceId: entry.descriptor.spaceId,
+          runnerId: entry.descriptor.runnerId,
+          trigger: opts.trigger,
+          error: err instanceof Error ? err.message : String(err),
+        }),
+      );
     }
   }
 
@@ -1881,6 +1991,7 @@ export class DockerSandboxDriver implements SandboxDriver {
       spaceId: string;
       executionOwnerId: string;
       actorUserId: string;
+      launchedByUserId?: string;
       targetDeviceId?: string | null;
       machineSize?: SandboxMachineSize;
       diskLimitGb?: number;
@@ -1904,6 +2015,8 @@ export class DockerSandboxDriver implements SandboxDriver {
     }
     entry.stopTargetReason = null;
     entry.runGeneration += 1;
+    this.revokeEntrySpaceRunnerTokens(entry);
+    entry.bootstrapUnsupported = false;
     await this.drainOwnerQueueUnlocked(entry.descriptor.executionOwnerId, entry.descriptor.spaceId);
 
     const desiredMachineSize: SandboxMachineSize | undefined =
@@ -1914,6 +2027,8 @@ export class DockerSandboxDriver implements SandboxDriver {
     const diskLimitChanged = desiredDiskLimitGb !== entry.diskLimitGb;
 
     const runnerId = entry.descriptor.runnerId || newId('sbx');
+    const effectiveLaunchedByUserId =
+      'launchedByUserId' in input ? input.launchedByUserId : input.actorUserId;
     let effectiveHostPort = entry.descriptor.port ?? 0;
     let containerId = entry.descriptor.containerId;
     let startedExisting = false;
@@ -1944,6 +2059,9 @@ export class DockerSandboxDriver implements SandboxDriver {
       executionMode: this.mode,
       executionOwnerId: input.executionOwnerId,
       actorUserId: input.actorUserId,
+      ...(effectiveLaunchedByUserId !== undefined
+        ? { launchedByUserId: effectiveLaunchedByUserId }
+        : {}),
       state: 'starting',
       ...(desiredMachineSize ? { machineSize: desiredMachineSize } : {}),
       targetDeviceId: input.targetDeviceId ?? entry.descriptor.targetDeviceId ?? null,
@@ -2010,13 +2128,7 @@ export class DockerSandboxDriver implements SandboxDriver {
 
       const ready = await this.waitForContainerHealthy(entry, effectiveHostPort);
       const upstreamBaseUrl = `http://127.0.0.1:${ready.port}`;
-      await this.bootstrapContainerControl(
-        entry,
-        upstreamBaseUrl,
-        input.actorUserId,
-        input.spaceId,
-        runnerId,
-      );
+      await this.pushRunnerControlTokenUnlocked(entry, upstreamBaseUrl, 'launch');
       const readyNow = this.now();
       entry.descriptor = {
         ...entry.descriptor,
@@ -2025,6 +2137,9 @@ export class DockerSandboxDriver implements SandboxDriver {
         executionMode: this.mode,
         executionOwnerId: input.executionOwnerId,
         actorUserId: input.actorUserId,
+        ...(effectiveLaunchedByUserId !== undefined
+          ? { launchedByUserId: effectiveLaunchedByUserId }
+          : {}),
         state: 'running',
         ...(desiredMachineSize ? { machineSize: desiredMachineSize } : {}),
         targetDeviceId: input.targetDeviceId ?? entry.descriptor.targetDeviceId ?? null,
@@ -2043,7 +2158,7 @@ export class DockerSandboxDriver implements SandboxDriver {
       this.onDescriptorUpdate?.(entry.descriptor);
       return entry.descriptor;
     } catch (err) {
-      this.revokeEntryRunnerToken(entry);
+      this.revokeEntrySpaceRunnerTokens(entry);
       let stopConfirmed = !containerLaunched;
       if (containerLaunched) {
         await this.backend.stop(entry.containerName).catch(() => {});
@@ -2205,15 +2320,6 @@ export class DockerSandboxDriver implements SandboxDriver {
           throw err;
         }
       }
-      if (entry.descriptor.actorUserId !== input.actorUserId) {
-        await this.bootstrapContainerControl(
-          entry,
-          entry.descriptor.upstreamBaseUrl,
-          input.actorUserId,
-          input.spaceId,
-          entry.descriptor.runnerId,
-        );
-      }
       entry.descriptor = {
         ...entry.descriptor,
         actorUserId: input.actorUserId,
@@ -2222,6 +2328,10 @@ export class DockerSandboxDriver implements SandboxDriver {
           input.targetDeviceId !== undefined ? input.targetDeviceId : entry.descriptor.targetDeviceId,
         lastActiveAtMs: this.now(),
       };
+      await this.ensureRunnerControlTokenFreshUnlocked(entry, {
+        trigger: 'reuse',
+        minRemainingMs: RUNNER_TOKEN_REFRESH_MARGIN_MS,
+      });
       this.onDescriptorUpdate?.(entry.descriptor);
       return entry.descriptor;
     }
@@ -2305,6 +2415,7 @@ export class DockerSandboxDriver implements SandboxDriver {
     const preferWakeExisting = entry.descriptor.state === 'sleeping';
     const startPromise = this.launchIntoEntry(entry, {
       ...input,
+      launchedByUserId: input.actorUserId,
       machineSize: effectiveMachineSize,
       diskLimitGb: effectiveDiskLimitGb,
       preferWakeExisting,
@@ -2349,7 +2460,7 @@ export class DockerSandboxDriver implements SandboxDriver {
       entry.restartTimer = null;
     }
     // Block new traffic immediately while keeping descriptor.state === 'running' until Docker confirms stop.
-    this.revokeEntryRunnerToken(entry);
+    this.revokeEntrySpaceRunnerTokens(entry);
     if (entry.descriptor.upstreamBaseUrl !== undefined) {
       entry.descriptor = {
         ...entry.descriptor,
@@ -2471,7 +2582,7 @@ export class DockerSandboxDriver implements SandboxDriver {
     reason: Exclude<SandboxSessionEndedEvent['reason'], 'tick'>,
     inspectRes?: DockerInspectResult,
   ): Promise<SandboxInstanceDescriptor> {
-    this.revokeEntryRunnerToken(entry);
+    this.revokeEntrySpaceRunnerTokens(entry);
     entry.stopTargetReason = null;
     entry.pendingReconcile = false;
     entry.assertReconcileEntitled = undefined;
@@ -2824,7 +2935,7 @@ export class DockerSandboxDriver implements SandboxDriver {
           confirmedStopInspect = checkRes.inspect;
           if (checkRes.wasRunningOrUnknown) {
             containerWasRunningDuringCheck = checkRes.wasRunning;
-            this.revokeEntryRunnerToken(entry);
+            this.revokeEntrySpaceRunnerTokens(entry);
             if (entry.descriptor.upstreamBaseUrl !== undefined) {
               entry.descriptor = {
                 ...entry.descriptor,
@@ -2992,6 +3103,7 @@ export class DockerSandboxDriver implements SandboxDriver {
         return { descriptor: desc, stopped: true, evictedStreams };
       }
 
+      this.revokeSpaceRunnerTokens(spaceId);
       const persisted = hooks?.readPersistedRow?.() ?? null;
       const defaultTarget = {
         containerName: persisted?.containerName || getSandboxContainerName(spaceId),
@@ -3355,6 +3467,7 @@ export class DockerSandboxDriver implements SandboxDriver {
   ): Promise<boolean> {
     const now = this.now();
     if (inspectRes.outcome === 'not_found' || !inspectRes.state.running) {
+      this.revokeEntrySpaceRunnerTokens(entry);
       const tailRes = await this.settleOfflineExitTail(
         entry.descriptor,
         inspectRes,
@@ -3570,7 +3683,13 @@ export class DockerSandboxDriver implements SandboxDriver {
           }
           if (inspectRes.outcome === 'found' && inspectRes.state.running) {
             await this.settleElapsedTickMinutes(entry);
-            await this.runRunningEntitlementCheckUnlocked(spaceId, entry);
+            const evicted = await this.runRunningEntitlementCheckUnlocked(spaceId, entry);
+            if (!evicted) {
+              await this.ensureRunnerControlTokenFreshUnlocked(entry, {
+                trigger: 'watch',
+                minRemainingMs: RUNNER_TOKEN_REFRESH_MARGIN_MS,
+              });
+            }
             return;
           }
           await this.handleUnexpectedExitUnlocked(spaceId, entry, inspectRes);
@@ -3800,6 +3919,7 @@ export class DockerSandboxDriver implements SandboxDriver {
       }
 
       if (inspectRes.outcome === 'not_found' || !inspectRes.state.running) {
+        this.revokeSpaceRunnerTokens(persisted.spaceId);
         const tailRes = await this.settleOfflineExitTail(
           persisted,
           inspectRes,
@@ -3924,6 +4044,7 @@ export class DockerSandboxDriver implements SandboxDriver {
     inspectRes?: DockerInspectResult,
   ): Promise<void> {
     if (entry.stopTargetReason !== null || this.closed) return;
+    this.revokeEntrySpaceRunnerTokens(entry);
     const now = this.now();
     const billedThrough = this.getEffectiveBilledThroughMs(entry) ?? entry.runningStartedAtMs;
     const explicitEndedAtMs =
@@ -4068,6 +4189,7 @@ export class DockerSandboxDriver implements SandboxDriver {
             spaceId: entry.descriptor.spaceId,
             executionOwnerId: entry.descriptor.executionOwnerId,
             actorUserId: entry.descriptor.actorUserId,
+            launchedByUserId: entry.descriptor.launchedByUserId,
             targetDeviceId: entry.descriptor.targetDeviceId,
             machineSize: entry.machineSize,
             diskLimitGb: entry.diskLimitGb,
@@ -4156,6 +4278,50 @@ export class DockerSandboxDriver implements SandboxDriver {
         message: `Space ${spaceId} sandbox is in state ${entry.descriptor.state}`,
         retryable: true,
       });
+    }
+    const inRefreshBackoff =
+      entry.lastTokenRefreshAttemptAtMs !== null &&
+      entry.lastTokenRefreshAttemptAtMs !== undefined &&
+      this.now() - entry.lastTokenRefreshAttemptAtMs < RUNNER_TOKEN_REFRESH_BACKOFF_MS;
+    const needsTokenRefresh =
+      Boolean(this.runnerTokenProvider) &&
+      !this.closed &&
+      !entry.bootstrapUnsupported &&
+      !entry.pendingReconcile &&
+      !entry.pendingExitFinalize &&
+      !inRefreshBackoff &&
+      (!entry.runnerSessionId ||
+        !this.runnerTokenProvider!.isTokenUsable({
+          sessionId: entry.runnerSessionId,
+          executionOwnerId: entry.descriptor.executionOwnerId,
+          spaceId,
+          minRemainingMs: 0,
+        }));
+    if (needsTokenRefresh) {
+      await this.runWithOwnerThenSpaceLock(entry.descriptor.executionOwnerId, spaceId, async () => {
+        const lockedEntry = this.entries.get(spaceId);
+        if (!lockedEntry) return;
+        await this.ensureRunnerControlTokenFreshUnlocked(lockedEntry, {
+          trigger: 'ensure_running',
+          minRemainingMs: 0,
+        });
+      });
+      const refreshedEntry = this.entries.get(spaceId);
+      if (
+        !refreshedEntry ||
+        refreshedEntry.stopTargetReason !== null ||
+        refreshedEntry.descriptor.state !== 'running' ||
+        !refreshedEntry.descriptor.upstreamBaseUrl
+      ) {
+        throw new AppError({
+          code: 'RUNTIME_UNAVAILABLE',
+          status: 503,
+          message: `Space ${spaceId} sandbox is in state ${refreshedEntry?.descriptor.state ?? 'stopped'}`,
+          retryable: true,
+        });
+      }
+      this.touch(spaceId);
+      return refreshedEntry.descriptor;
     }
     this.touch(spaceId);
     return entry.descriptor;
