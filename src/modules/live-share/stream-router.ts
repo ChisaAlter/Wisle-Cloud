@@ -40,6 +40,36 @@ export interface StreamRouterDeps {
   now?: () => number;
 }
 
+const SESSION_FOLLOW_OVERFLOW_WINDOWS: ReadonlyArray<{
+  maxMessages: number;
+  turnWindow?: { minMessages: number; minTurns: number };
+}> = [
+  { maxMessages: 20, turnWindow: { minMessages: 10, minTurns: 1 } },
+  { maxMessages: 8 },
+  { maxMessages: 2 },
+  { maxMessages: 1 },
+];
+
+function rewriteSessionFollowWindow(
+  payload: Record<string, unknown>,
+  win: { maxMessages: number; turnWindow?: { minMessages: number; minTurns: number } },
+): Record<string, unknown> {
+  const args = isRecord(payload.args) ? payload.args : null;
+  const req = args && isRecord(args.request) ? args.request : null;
+  const nextReq: Record<string, unknown> = {
+    ...(req ?? args ?? payload),
+    maxMessages: win.maxMessages,
+  };
+  if (win.turnWindow) {
+    nextReq.turnWindow = win.turnWindow;
+  } else {
+    delete nextReq.turnWindow;
+  }
+  if (args && req) return { ...payload, args: { ...args, request: nextReq } };
+  if (args) return { ...payload, args: nextReq };
+  return nextReq;
+}
+
 interface ActiveStreamEntry {
   streamId: string;
   ownerUserId: string;
@@ -50,6 +80,9 @@ interface ActiveStreamEntry {
   downstreamId: string;
   endpoint: AllowedStreamEndpoint;
   localSessionId: string | null;
+  strippedPayload: Record<string, unknown>;
+  hasReceivedItem: boolean;
+  overflowRetryIndex: number;
   callbacks: PeerStreamCallbacks;
   openedAtMs: number;
   lastActivityAtMs: number;
@@ -77,6 +110,57 @@ function extractLocalSessionIdFromPayload(payload: unknown): string | null {
   return candidate || null;
 }
 
+function prefixSinglePeerId(raw: string, machineId: string): string {
+  if (!raw || raw.trim().length === 0 || /[\0\r\n]/.test(raw)) return raw;
+  const parsed = parsePeerId(raw);
+  return parsed && parsed.machineId === machineId ? raw : formatPeerId(machineId, raw);
+}
+
+/**
+ * Narrowly rewrite only session envelope identifiers on `session/follow` frames so
+ * `records[]` and live `event` payloads stay byte-faithful to Harness wire validation.
+ */
+function prefixSessionFollowFrame(machineId: string, value: unknown): unknown {
+  if (!isRecord(value)) return value;
+  const out: Record<string, unknown> = { ...value };
+  if (typeof out.sessionId === 'string') {
+    out.sessionId = prefixSinglePeerId(out.sessionId, machineId);
+  }
+  if (isRecord(out.header)) {
+    const nextHeader: Record<string, unknown> = { ...out.header };
+    if (typeof nextHeader.id === 'string') {
+      nextHeader.id = prefixSinglePeerId(nextHeader.id, machineId);
+    }
+    if (typeof nextHeader.parentSession === 'string') {
+      nextHeader.parentSession = prefixSinglePeerId(nextHeader.parentSession, machineId);
+    }
+    out.header = nextHeader;
+  }
+  if (isRecord(out.trace) && typeof out.trace.sessionId === 'string') {
+    out.trace = {
+      ...out.trace,
+      sessionId: prefixSinglePeerId(out.trace.sessionId, machineId),
+    };
+  }
+  if (isRecord(out.projections) && isRecord(out.projections.values)) {
+    const catalog = out.projections.values.subagentCatalog;
+    if (Array.isArray(catalog)) {
+      out.projections = {
+        ...out.projections,
+        values: {
+          ...out.projections.values,
+          subagentCatalog: catalog.map((entry) =>
+            isRecord(entry) && typeof entry.id === 'string'
+              ? { ...entry, id: prefixSinglePeerId(entry.id, machineId) }
+              : entry,
+          ),
+        },
+      };
+    }
+  }
+  return out;
+}
+
 function prefixStreamItemValue(
   endpoint: AllowedStreamEndpoint,
   machineId: string,
@@ -84,6 +168,9 @@ function prefixStreamItemValue(
 ): unknown {
   if (endpoint === '/dsh-bots/events') {
     return prefixPeerEntityIds(value, machineId, { mode: 'bot' });
+  }
+  if (endpoint === 'session/follow') {
+    return prefixSessionFollowFrame(machineId, value);
   }
   const prefixed = prefixPeerEntityIds(value, machineId, { mode: 'session' });
   // `$events` emit frames carry raw sessionId strings inside `args[0]` for `api-session/removed`
@@ -97,9 +184,7 @@ function prefixStreamItemValue(
     prefixed.args[0].trim().length > 0
   ) {
     const rawSid = prefixed.args[0];
-    const parsed = parsePeerId(rawSid);
-    const prefixedSid =
-      parsed && parsed.machineId === machineId ? rawSid : formatPeerId(machineId, rawSid);
+    const prefixedSid = prefixSinglePeerId(rawSid, machineId);
     return {
       ...prefixed,
       args: [prefixedSid, ...prefixed.args.slice(1)],
@@ -252,6 +337,9 @@ export class LiveShareStreamRouter {
       endpoint: endpoint as AllowedStreamEndpoint,
       localSessionId:
         endpoint === 'session/follow' ? extractLocalSessionIdFromPayload(strippedPayload) : null,
+      strippedPayload,
+      hasReceivedItem: false,
+      overflowRetryIndex: 0,
       callbacks,
       openedAtMs: now,
       lastActivityAtMs: now,
@@ -303,7 +391,15 @@ export class LiveShareStreamRouter {
     if (frame.type === 'stream.item') {
       const frameBytes = Buffer.byteLength(JSON.stringify(frame), 'utf8');
       const bufferedBytes = this.deps.getTunnelBufferedAmount?.(deviceId) ?? 0;
-      if (frameBytes + bufferedBytes > this.maxStreamOutboxBytes) {
+      const isSnapshot =
+        entry.endpoint === 'session/follow' &&
+        isRecord(frame.value) &&
+        (frame.value.type === 'snapshot' || frame.value.type === 'baseline');
+      const effectiveCap =
+        isSnapshot && bufferedBytes === 0
+          ? Math.max(this.maxStreamOutboxBytes, LIVE_SHARE_QUOTAS.maxSingleSnapshotFrameBytes)
+          : this.maxStreamOutboxBytes;
+      if (frameBytes + bufferedBytes > effectiveCap) {
         this.removeEntry(frame.streamId);
         this.deps.sendTunnelFrame(deviceId, {
           type: 'stream.cancel',
@@ -316,7 +412,7 @@ export class LiveShareStreamRouter {
             streamId: frame.streamId,
             error: {
               code: 'BACKPRESSURE_OVERFLOW',
-              message: `Stream outbox exceeded ${this.maxStreamOutboxBytes} bytes`,
+              message: `Stream outbox exceeded ${effectiveCap} bytes`,
             },
           });
         } catch {
@@ -325,6 +421,7 @@ export class LiveShareStreamRouter {
         return;
       }
 
+      entry.hasReceivedItem = true;
       const prefixedValue = prefixStreamItemValue(entry.endpoint, entry.machineId, frame.value);
       try {
         entry.callbacks.onItem({
@@ -351,6 +448,24 @@ export class LiveShareStreamRouter {
     }
 
     if (frame.type === 'stream.error') {
+      if (
+        entry.endpoint === 'session/follow' &&
+        frame.error.code === 'BACKPRESSURE_OVERFLOW' &&
+        !entry.hasReceivedItem &&
+        entry.overflowRetryIndex < SESSION_FOLLOW_OVERFLOW_WINDOWS.length
+      ) {
+        const nextWin = SESSION_FOLLOW_OVERFLOW_WINDOWS[entry.overflowRetryIndex]!;
+        const nextPayload = rewriteSessionFollowWindow(entry.strippedPayload, nextWin);
+        entry.overflowRetryIndex += 1;
+        entry.strippedPayload = nextPayload;
+        const resent = this.deps.sendTunnelFrame(entry.deviceId, {
+          type: 'stream.open',
+          streamId: entry.streamId,
+          endpoint: entry.endpoint,
+          payload: nextPayload,
+        });
+        if (resent) return;
+      }
       this.removeEntry(frame.streamId);
       try {
         entry.callbacks.onError?.(frame);

@@ -1277,6 +1277,16 @@ function isSandboxPausedError(err: unknown): boolean {
   return err instanceof AppError && err.code === 'CLOUD_SANDBOX_DISABLED';
 }
 
+function isBotAggregationUpstreamFallbackError(err: unknown): boolean {
+  return (
+    isSandboxPausedError(err) ||
+    (err instanceof AppError &&
+      (err.status === 402 ||
+        err.code === 'QUOTA_EXCEEDED' ||
+        err.code === 'SUBSCRIPTION_REQUIRED'))
+  );
+}
+
 function mapHarnessPathToPeerRpcMethod(
   targetPath: string,
   reqJson: Record<string, unknown> | null,
@@ -1302,6 +1312,9 @@ function mapHarnessPathToPeerRpcMethod(
     case 'session/rename':
     case 'session.rename':
       return 'host.session.rename';
+    case 'session/selectModel':
+    case 'session.selectModel':
+      return 'host.session.selectModel';
     case 'session/prompt':
     case 'session.prompt':
       return 'host.session.prompt';
@@ -2426,6 +2439,7 @@ export function createSpaceProxyRoutes(deps: {
       (rpcMethod === 'bots.list' || rpcMethod === 'bots.roster');
 
     let upstream: Awaited<ReturnType<SpaceRuntimeService['ensureUpstreamForSpace']>> | null = null;
+    let botListSandboxFallback = false;
     try {
       upstream = await deps.runtimeService.ensureUpstreamForSpace(auth.actorUserId, spaceId, {
         requireWrite: !isReadOnlyMethod,
@@ -2433,9 +2447,11 @@ export function createSpaceProxyRoutes(deps: {
     } catch (err) {
       if (
         isAggregatedBotList &&
-        hasActiveLivePeers(deps.liveShare, execCtx.actorUserId, spaceId)
+        (hasActiveLivePeers(deps.liveShare, execCtx.actorUserId, spaceId) ||
+          isBotAggregationUpstreamFallbackError(err))
       ) {
         upstream = null;
+        botListSandboxFallback = isBotAggregationUpstreamFallbackError(err);
       } else {
         throw err;
       }
@@ -2445,7 +2461,7 @@ export function createSpaceProxyRoutes(deps: {
       if (
         isAggregatedBotList &&
         deps.liveShare &&
-        hasActiveLivePeers(deps.liveShare, execCtx.actorUserId, spaceId)
+        (hasActiveLivePeers(deps.liveShare, execCtx.actorUserId, spaceId) || botListSandboxFallback)
       ) {
         const peerBots = deps.liveShare.listAggregatedBots(execCtx.actorUserId, spaceId);
         return new Response(
@@ -2527,6 +2543,27 @@ export function createSpaceProxyRoutes(deps: {
     });
     resHeaders.set('cache-control', 'no-store');
 
+    if (isAggregatedBotList && deps.liveShare && upstreamRes.status !== 200) {
+      if (
+        hasActiveLivePeers(deps.liveShare, execCtx.actorUserId, spaceId) ||
+        upstreamRes.status === 404 ||
+        upstreamRes.status === 405
+      ) {
+        void upstreamRes.body?.cancel().catch(() => {});
+        const peerBots = deps.liveShare.listAggregatedBots(execCtx.actorUserId, spaceId);
+        return new Response(
+          JSON.stringify({ ok: true, result: { bots: mergePeerBotList([], peerBots) } }),
+          {
+            status: 200,
+            headers: {
+              'content-type': 'application/json; charset=utf-8',
+              'cache-control': 'no-store',
+            },
+          },
+        );
+      }
+    }
+
     if (isAggregatedBotList && deps.liveShare && upstreamRes.status === 200) {
       const peerBots = deps.liveShare.listAggregatedBots(execCtx.actorUserId, spaceId);
       if (peerBots.length > 0) {
@@ -2576,13 +2613,19 @@ export function createSpaceProxyRoutes(deps: {
       accountHubActive && hasActiveLivePeers(deps.liveShare, execCtx.actorUserId, spaceId);
 
     let upstream: Awaited<ReturnType<SpaceRuntimeService['ensureUpstreamForSpace']>> | null = null;
+    let botSseSandboxFallback = false;
     try {
       upstream = await deps.runtimeService.ensureUpstreamForSpace(auth.actorUserId, spaceId, {
         requireWrite: false,
       });
     } catch (err) {
-      if (livePeersActive) {
+      if (
+        accountHubActive &&
+        deps.liveShare &&
+        (livePeersActive || isBotAggregationUpstreamFallbackError(err))
+      ) {
         upstream = null;
+        botSseSandboxFallback = isBotAggregationUpstreamFallbackError(err);
       } else {
         throw err;
       }
@@ -2591,7 +2634,7 @@ export function createSpaceProxyRoutes(deps: {
     const botIdQuery = incomingUrl.searchParams.get('botId');
     const hasUpstream = Boolean(upstream && upstream.state !== 'sleeping' && upstream.upstreamBaseUrl);
 
-    if (!hasUpstream && !livePeersActive) {
+    if (!hasUpstream && !livePeersActive && !(accountHubActive && deps.liveShare && botSseSandboxFallback)) {
       throw new AppError({
         code: 'RUNTIME_UNAVAILABLE',
         status: 503,
@@ -2630,6 +2673,15 @@ export function createSpaceProxyRoutes(deps: {
 
     if (upstreamRes) {
       deps.runtimeService.touchRuntime(spaceId);
+      if (
+        accountHubActive &&
+        deps.liveShare &&
+        upstreamRes.status !== 200 &&
+        (livePeersActive || upstreamRes.status === 404 || upstreamRes.status === 405)
+      ) {
+        void upstreamRes.body?.cancel().catch(() => {});
+        upstreamRes = null;
+      }
     }
 
     // If not Account Hub or no liveShare configured, preserve exact transparent upstream SSE pass-through.
