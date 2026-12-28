@@ -9,7 +9,31 @@
  * - Deduplicates scheduled cron slots across epochs via stable `(bot_id, automation_id, slot_at)`.
  */
 import crypto from 'node:crypto';
-import { withTransaction } from './db.js';
+
+/**
+ * Run `fn` atomically inside a SQLite transaction/savepoint without importing
+ * `db.js` (keeping `node:sqlite` lazy-loaded until `/dsh-bots/*` is accessed).
+ * @template T
+ * @param {any} db
+ * @param {() => T} fn
+ * @returns {T}
+ */
+export function withTransaction(db, fn) {
+  if (typeof db?.transaction === 'function') {
+    return db.transaction(fn);
+  }
+  const sp = `fg_${crypto.randomBytes(4).toString('hex')}`;
+  db.exec(`SAVEPOINT ${sp}`);
+  try {
+    const out = fn();
+    db.exec(`RELEASE SAVEPOINT ${sp}`);
+    return out;
+  } catch (err) {
+    try { db.exec(`ROLLBACK TO SAVEPOINT ${sp}`); } catch { /* ignore savepoint rollback error */ }
+    try { db.exec(`RELEASE SAVEPOINT ${sp}`); } catch { /* ignore savepoint release error */ }
+    throw err;
+  }
+}
 
 export const STALE_LEASE_EPOCH = 'STALE_LEASE_EPOCH';
 
@@ -76,7 +100,7 @@ function mapFenceRow(row) {
 }
 
 /** @param {string} botId */
-function defaultFence(botId) {
+export function defaultFence(botId) {
   return {
     botId: String(botId),
     activeHostKind: 'local',
@@ -179,6 +203,32 @@ export function isBotPlacementWritable(db, botId, expectedEpoch = undefined) {
   return { allowed: true, fence: effective };
 }
 
+/** @param {any} fence */
+function resolveFenceHostState(fence) {
+  if (fence?.hostState) return fence.hostState;
+  if (fence?.retired) return 'retired';
+  return fence?.frozenOperationId ? 'frozen' : 'active';
+}
+
+/** @param {string} botId @param {string} reason @param {any} fence @param {any} expectedEpoch */
+function buildStaleLeaseErrorData(botId, reason, fence, expectedEpoch) {
+  const epoch = fence?.leaseEpoch ?? 1;
+  return {
+    botId: String(botId),
+    reason,
+    currentEpoch: epoch,
+    authoritativeEpoch: epoch,
+    expectedEpoch: expectedEpoch ?? null,
+    activeHostKind: fence?.activeHostKind ?? 'local',
+    activeHostId: fence?.activeHostId ?? 'local',
+    hostState: resolveFenceHostState(fence),
+    frozenOperationId: fence?.frozenOperationId ?? null,
+    retired: Boolean(fence?.retired),
+    snapshotRevision: fence?.snapshotRevision ?? 1,
+    placement: fence,
+  };
+}
+
 /**
  * Assert that `botId` currently holds an active, unfrozen, unretired lease on this host
  * and (if provided) `expectedEpoch >= current.leaseEpoch`. Throws `STALE_LEASE_EPOCH` otherwise.
@@ -191,21 +241,13 @@ export function assertBotLeaseActive(db, botId, expectedEpoch = undefined) {
   if (verdict.allowed) return verdict.fence;
   const fence = verdict.fence;
   const reason = verdict.reason || 'stale_lease_epoch';
+  const epoch = fence?.leaseEpoch ?? 1;
   const detail = reason === 'bot_retired'
-    ? `Bot ${botId} placement is retired on this host (epoch ${fence?.leaseEpoch ?? 1})`
+    ? `Bot ${botId} placement is retired on this host (epoch ${epoch})`
     : (reason === 'bot_frozen'
       ? `Bot ${botId} placement is frozen by switch operation ${fence?.frozenOperationId}`
-      : `Stale lease epoch for bot ${botId}: expected >= ${fence?.leaseEpoch ?? 1}, got ${String(expectedEpoch)}`);
-  throw new BotLeaseFencingError(detail, {
-    botId: String(botId),
-    reason,
-    currentEpoch: fence?.leaseEpoch ?? 1,
-    expectedEpoch: expectedEpoch ?? null,
-    frozenOperationId: fence?.frozenOperationId ?? null,
-    retired: Boolean(fence?.retired),
-    snapshotRevision: fence?.snapshotRevision ?? 1,
-    placement: fence,
-  });
+      : `Stale lease epoch for bot ${botId}: expected >= ${epoch}, got ${String(expectedEpoch)}`);
+  throw new BotLeaseFencingError(detail, buildStaleLeaseErrorData(botId, reason, fence, expectedEpoch));
 }
 
 /** @param {any} db @param {Record<string, any>} row */
@@ -309,14 +351,16 @@ export function freezeBotForSwitch(db, botId, operationId, sourceEpoch, now = Da
  * @param {string} botId
  * @param {string} operationId
  * @param {number} nextEpoch
- * @param {number} [now]
+ * @param {number | { now?: number, activeHostKind?: string | null, activeHostId?: string | null, targetInstanceId?: string | null }} [nowOrOptions]
  */
-export function retireBotAfterSwitch(db, botId, operationId, nextEpoch, now = Date.now()) {
+export function retireBotAfterSwitch(db, botId, operationId, nextEpoch, nowOrOptions = Date.now()) {
   const cleanBotId = cleanStr(botId);
   const cleanOpId = cleanStr(operationId);
   if (!cleanBotId || !cleanOpId) {
     throw new BotLeaseFencingError('botId and operationId are required to retire bot', { botId, operationId }, 'invalid_argument');
   }
+  const opts = typeof nowOrOptions === 'object' && nowOrOptions !== null ? nowOrOptions : { now: nowOrOptions };
+  const now = Number.isFinite(opts.now) ? Number(opts.now) : Date.now();
   const epoch = requirePositiveEpoch(nextEpoch, 'nextEpoch');
   return withTransaction(db, () => {
     const existing = getBotPlacementFence(db, cleanBotId);
@@ -328,6 +372,9 @@ export function retireBotAfterSwitch(db, botId, operationId, nextEpoch, now = Da
       });
     }
     const nextRev = (existing?.snapshotRevision ?? 0) + 1;
+    const nextHostKind = cleanStr(opts.activeHostKind) || existing?.activeHostKind || 'local';
+    const nextHostId = cleanStr(opts.activeHostId) || existing?.activeHostId || 'local';
+    const nextInstanceId = cleanStr(opts.targetInstanceId) || existing?.targetInstanceId || null;
     db.prepare(`
       INSERT INTO bot_placement_fences (
         bot_id, active_host_kind, active_host_id, target_instance_id,
@@ -335,6 +382,9 @@ export function retireBotAfterSwitch(db, botId, operationId, nextEpoch, now = Da
         snapshot_revision, updated_at
       ) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
       ON CONFLICT(bot_id) DO UPDATE SET
+        active_host_kind = excluded.active_host_kind,
+        active_host_id = excluded.active_host_id,
+        target_instance_id = excluded.target_instance_id,
         lease_epoch = excluded.lease_epoch,
         frozen_operation_id = excluded.frozen_operation_id,
         retired = 1,
@@ -342,9 +392,9 @@ export function retireBotAfterSwitch(db, botId, operationId, nextEpoch, now = Da
         updated_at = excluded.updated_at
     `).run(
       cleanBotId,
-      existing?.activeHostKind ?? 'local',
-      existing?.activeHostId ?? 'local',
-      existing?.targetInstanceId ?? null,
+      nextHostKind,
+      nextHostId,
+      nextInstanceId,
       Math.max(existing?.leaseEpoch ?? 1, epoch),
       cleanOpId,
       existing?.currentRootDigest ?? null,

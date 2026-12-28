@@ -12,6 +12,7 @@ import {
   projectDelivery,
 } from './review-delivery.js';
 import { createGitWorktreeManager } from 'dsh-shared/git-worktree';
+import { assertVerdictClaimedIfRequired } from './review-verdict-gate.js';
 import {
   HEX_OID_RE,
   candidateDigestsMatch,
@@ -26,6 +27,7 @@ import {
   resolveExpectedSourceTreeOidForPublish,
   resolveGitTreeOidAsync,
   resolveGitTreeOidSync,
+  resolveOwnerForceReason,
   sha256Digest,
   shouldRefreshActivity,
 } from './items-helpers.js';
@@ -156,7 +158,7 @@ export function assertDependenciesSatisfied(db, itemUid) {
  *   requireItem: (uid: string) => any,
  *   persistItemMeta: (item: any, fields: any, tx: any, now: number) => void,
  *   markItemOwedMailSentStmt: any,
- *   assertNoOpenBlocking: (item: any, now: number) => void,
+ *   assertNoOpenBlocking: (item: any, now: number, opts?: { force?: boolean, reason?: string | null }) => void,
  *   verifyProfiles?: any,
  *   gitManager?: any,
  * }} deps
@@ -472,6 +474,7 @@ export function createItemReviewOps(deps) {
       throw new BotItemError('item_closed', `Item ${item.uid} is already closed`);
     }
     assertDependenciesSatisfied(db, item.uid);
+    assertVerdictClaimedIfRequired(db, item.uid, review.reviewUid, command);
 
     db.prepare(`
       UPDATE bot_item_reviews
@@ -539,69 +542,62 @@ export function createItemReviewOps(deps) {
     return { item: requireItem(item.uid), review: getReview(review.reviewUid), events: tx.events, closeEvent: null };
   }
 
-  /** @param {any} command @param {any} principal @param {number} now */
-  function ownerAcceptInTx(command, principal, now) {
-    if (!principal.isOwner) {
-      throw new BotItemError('unauthorized', 'Direct owner acceptance requires an authenticated owner principal');
-    }
-    const item = requireItem(command.uid ?? command.id);
-    if (isClosedStatus(item.status)) {
-      throw new BotItemError('item_closed', `Item ${item.uid} is already closed`);
-    }
-    if (item.nodeKind !== 'task') {
-      throw new BotItemError('invalid_argument', 'Use status update to close a group item');
-    }
-    assertNoOpenBlocking(item, now);
-    assertDependenciesSatisfied(db, item.uid);
-
+  /** @param {any} item @param {any} command @param {any} principal @param {number} now */
+  function settleOwnerAcceptReviewInTx(item, command, principal, now) {
     const existing = getActiveReview(item.uid);
-    if (command.reviewUid && command.reviewUid !== existing?.reviewUid) {
-      throw new BotItemError('review_changed', 'This submission is no longer active');
-    }
+    if (command.reviewUid && command.reviewUid !== existing?.reviewUid) throw new BotItemError('review_changed', 'This submission is no longer active');
     if (existing && (existing.kind === 'code' || existing.phase === 'publishing')) {
-      throw new BotItemError(
-        'publish_conflict',
-        `Item ${item.uid} has an active publishable review (${existing.reviewUid}); complete two-phase publish instead`,
-      );
+      throw new BotItemError('publish_conflict', `Item ${item.uid} has an active publishable review (${existing.reviewUid}); complete two-phase publish instead`);
     }
     const reviewUid = existing?.reviewUid ?? crypto.randomUUID();
     if (existing) {
       if (existing.specDigest !== computeItemSpecDigest(item)) throw new BotItemError('item_changed', 'Item changed after submission');
       db.prepare("UPDATE bot_item_reviews SET phase = 'settled', approver_principal = ?, updated_at = ? WHERE review_uid = ?")
         .run(principal.approverPrincipal, now, reviewUid);
-    } else {
-      const specDigest = computeItemSpecDigest(item);
-      const runGeneration = Number(selectMaxGenStmt.get(item.uid)?.max_gen ?? 0) + 1;
-      db.prepare(`
-        INSERT INTO bot_item_reviews (
-          review_uid, item_uid, phase, spec_digest, candidate_digest,
-          profile_id, profile_digest, target_key, expected_oid, candidate_oid,
-          run_generation, approver_principal, created_at, updated_at
-        ) VALUES (?, ?, 'settled', ?, 'owner_accepted', NULL, NULL, NULL, NULL, NULL, ?, ?, ?, ?)
-      `).run(reviewUid, item.uid, specDigest, runGeneration, principal.approverPrincipal, now, now);
+      return reviewUid;
     }
+    const runGeneration = Number(selectMaxGenStmt.get(item.uid)?.max_gen ?? 0) + 1;
+    db.prepare(`
+      INSERT INTO bot_item_reviews (
+        review_uid, item_uid, phase, spec_digest, candidate_digest,
+        profile_id, profile_digest, target_key, expected_oid, candidate_oid,
+        run_generation, approver_principal, created_at, updated_at
+      ) VALUES (?, ?, 'settled', ?, 'owner_accepted', NULL, NULL, NULL, NULL, NULL, ?, ?, ?, ?)
+    `).run(reviewUid, item.uid, computeItemSpecDigest(item), runGeneration, principal.approverPrincipal, now, now);
+    return reviewUid;
+  }
 
+  /** @param {any} command @param {any} principal @param {number} now */
+  function ownerAcceptInTx(command, principal, now) {
+    if (!principal.isOwner) throw new BotItemError('unauthorized', 'Direct owner acceptance requires an authenticated owner principal');
+    const item = requireItem(command.uid ?? command.id);
+    if (isClosedStatus(item.status)) throw new BotItemError('item_closed', `Item ${item.uid} is already closed`);
+    if (item.nodeKind !== 'task') throw new BotItemError('invalid_argument', 'Use status update to close a group item');
+    const { force, forceReason } = resolveOwnerForceReason(command, principal);
+    assertNoOpenBlocking(item, now, force ? { force: true, reason: forceReason } : {});
+    assertDependenciesSatisfied(db, item.uid);
+
+    const reviewUid = settleOwnerAcceptReviewInTx(item, command, principal, now);
+    assertVerdictClaimedIfRequired(db, item.uid, reviewUid, command);
     const tx = createTxContext(db, item.uid);
     const note = normalizeOptionalText(command.note, 'note', ITEM_LIMITS.note);
     const next = itemMutableState(item);
     next.status = 'done';
     next.acceptedReviewUid = reviewUid;
     next.closedAt = now;
-    next.closeNote = note;
+    next.closeNote = note ?? forceReason ?? null;
     next.questionEvent = null;
     next.leaseUntil = null;
     endSnooze(next, tx, principal.actor, now, 'closed');
     const closeEvent = tx.append('status', principal.actor, {
-      from: item.status,
-      to: 'done',
-      reviewUid,
+      from: item.status, to: 'done', reviewUid,
       ...(note ? { note } : {}),
+      ...(forceReason ? { reason: forceReason, forced: true } : {}),
     }, null, now);
     next.lastActivityAt = now;
     persistItemMeta(item, next, tx, now);
     markItemOwedMailSentStmt.run(item.uid);
-    const nextVersion = item.version + tx.versionDelta;
-    enqueueJournalOutboxInTx(db, item, next, nextVersion, now);
+    enqueueJournalOutboxInTx(db, item, next, item.version + tx.versionDelta, now);
     return { item: requireItem(item.uid), review: getReview(reviewUid), events: tx.events, closeEvent };
   }
 

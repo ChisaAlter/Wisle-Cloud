@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import {
   existsSync,
   mkdirSync,
@@ -157,77 +157,48 @@ if (externalEntry && existsSync(externalEntry)) {
           ? parsed.workspaces
           : fallback.workspaces;
       return { sessions, workspaces };
-    } catch {
-      return fallback;
+    } catch (cause) {
+      throw new Error('Cannot open the saved workspace index', { cause });
     }
   }
 
   const initialState = loadInitialState();
   const sessions = initialState.sessions;
   const workspaces = initialState.workspaces;
-  let cachedPlugin = null;
-  void loadSandboxPluginHelpers()
-    .then((p) => {
-      cachedPlugin = p;
-      for (const s of sessions) ensureSessionLogOnDisk(s, p);
-    })
-    .catch(() => {});
-
-  function ensureSessionLogOnDisk(record, pluginHelpers = cachedPlugin) {
-    if (!record || !record.sessionId || !pluginHelpers?.projectKey || !pluginHelpers?.encodeSegment) {
+  const pluginFile = PLUGIN_CANDIDATE_PATHS.find((candidate) => existsSync(candidate));
+  const { hydrateRecord, requestOf, sessionIdOf, snapshot, projections, applyRequest, ensureBlank } =
+    await import(pathToFileURL(join(dirname(pluginFile), 'runner-sessions.mjs')).href);
+  const { storeRunnerUpload, verifySandboxInternalAuth, publishedProject } = await loadSandboxPluginHelpers();
+  let whale;
+  async function serveWhale(req, res) {
+    const auth = verifySandboxInternalAuth(req, {
+      internalToken: configuredInternalToken, spaceId, allowInsecure: allowInsecureInternalAuth,
+    });
+    if (!auth.ok) {
+      res.writeHead(auth.status, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: false, code: auth.code }));
       return;
     }
-    try {
-      const resolvedCwd =
-        (typeof record.cwd === 'string' && record.cwd.trim()) ||
-        (dshHome ? join(dshHome, 'workspace') : `/wisle/spaces/${spaceId}`);
-      const sessionDir = join(
-        dshHome,
-        'sessions',
-        pluginHelpers.projectKey(resolvedCwd),
-        pluginHelpers.encodeSegment(record.sessionId),
-      );
-      const plainPath = join(sessionDir, 'session.v4.jsonl');
-      const zstdPath = join(sessionDir, 'session.v4.jsonl.zstd');
-      if (existsSync(plainPath) || existsSync(zstdPath)) return;
-      mkdirSync(sessionDir, { recursive: true });
-      const header = {
-        type: 'session',
-        version: 4,
-        id: record.sessionId,
-        createdAt: typeof record.createdAt === 'number' ? record.createdAt : record.updatedAt || Date.now(),
-        cwd: resolvedCwd,
-        isSeeded: Boolean(record.isSeeded),
-        delegationDepth: typeof record.delegationDepth === 'number' ? record.delegationDepth : 0,
-        ...(record.agentPreset ? { agentPreset: record.agentPreset } : {}),
-      };
-      const lines = [JSON.stringify(header)];
-      if (Array.isArray(record.events) && record.events.length > 0) {
-        for (const evt of record.events) lines.push(JSON.stringify(evt));
-      } else if (typeof record.title === 'string' && record.title.trim()) {
-        lines.push(
-          JSON.stringify({
-            type: 'session/title',
-            seq: 0,
-            time: header.createdAt,
-            data: { title: record.title.trim() },
-          }),
-        );
-      }
-      writeFileSync(plainPath, `${lines.join('\n')}\n`, 'utf8');
-    } catch {
-      // Best-effort initialization on read-only mounts
-    }
+    const moduleUrl = pathToFileURL(join(dirname(pluginFile), 'bot-domain.mjs')).href;
+    whale ??= import(moduleUrl).then((module) => module.openEmbeddedWhale(dshHome));
+    const rt = await whale;
+    await rt.http.handler(req, res, { principal: { kind: 'owner' } });
   }
+  const catalog = JSON.parse(process.env.WISLE_RUNNER_CATALOG || '{}');
+  const uploads = new Map();
+  // Upgrade old indices that filed imported projects in the synthetic space.
+  let reindexed = false;
+  for (const record of sessions) {
+    hydrateRecord(dshHome, record, { existingOnly: record.journalVersion === 4 });
+    if (indexProject(record).length) reindexed = true;
+  }
+  if (reindexed) persistState();
 
   function persistState() {
-    try {
-      const tmpPath = `${stateFilePath}.tmp`;
-      writeFileSync(tmpPath, JSON.stringify({ sessions, workspaces }, null, 2), 'utf8');
-      renameSync(tmpPath, stateFilePath);
-    } catch {
-      // Ignore best-effort state persistence errors on read-only mounts
-    }
+    for (const record of sessions) record.journalVersion = 4;
+    const tmpPath = `${stateFilePath}.tmp`;
+    writeFileSync(tmpPath, JSON.stringify({ sessions, workspaces }), { mode: 0o600, flush: true });
+    renameSync(tmpPath, stateFilePath);
   }
 
   function encodeWsText(text) {
@@ -291,14 +262,25 @@ if (externalEntry && existsSync(externalEntry)) {
     }
   }
 
-  function broadcastStreamFrame(endpoint, frameFactory) {
+  function broadcastStreamFrame(endpoint, frameFactory, sessionId) {
     for (const [ws, streams] of wsClients.entries()) {
       for (const [streamId, sub] of streams.entries()) {
-        if (sub.endpoint === endpoint) {
+        if (sub.endpoint === endpoint && (!sessionId || sessionIdOf(sub.payload) === sessionId)) {
           sendWsJson(ws, { type: 'item', streamId, value: frameFactory() });
         }
       }
     }
+  }
+
+  function publish(record, batch) {
+    persistState();
+    for (const event of batch) {
+      broadcastStreamFrame('session/follow', () => ({ type: 'event', event }), record.sessionId);
+    }
+    broadcastStreamFrame('session/control', () => ({
+      type: 'projection', sessionId: record.sessionId, seq: record.asOfSeq,
+      changes: Object.entries(projections(record).values).map(([key, val]) => ({ key, val })),
+    }));
   }
 
   function buildSessionSummary(record) {
@@ -309,16 +291,11 @@ if (externalEntry && existsSync(externalEntry)) {
       formatStatus: 'current',
       running: false,
       blank: Boolean(record.blank),
-      ...(record.workspaceId ? { workspaceId: record.workspaceId } : {}),
+      ...((!record.workspaceId || record.workspaceId === defaultWorkspaceId) &&
+        (record.cwd === dshHome || record.cwd === workspaceDir) ? { isScratch: true } : {}),
+      ...(record.workspaceId && record.workspaceId !== defaultWorkspaceId ? { workspaceId: record.workspaceId } : {}),
       ...(record.cwd ? { cwd: record.cwd } : {}),
-      projections: {
-        kind: 'sequenced',
-        asOfSeq: record.asOfSeq,
-        values: {
-          title: record.title,
-          sessionListMetadata: { blank: Boolean(record.blank) },
-        },
-      },
+      projections: { kind: 'sequenced', ...projections(record) },
     };
   }
 
@@ -332,7 +309,7 @@ if (externalEntry && existsSync(externalEntry)) {
       }
     }
     const now = Date.now();
-    const num = sessions.length + 1;
+    const num = randomUUID();
     const presentationTitle =
       input.presentation && typeof input.presentation === 'object' && typeof input.presentation.title === 'string'
         ? input.presentation.title
@@ -347,18 +324,25 @@ if (externalEntry && existsSync(externalEntry)) {
       title,
       createdAt: now,
       updatedAt: now,
-      asOfSeq: 1,
+      events: [
+        { type: 'session/title', seq: 0, time: now, data: { title, messageSeqs: [], source: { kind: 'user' } } },
+        ...(catalog.default ? [{ type: 'model/selection', seq: 1, time: now, data: catalog.default }] : []),
+      ],
       blank: input.blank === false ? false : true,
+      ...(typeof input.blankOperation === 'string' ? { blankOperation: input.blankOperation } : {}),
       workspaceId: typeof input.workspaceId === 'string' ? input.workspaceId : undefined,
-      cwd: typeof input.cwd === 'string' ? input.cwd : undefined,
+      // No project selected means the runner's scratch directory. Keep this
+      // identical to ensureBlank and the workspace/follow baseline.
+      cwd: typeof input.cwd === 'string' && input.cwd ? input.cwd
+        : workspaces.find((w) => w.workspaceId === input.workspaceId)?.path || dshHome,
       agentPreset: typeof input.agentPreset === 'string' ? input.agentPreset : undefined,
     };
+    hydrateRecord(dshHome, record);
     sessions.push(record);
-    ensureSessionLogOnDisk(record);
 
-    const targetWs =
-      (record.workspaceId && workspaces.find((w) => w.workspaceId === record.workspaceId)) ||
-      workspaces[0];
+    const targetWs = record.workspaceId
+      ? workspaces.find((w) => w.workspaceId === record.workspaceId)
+      : record.cwd === dshHome ? undefined : workspaces.find((w) => w.path === record.cwd);
     if (targetWs) {
       if (!targetWs.sessionIds.includes(record.sessionId)) {
         targetWs.sessionIds.push(record.sessionId);
@@ -391,95 +375,61 @@ if (externalEntry && existsSync(externalEntry)) {
     return { record, created: true };
   }
 
-  function materializeSession(payload) {
-    const input = payload && typeof payload === 'object' ? payload : {};
-    const sessionId = typeof input.sessionId === 'string' ? input.sessionId.trim() : '';
-    if (!sessionId) {
-      throw new Error('sessionId is required');
+  function indexProject(record) {
+    const project = publishedProject(dshHome, record.cwd);
+    const changed = [];
+    const target = project
+      ? workspaceFor(project).workspace
+      : workspaces.find(ws => ws.workspaceId === record.workspaceId);
+    if (!target) return changed;
+    for (const row of workspaces) {
+      const included = row.sessionIds.includes(record.sessionId);
+      if (row === target) {
+        if (included && record.workspaceId === row.workspaceId) continue;
+        record.workspaceId = row.workspaceId;
+        if (!included) row.sessionIds.push(record.sessionId);
+      } else if (included) {
+        row.sessionIds = row.sessionIds.filter(id => id !== record.sessionId);
+      } else continue;
+      row.updatedAt = new Date().toISOString();
+      changed.push(row);
     }
-    const now = Date.now();
-    const createdAt =
-      typeof input.createdAtMs === 'number' && Number.isFinite(input.createdAtMs)
-        ? input.createdAtMs
-        : now;
-    const updatedAt =
-      typeof input.updatedAtMs === 'number' && Number.isFinite(input.updatedAtMs)
-        ? input.updatedAtMs
-        : createdAt;
-    const rawEvents = Array.isArray(input.events) ? input.events : [];
-    const normalizedEvents = rawEvents
-      .filter((e) => e && typeof e === 'object' && typeof e.type === 'string')
-      .map((e, idx) => ({
-        seq: typeof e.seq === 'number' && Number.isFinite(e.seq) ? e.seq : idx,
-        type: e.type,
-        time: typeof e.time === 'number' && Number.isFinite(e.time) ? e.time : createdAt,
-        data: e.data ?? {},
-        ...(e.surfaceOp !== undefined ? { surfaceOp: e.surfaceOp } : {}),
-        ...(e.ignorable !== undefined ? { ignorable: Boolean(e.ignorable) } : {}),
-      }))
-      .sort((a, b) => a.seq - b.seq);
-    const resolvedCwd =
-      (typeof input.cwd === 'string' && input.cwd.trim()) ||
-      (dshHome ? `${dshHome}/workspace` : `/wisle/spaces/${spaceId}`);
-    const title = (typeof input.title === 'string' && input.title.trim()) || 'Sandbox Session';
-    const lineage = input.lineage && typeof input.lineage === 'object' ? input.lineage : {};
-
-    const hasContentEvents = normalizedEvents.some(
-      (e) => e.type !== 'session/title' && e.type !== 'session/presentation',
-    );
-    let existing = sessions.find((s) => s.sessionId === sessionId);
-    if (existing) {
-      existing.title = title;
-      existing.updatedAt = updatedAt;
-      existing.createdAt = existing.createdAt || createdAt;
-      existing.asOfSeq = Math.max(existing.asOfSeq || 0, normalizedEvents.length);
-      existing.blank = !hasContentEvents;
-      existing.cwd = resolvedCwd;
-      existing.events = normalizedEvents;
-      existing.isSeeded = Boolean(lineage.isSeeded);
-      existing.delegationDepth =
-        typeof lineage.delegationDepth === 'number' ? lineage.delegationDepth : 0;
-    } else {
-      existing = {
-        sessionId,
-        spaceId,
-        title,
-        createdAt,
-        updatedAt,
-        asOfSeq: Math.max(1, normalizedEvents.length),
-        blank: !hasContentEvents,
-        workspaceId: defaultWorkspaceId,
-        cwd: resolvedCwd,
-        agentPreset: typeof lineage.agentPreset === 'string' ? lineage.agentPreset : undefined,
-        isSeeded: Boolean(lineage.isSeeded),
-        delegationDepth: typeof lineage.delegationDepth === 'number' ? lineage.delegationDepth : 0,
-        events: normalizedEvents,
-      };
-      sessions.push(existing);
-    }
-    ensureSessionLogOnDisk(existing);
-
-    const targetWs = workspaces[0];
-    if (targetWs && !targetWs.sessionIds.includes(sessionId)) {
-      targetWs.sessionIds.push(sessionId);
-      targetWs.updatedAt = new Date(now).toISOString();
-    }
-    persistState();
-
-    return {
-      ok: true,
-      sessionId,
-      cwd: resolvedCwd,
-      eventCount: normalizedEvents.length,
-      attachmentCount: Array.isArray(input.attachments) ? input.attachments.length : 0,
-      verified: true,
-    };
+    return changed;
   }
 
-  function findOrCreateWorkspace(payload) {
+  // Publish the session and its verified membership in one durable index.
+  function indexActivatedSession(result) {
+    const { rawSessionId: sessionId, cwd } = result;
+    const previous = sessions.find(s => s.sessionId === sessionId);
+    const record = {
+      title: 'Sandbox Session', spaceId, sessionId, workspaceId: defaultWorkspaceId,
+      ...previous, cwd,
+    };
+    hydrateRecord(dshHome, record, { existingOnly: true });
+    if (result.workspaceSynced && !publishedProject(dshHome, record.cwd)) {
+      throw new Error('The activated workspace is missing');
+    }
+    const changed = indexProject(record);
+    if (previous) Object.assign(previous, record);
+    else sessions.push(record);
+    persistState();
+    for (const workspace of changed) {
+      broadcastStreamFrame('workspace/follow', () => ({ type: 'upsert', workspace }));
+    }
+    broadcastStreamFrame('$events', () => ({
+      type: 'emit', event: 'api-session/added', args: [buildSessionSummary(record)],
+    }));
+    return result.workspaceSynced ? { ...result, workspaceId: record.workspaceId } : result;
+  }
+
+  function workspaceFor(payload) {
     const input = payload && typeof payload === 'object' ? payload : {};
-    const rawPath = typeof input.path === 'string' && input.path.trim() ? input.path.trim() : dshHome;
-    const existing = workspaces.find((w) => w.path === rawPath);
+    const requested = typeof input.path === 'string' && input.path.trim() ? input.path.trim() : dshHome;
+    // Project metadata is scoped to this home. Use the same canonical path
+    // for activation, lookup and creation even when the home has an alias.
+    const rawPath = publishedProject(dshHome, requested)?.path ?? requested;
+    const existing = workspaces.find(w => w.path === rawPath ||
+      publishedProject(dshHome, w.path)?.path === rawPath);
     if (existing) {
       return { workspace: existing, created: false };
     }
@@ -499,52 +449,34 @@ if (externalEntry && existsSync(externalEntry)) {
       updatedAt: nowIso,
     };
     workspaces.push(workspace);
-    persistState();
-    broadcastStreamFrame('workspace/follow', () => ({ type: 'upsert', workspace }));
     return { workspace, created: true };
   }
 
-  function buildControlProjections() {
-    const projections = {};
-    for (const s of sessions) {
-      projections[s.sessionId] = {
-        asOfSeq: s.asOfSeq,
-        values: {
-          title: s.title,
-          sessionListMetadata: { blank: Boolean(s.blank) },
-        },
-      };
+  function findOrCreateWorkspace(payload) {
+    const result = workspaceFor(payload);
+    if (result.created) {
+      persistState();
+      broadcastStreamFrame('workspace/follow', () => ({ type: 'upsert', workspace: result.workspace }));
     }
-    return projections;
+    return result;
+  }
+
+  function buildControlProjections() {
+    return Object.fromEntries(sessions.map((record) => [record.sessionId, projections(record)]));
   }
 
   function dispatchHarnessRpc(method, payload) {
-    const input = payload && typeof payload === 'object' ? payload : {};
+    const input = requestOf(payload);
+    if (method === 'models/catalog' && catalog.groups) return { handled: true, value: catalog };
     if (method === 'session/list') {
       return { handled: true, value: { items: sessions.map(buildSessionSummary) } };
     }
-    if (
-      method === 'session/send' ||
-      method === 'session/prompt' ||
-      method === 'turn/start' ||
-      method === 'message/send' ||
-      method === 'agent/prompt' ||
-      method === 'agent/run'
-    ) {
-      const targetId = typeof input.sessionId === 'string' ? input.sessionId : '';
-      const found = targetId ? sessions.find((s) => s.sessionId === targetId) : null;
-      if (found && found.blank) {
-        found.blank = false;
-        found.updatedAt = Date.now();
-        found.asOfSeq = (found.asOfSeq || 1) + 1;
-        persistState();
-        broadcastStreamFrame('session/control', () => ({
-          type: 'projection',
-          sessionId: found.sessionId,
-          seq: found.asOfSeq,
-          changes: [{ key: 'sessionListMetadata', val: { blank: false } }],
-        }));
-      }
+    if (['session/selectModel', 'session/prompt', 'session/rename'].includes(method)) {
+      const record = sessions.find((s) => s.sessionId === sessionIdOf(payload));
+      return applyRequest({ home: dshHome, record, method, request: input, catalog, uploads, publish });
+    }
+    if (method === 'session/ensureBlank') {
+      return ensureBlank({ request: input, home: dshHome, workspaces, sessions, create: findOrCreateSession, summarize: buildSessionSummary });
     }
     if (method === 'session/create') {
       const { record } = findOrCreateSession(input);
@@ -560,21 +492,8 @@ if (externalEntry && existsSync(externalEntry)) {
       };
     }
     if (method === 'session/projections') {
-      const targetId = typeof input.sessionId === 'string' ? input.sessionId : '';
-      const found = sessions.find((s) => s.sessionId === targetId);
-      return {
-        handled: true,
-        value: found
-          ? {
-              kind: 'sequenced',
-              asOfSeq: found.asOfSeq,
-              values: {
-                title: found.title,
-                sessionListMetadata: { blank: Boolean(found.blank) },
-              },
-            }
-          : null,
-      };
+      const found = sessions.find((s) => s.sessionId === sessionIdOf(payload));
+      return { handled: true, value: found ? { kind: 'sequenced', ...projections(found) } : null };
     }
     if (method === 'session/search') {
       const query = typeof input.query === 'string' ? input.query.trim().toLowerCase() : '';
@@ -634,6 +553,11 @@ if (externalEntry && existsSync(externalEntry)) {
 
   const server = http.createServer((req, res) => {
     const url = new URL(req.url || '/', 'http://127.0.0.1');
+    if (req.method === 'GET' && url.pathname === '/api/models/catalog' && process.env.WISLE_RUNNER_CATALOG) {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(process.env.WISLE_RUNNER_CATALOG);
+      return;
+    }
     if (url.pathname === '/healthz') {
       res.writeHead(200, { 'content-type': 'application/json' });
       res.end(
@@ -651,9 +575,31 @@ if (externalEntry && existsSync(externalEntry)) {
       return;
     }
 
+    if (url.pathname === '/dsh-bots/rpc' || url.pathname === '/dsh-bots/events') {
+      void serveWhale(req, res).catch(() => {
+        if (!res.headersSent) res.writeHead(503, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: { code: 'bots_runtime_unavailable' } }));
+      });
+      return;
+    }
     const chunks = [];
     req.on('data', (c) => chunks.push(c));
     req.on('end', () => {
+      if (req.method === 'POST' && url.pathname === '/api/session/uploadFileBinary') {
+        const sessionId = url.searchParams.get('sessionId');
+        res.writeHead(200, { 'content-type': 'application/json' });
+        try {
+          if (!sessions.some((row) => row.sessionId === sessionId)) throw new Error('Unknown session');
+          const value = storeRunnerUpload(dshHome, sessionId, Buffer.concat(chunks),
+            url.searchParams.get('name'), url.searchParams.get('mediaType'));
+          uploads.set(value.receiptId, { sessionId, content: value.image
+            ? { type: 'image', attachment: value.image } : { type: 'file', attachment: value.file } });
+          res.end(JSON.stringify({ ok: true, value }));
+        } catch {
+          res.end(JSON.stringify({ ok: false, error: { code: 'file-upload/rejected', message: 'File rejected', details: {} } }));
+        }
+        return;
+      }
       let body = null;
       const raw = Buffer.concat(chunks).toString('utf8');
       if (raw) {
@@ -684,6 +630,12 @@ if (externalEntry && existsSync(externalEntry)) {
               return;
             }
 
+            if (url.pathname === '/_wisle/runtime/prepare-stop') {
+              // This runner acknowledges prompts only after synchronous append.
+              res.writeHead(200, { 'content-type': 'application/json' });
+              res.end(JSON.stringify({ ok: true }));
+              return;
+            }
             if (url.pathname === '/_wisle/sessions/materialize') {
               const result = await plugin.handleMaterializeSession({
                 dshHome,
@@ -691,27 +643,13 @@ if (externalEntry && existsSync(externalEntry)) {
                 configuredSpaceId: spaceId,
                 body,
               });
-              if (!result.staged) {
-                materializeSession({
-                  ...(body && typeof body === 'object' ? body : {}),
-                  sessionId: result.rawSessionId,
-                  cwd: result.cwd,
-                });
-              }
+              const published = result.staged ? result : indexActivatedSession(result);
               res.writeHead(200, { 'content-type': 'application/json' });
-              res.end(JSON.stringify(result));
+              res.end(JSON.stringify(published));
               return;
             }
 
             if (url.pathname === '/_wisle/sessions/export-active') {
-              const reqSid =
-                (typeof body?.sessionId === 'string' && body.sessionId.trim()) ||
-                (typeof body?.rawSessionId === 'string' && body.rawSessionId.trim()) ||
-                '';
-              const memSession = reqSid ? sessions.find((s) => s.sessionId === reqSid) : null;
-              if (memSession) {
-                ensureSessionLogOnDisk(memSession, plugin);
-              }
               const result = await plugin.handleExportActiveSession({
                 dshHome,
                 workspaceRoot: workspaceDir,
@@ -728,30 +666,14 @@ if (externalEntry && existsSync(externalEntry)) {
                 workspaceRoot: workspaceDir,
                 body,
               });
-              const exported = await plugin.handleExportActiveSession({
-                dshHome,
-                workspaceRoot: workspaceDir,
-                body: { sessionId: result.rawSessionId },
-              }).catch(() => null);
-              if (exported) {
-                materializeSession({
-                  sessionId: exported.rawSessionId,
-                  cwd: exported.cwd,
-                  title: exported.title,
-                  createdAtMs: exported.createdAtMs,
-                  updatedAtMs: exported.updatedAtMs,
-                  lineage: exported.lineage,
-                  events: exported.events,
-                  attachments: exported.attachments,
-                });
-              }
+              const published = indexActivatedSession(result);
               res.writeHead(200, { 'content-type': 'application/json' });
-              res.end(JSON.stringify(result));
+              res.end(JSON.stringify(published));
               return;
             }
 
             if (url.pathname === '/_wisle/sessions/discard') {
-              const result = plugin.handleDiscardStaging({
+              const result = await plugin.discardTransfer({
                 dshHome,
                 body,
               });
@@ -772,7 +694,7 @@ if (externalEntry && existsSync(externalEntry)) {
             }
 
             if (url.pathname === '/_wisle/bots/state-stage') {
-              const result = plugin.handleBotStateStage({
+              const result = await plugin.stageBotTransfer({
                 dshHome,
                 body,
               });
@@ -782,7 +704,7 @@ if (externalEntry && existsSync(externalEntry)) {
             }
 
             if (url.pathname === '/_wisle/bots/state-activate') {
-              const result = plugin.handleBotStateActivate({
+              const result = await plugin.handleBotStateActivate({
                 dshHome,
                 body,
               });
@@ -792,7 +714,7 @@ if (externalEntry && existsSync(externalEntry)) {
             }
 
             if (url.pathname === '/_wisle/bots/state-export') {
-              const result = plugin.handleBotStateExport({
+              const result = await plugin.exportBotTransfer({
                 dshHome,
                 body,
               });
@@ -882,7 +804,12 @@ if (externalEntry && existsSync(externalEntry)) {
           typeof body.method === 'string' && body.method
             ? body.method
             : url.pathname.slice('/api/'.length);
-        const dispatched = dispatchHarnessRpc(rpcMethod, body.payload);
+        let dispatched;
+        try {
+          dispatched = dispatchHarnessRpc(rpcMethod, body.payload);
+        } catch {
+          dispatched = { handled: true, error: { code: 'gateway/internal', message: 'Session request failed', details: {} } };
+        }
         res.writeHead(200, { 'content-type': 'application/json' });
         if (dispatched.handled && dispatched.error) {
           res.end(
@@ -1020,12 +947,7 @@ if (externalEntry && existsSync(externalEntry)) {
                   },
                 });
               } else if (endpoint === 'session/follow') {
-                const p = msg.payload && typeof msg.payload === 'object' ? msg.payload : {};
-                const addr = p.address && typeof p.address === 'object' ? p.address : {};
-                const reqSessionId =
-                  (typeof addr.sessionId === 'string' && addr.sessionId) ||
-                  (typeof p.sessionId === 'string' && p.sessionId) ||
-                  '';
+                const reqSessionId = sessionIdOf(msg.payload);
                 const found = sessions.find((s) => s.sessionId === reqSessionId);
                 if (!found) {
                   streams.delete(msg.streamId);
@@ -1039,35 +961,7 @@ if (externalEntry && existsSync(externalEntry)) {
                     },
                   });
                 } else {
-                  const records = Array.isArray(found.events) ? found.events : [];
-                  sendWsJson(socket, {
-                    type: 'item',
-                    streamId: msg.streamId,
-                    value: {
-                      type: 'snapshot',
-                      header: {
-                        type: 'session',
-                        version: 4,
-                        id: found.sessionId,
-                        createdAt: found.createdAt || found.updatedAt,
-                        cwd: found.cwd || (dshHome ? `${dshHome}/workspace` : `/wisle/spaces/${spaceId}`),
-                        isSeeded: Boolean(found.isSeeded),
-                        delegationDepth: found.delegationDepth || 0,
-                      },
-                      projections: {
-                        kind: 'sequenced',
-                        asOfSeq: found.asOfSeq,
-                        values: {
-                          title: found.title,
-                          sessionListMetadata: { blank: Boolean(found.blank) },
-                        },
-                      },
-                      cursor: records.length,
-                      records,
-                      hasMore: false,
-                      assistantStream: { revision: 0, text: '', thinking: '' },
-                    },
-                  });
+                  sendWsJson(socket, { type: 'item', streamId: msg.streamId, value: snapshot(found, msg.payload) });
                 }
               } else if (endpoint === 'sessionStatus/follow') {
                 sendWsJson(socket, {
@@ -1106,6 +1000,7 @@ if (externalEntry && existsSync(externalEntry)) {
   });
 
   const shutdown = () => {
+    void whale?.then((rt) => rt.close()).catch(() => {});
     for (const ws of wsClients.keys()) {
       try {
         ws.destroy();

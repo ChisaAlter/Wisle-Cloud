@@ -34,6 +34,7 @@ export const LIVE_SHARE_QUOTAS = {
   offlineGraceMs: 10_000,
   maxConcurrentStreamsPerTunnel: 32,
   maxStreamOutboxBytes: 1_048_576, // 1 MiB
+  maxSingleSnapshotFrameBytes: 8 * 1024 * 1024, // 8 MiB single snapshot/baseline frame when idle
   orphanSweeperIntervalMs: 30_000,
   searchFanOutTimeoutMs: 1_800,
 } as const;

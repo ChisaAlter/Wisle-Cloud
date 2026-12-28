@@ -4,11 +4,20 @@
  * Every item mutation routes through `itemsStore.applyItemCommand` with a host-authenticated
  * owner principal (never trusting `p.actor`).
  */
+import path from 'node:path';
 import { createGitWorktreeManager } from 'dsh-shared/git-worktree';
+import { botMetaDir } from './fs-home.js';
 import {
   parseCandidateDigest,
   resolveExpectedSourceTreeOidForPublish,
 } from './items-reviews.js';
+import { listRegisteredWorkspacesSync } from './service-projects.js';
+import {
+  isStrictlyInsideDir,
+  isSymlinkPath,
+  managedWorktreeRoots,
+  resolveCanonicalPath,
+} from './worktree-boundary.js';
 
 /** @param {any} p */
 function buildOwnerItemsListQuery(p = {}) {
@@ -83,30 +92,75 @@ function reviewError(message, code = 'review_candidate_mismatch') {
   return Object.assign(new Error(message), { code });
 }
 
+/** @param {string} message */
+function boundaryError(message) {
+  return Object.assign(new Error(message), { code: 'invalid_worktree_boundary' });
+}
+
+/** @param {any} runtime */
+function resolveRuntimeMetaRoot(runtime) {
+  if (runtime?.dshHome) return botMetaDir(runtime.dshHome);
+  return typeof runtime?.metaRoot === 'string' && runtime.metaRoot.trim() ? runtime.metaRoot.trim() : null;
+}
+
+/** @param {string} a @param {string} b */
+function sameCanonicalPath(a, b) {
+  return resolveCanonicalPath(a) === resolveCanonicalPath(b);
+}
+
+/** @param {any[]} rows @param {string} target */
+function matchesRowRepoRoot(rows, target) {
+  return rows.some((row) => Boolean(row?.repoRoot) && resolveCanonicalPath(row.repoRoot) === target);
+}
+
+/** @param {any} runtime @param {string} repoPath @param {string | null} metaRoot */
+function isKnownRepoPath(runtime, repoPath, metaRoot) {
+  if (!repoPath) return false;
+  const target = resolveCanonicalPath(repoPath);
+  const workStore = runtime.workStore ?? {};
+  const wtRows = typeof workStore.listWorktreeRecords === 'function' ? (workStore.listWorktreeRecords({ limit: 500 }) ?? []) : [];
+  if (matchesRowRepoRoot(wtRows, target)) return true;
+  const execRows = typeof workStore.listExecutions === 'function' ? (workStore.listExecutions({ limit: 500 }) ?? []) : [];
+  if (matchesRowRepoRoot(execRows, target)) return true;
+  const workspaces = listRegisteredWorkspacesSync(runtime, {
+    dshHome: runtime.dshHome || undefined,
+    extraForbiddenRoots: metaRoot ? [metaRoot] : [],
+  });
+  return workspaces.some((ws) => ws?.kind !== 'cloud' && typeof ws?.path === 'string' && ws.path && resolveCanonicalPath(ws.path) === target);
+}
+
 /** @param {any} review @param {any} p @param {string} repoPath @param {string} targetRef */
 function assertReviewBinding(review, p, repoPath, targetRef) {
+  const pathFields = new Set(['repoPath', 'worktreePath']);
   for (const [field, frozen] of Object.entries({
     repoPath, targetRef, expectedTargetOid: review.expectedOid, itemUid: review.itemUid,
     dispatchId: review.dispatchId, worktreePath: review.worktreePath, branchName: review.branchName,
   })) {
-    if (p[field] && frozen && p[field] !== frozen) throw reviewError('Review binding changed: ' + field);
+    if (!p[field] || !frozen) continue;
+    const matches = pathFields.has(field) ? sameCanonicalPath(p[field], frozen) : p[field] === frozen;
+    if (!matches) throw reviewError('Review binding changed: ' + field);
   }
-  if (p.reviewUid && p.dispatchId && !review.dispatchId) throw reviewError('Dispatch not bound to this review');
-  if (p.reviewUid && review.targetKey && (p.worktreePath && !review.worktreePath || p.branchName && !review.branchName)) {
+  if (p.dispatchId && !review.dispatchId) throw reviewError('Dispatch not bound to this review');
+  if ((p.worktreePath && !review.worktreePath) || (p.branchName && !review.branchName)) {
     throw reviewError('Worktree not bound to this review');
   }
 }
 
-/** @param {any} review @param {any} p */
-function frozenTarget(review, p) {
+/** @param {any} runtime @param {any} review @param {any} p */
+function frozenTarget(runtime, review, p) {
   const key = review.targetKey || '';
   const sep = key.lastIndexOf('::');
-  const repoPath = sep > 0 ? key.slice(0, sep) : p.repoPath;
+  const callerRepo = firstTrimmed(p.repoPath);
+  const repoPath = sep > 0 ? key.slice(0, sep) : callerRepo;
   const targetRef = sep > 0 ? key.slice(sep + 2) : (p.targetRef || 'HEAD');
   assertReviewBinding(review, p, repoPath, targetRef);
+  if (sep <= 0 && callerRepo && !isKnownRepoPath(runtime, callerRepo, resolveRuntimeMetaRoot(runtime))) {
+    throw boundaryError(`Refusing unregistered repository path: ${callerRepo}`);
+  }
   return {
     activeReview: review, itemUid: review.itemUid, repoPath, targetRef, botId: review.submittedBy?.botId,
-    dispatchId: review.dispatchId || null, worktreePath: review.worktreePath || (!key && p.worktreePath) || null,
+    dispatchId: review.dispatchId || null, worktreePath: review.worktreePath || null,
+    trackedWorktreePath: review.worktreePath || null,
     baseRef: review.expectedOid || review.baseRef || undefined, branchName: review.branchName || null,
   };
 }
@@ -123,23 +177,103 @@ function resolveWorkTarget(runtime, p) {
   if ((requested && requested.itemUid !== itemUid) || (linked && linked !== itemUid)) throw reviewError('Review or dispatch belongs to another item');
   const activeReview = itemUid ? runtime.itemsStore.getActiveReview(itemUid) : null;
   if (requested && activeReview?.reviewUid !== requested.reviewUid) throw reviewError('Submission changed. Reload the item.', 'review_changed');
-  if (activeReview?.kind === 'code') return frozenTarget(activeReview, params);
+  if (activeReview?.kind === 'code') return frozenTarget(runtime, activeReview, params);
   if (requested) throw reviewError('Report reviews do not use Git');
   return unreviewedTarget(runtime, params, direct, itemUid, activeReview);
 }
 
+/**
+ * Validate caller-supplied overrides against a tracked worktree/execution record.
+ * @param {{ repoPath: string, worktreePath: string, branchName: string }} caller
+ * @param {{ repoRoot: string, worktreePath: string, branchName: string }} tracked
+ */
+function assertTrackedTargetConsistency(caller, tracked) {
+  if (caller.worktreePath && (!tracked.worktreePath || !sameCanonicalPath(caller.worktreePath, tracked.worktreePath))) {
+    throw boundaryError('Caller worktreePath does not match tracked worktree record.');
+  }
+  if (caller.repoPath && (!tracked.repoRoot || !sameCanonicalPath(caller.repoPath, tracked.repoRoot))) {
+    throw boundaryError('Caller repoPath does not match tracked worktree record.');
+  }
+  if (caller.branchName && (!tracked.branchName || caller.branchName !== tracked.branchName)) {
+    throw boundaryError('Caller branchName does not match tracked worktree record.');
+  }
+  if (tracked.worktreePath && isSymlinkPath(tracked.worktreePath)) {
+    throw boundaryError(`Refusing symbolic link worktree path: ${tracked.worktreePath}`);
+  }
+}
+
+/**
+ * Validate an untracked caller worktreePath inside `<metaRoot>/worktrees` and resolve
+ * any existing tracked record matching its directory name.
+ * @param {any} runtime
+ * @param {string} callerWt
+ * @param {string | null} metaRoot
+ */
+function lookupTrackedByWorktreePath(runtime, callerWt, metaRoot) {
+  if (!metaRoot) {
+    throw boundaryError(`Refusing untracked worktree path without managed root: ${callerWt}`);
+  }
+  const worktreesRoot = path.join(metaRoot, 'worktrees');
+  if (isSymlinkPath(callerWt) || !isStrictlyInsideDir(worktreesRoot, callerWt)) {
+    throw boundaryError(`Refusing worktree path outside managed directory: ${callerWt}`);
+  }
+  const rel = path.relative(resolveCanonicalPath(worktreesRoot), resolveCanonicalPath(callerWt));
+  const dirDispatchId = rel.split(path.sep)[0] || '';
+  if (!dirDispatchId) return null;
+  const byDir = lookupDispatchContext(runtime, dirDispatchId);
+  if (!byDir.worktreeRec && !byDir.execRec) return null;
+  return { dispatchId: dirDispatchId, ctx: byDir };
+}
+
 /** @param {any} runtime @param {any} params @param {any} direct @param {string | null} itemUid @param {any} activeReview */
 function unreviewedTarget(runtime, params, direct, itemUid, activeReview) {
-  const dispatchId = firstTrimmed(params.dispatchId) || resolveDispatchIdFromItem(runtime, itemUid || '', params.botId);
-  const { worktreeRec, execRec, workRec } = params.dispatchId ? direct : lookupDispatchContext(runtime, dispatchId);
-  const wt = worktreeRec ?? {};
-  const ex = execRec ?? {};
+  let dispatchId = firstTrimmed(params.dispatchId) || resolveDispatchIdFromItem(runtime, itemUid || '', params.botId);
+  let ctx = params.dispatchId ? direct : lookupDispatchContext(runtime, dispatchId);
+  const caller = {
+    repoPath: firstTrimmed(params.repoPath),
+    worktreePath: firstTrimmed(params.worktreePath),
+    branchName: firstTrimmed(params.branchName),
+  };
+  const metaRoot = resolveRuntimeMetaRoot(runtime);
+
+  if (!ctx.worktreeRec && !ctx.execRec && caller.worktreePath) {
+    const matched = lookupTrackedByWorktreePath(runtime, caller.worktreePath, metaRoot);
+    if (matched) {
+      dispatchId = matched.dispatchId;
+      ctx = matched.ctx;
+    }
+  }
+
+  const wt = ctx.worktreeRec ?? {};
+  const ex = ctx.execRec ?? {};
+  const tracked = {
+    repoRoot: firstTrimmed(wt.repoRoot, ex.repoRoot),
+    worktreePath: firstTrimmed(wt.worktreePath, ex.worktreePath),
+    branchName: firstTrimmed(wt.branchName, ex.branchName),
+  };
+  const hasTracked = Boolean(ctx.worktreeRec || ctx.execRec);
+
+  if (hasTracked) {
+    assertTrackedTargetConsistency(caller, tracked);
+    return {
+      dispatchId, botId: firstTrimmed(ctx.workRec?.botId, wt.botId, ex.botId),
+      repoPath: tracked.repoRoot, worktreePath: tracked.worktreePath,
+      trackedWorktreePath: tracked.worktreePath || null,
+      branchName: tracked.branchName || null,
+      baseRef: firstTrimmed(params.baseRef, wt.baseSha, ex.baseSha) || undefined,
+      itemUid, activeReview,
+    };
+  }
+
+  if (caller.repoPath && !isKnownRepoPath(runtime, caller.repoPath, metaRoot)) {
+    throw boundaryError(`Refusing unregistered repository path: ${caller.repoPath}`);
+  }
   return {
-    dispatchId, botId: firstTrimmed(workRec?.botId, ex.botId),
-    repoPath: firstTrimmed(params.repoPath, wt.repoRoot, ex.repoRoot),
-    worktreePath: firstTrimmed(params.worktreePath, wt.worktreePath, ex.worktreePath),
-    branchName: firstTrimmed(params.branchName, wt.branchName, ex.branchName) || null,
-    baseRef: firstTrimmed(params.baseRef, wt.baseSha, ex.baseSha) || undefined,
+    dispatchId, botId: firstTrimmed(ctx.workRec?.botId),
+    repoPath: caller.repoPath, worktreePath: caller.worktreePath,
+    trackedWorktreePath: null,
+    branchName: null,
+    baseRef: firstTrimmed(params.baseRef) || undefined,
     itemUid, activeReview,
   };
 }
@@ -180,6 +314,7 @@ export function buildItemRpcHandlers(runtime, ownerPrincipal, triggerOwedMail, s
       status: p?.status,
       reason: p?.reason,
       note: p?.note,
+      ...(p?.force === true ? { force: true } : {}),
       requestId: p?.requestId,
     });
     const affected = [...new Set((res.updated ?? []).map((/** @type {any} */ i) => i.ownerBotId))];
@@ -317,6 +452,29 @@ export function buildItemRpcHandlers(runtime, ownerPrincipal, triggerOwedMail, s
     },
     'bots.items.link': (/** @type {any} */ p) => {
       const res = hostAdapter.apply({ type: 'link', uid: p?.uid ?? p?.id, links: p?.links ?? [] });
+      eventBus.emit({ botIds: [res.item.ownerBotId], kinds: ['items'] });
+      return res;
+    },
+    'bots.items.recordVerdict': (/** @type {any} */ p) => {
+      const res = hostAdapter.apply({
+        type: 'record_review_verdict',
+        uid: p?.uid ?? p?.id,
+        reviewUid: p?.reviewUid,
+        verdict: p?.verdict,
+        requireClaim: p?.requireClaim === true,
+        summary: p?.summary ?? p?.note,
+      });
+      eventBus.emit({ botIds: [res.item.ownerBotId], kinds: ['items'] });
+      return res;
+    },
+    'bots.items.claimVerdict': (/** @type {any} */ p) => {
+      const res = hostAdapter.apply({
+        type: 'claim_review_verdict',
+        uid: p?.uid ?? p?.id,
+        reviewUid: p?.reviewUid,
+        note: p?.note ?? p?.reason,
+        ...(p?.overrideBlocking === true ? { overrideBlocking: true } : {}),
+      });
       eventBus.emit({ botIds: [res.item.ownerBotId], kinds: ['items'] });
       return res;
     },
@@ -469,10 +627,13 @@ async function reclaimWorktreeIfNeeded(runtime, gitManager, target, allowFallbac
   }
   const shouldReclaim = Boolean(target.worktreePath) || (allowFallbackBranch && Boolean(target.branchName));
   if (!shouldReclaim) return null;
+  const metaRoot = resolveRuntimeMetaRoot(runtime);
+  const managedRoots = managedWorktreeRoots(metaRoot, target.trackedWorktreePath || null);
   const cleanup = await gitManager.reclaim({
     repoPath: target.repoPath || undefined,
     worktreePath: target.worktreePath || undefined,
     branchName: target.branchName || undefined,
+    managedRoots,
     force: true,
   });
   if (cleanup?.ok && target.dispatchId) runtime.workStore?.markWorktreeCleaned?.(target.dispatchId);

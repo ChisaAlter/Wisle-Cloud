@@ -15,6 +15,25 @@ import { taskLimits } from './task-store.js';
 import { startTaskWorker } from './task-worker.js';
 import { formatStructuredReceipt } from './task-card-schema.js';
 
+const TASK_STATE_LABELS = Object.freeze({
+  pending: '等待中',
+  starting: '启动中',
+  running: '运行中',
+  waiting_approval: '等待审批',
+  waiting_input: '等待回答',
+  stopping: '正在停止',
+  review: '待验收',
+  completed: '已完成',
+  cancelled: '已取消',
+  failed: '执行失败',
+  interrupted: '已中断',
+});
+
+/** @param {string} state */
+function formatTaskStateLabel(state) {
+  return /** @type {Record<string, string>} */ (TASK_STATE_LABELS)[state] ?? state;
+}
+
 export const RECURSIVE_DENY_TOOLS = new Set([
   'subagent',
   'subagent_fork',
@@ -164,7 +183,7 @@ export async function bindTaskDelegatedApproval({ ctx, agent, ownerSessionId, la
       ctx,
       agent,
       owner,
-      label: String(label || '受管任务').slice(0, 120),
+      label: String(label || '后台任务').slice(0, 120),
       validate,
     });
   } catch (error) {
@@ -216,7 +235,7 @@ export async function deliverStructuredReceipt(ctx, scope, card, run) {
       source: {
         kind: 'dsh-whale:todo-receipt',
         form: 'notice',
-        summary: `任务「${card.title}」${card.state}`,
+        summary: `任务「${card.title}」：${formatTaskStateLabel(card.state)}`,
         cardId: card.id,
         receiptId,
       },
@@ -259,7 +278,7 @@ export async function executeReadonlyBriefRun({
 }) {
   const files = Array.isArray(card.files) ? card.files : [];
   if (!files.length) {
-    throw new Error('readonly-brief 任务需要至少一个待阅读的文本文件（files）。');
+    throw new Error('该任务至少需要一个文本文件（files）。');
   }
   const explicitAllowed = Array.isArray(card.origin?.allowedFiles) && card.origin.allowedFiles.length
     ? card.origin.allowedFiles
@@ -304,7 +323,7 @@ export async function executeReadonlyBriefRun({
     validate: async () => { assertCurrent(); },
     request: async () => {
       assertCurrent();
-      if (execution.requests >= taskLimits.maxRequests) throw new Error('任务模型请求达到上限。');
+      if (execution.requests >= taskLimits.maxRequests) throw new Error('任务模型请求次数已达上限，任务已停止。');
       execution.requests += 1;
     },
     read: async (inputId, bytes) => {

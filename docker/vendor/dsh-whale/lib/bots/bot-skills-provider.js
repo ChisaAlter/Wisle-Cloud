@@ -12,6 +12,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { botMetaDir, botsRootDir } from './fs-home.js';
+import { readCordisService } from './cordis-service.js';
 
 const SKILL_NAME_RE = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 const BOT_OWN_SKILL_RANK = 210;
@@ -182,7 +183,7 @@ export function createBotSkillsProvider(getRuntime, options = {}) {
  * @returns {() => void}
  */
 export function installBotSkillsProvider(ctx, getRuntime, options = {}) {
-  const skills = ctx?.get?.('skills') ?? ctx?.skills ?? null;
+  const skills = readCordisService(ctx, 'skills');
   if (typeof skills?.registerProvider !== 'function') return () => {};
   const off = skills.registerProvider((/** @type {any} */ control) => createBotSkillsProvider(getRuntime, {
     ...options,

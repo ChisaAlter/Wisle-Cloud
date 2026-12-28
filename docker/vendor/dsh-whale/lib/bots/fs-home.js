@@ -470,11 +470,18 @@ export function readHomeFile(homeDir, relPath, options = {}) {
   return fs.readFileSync(full, 'utf8');
 }
 
-/** @param {string} homeDir @param {string} relPath @param {string} content @param {{ botId?: string }} [options] */
+/** @param {string} homeDir @param {string} relPath @param {string} content @param {{ botId?: string, allowManaged?: boolean }} [options] */
 export function writeHomeFile(homeDir, relPath, content, options = {}) {
   if (typeof content !== 'string') throw new BotFsError('invalid_argument', 'File content must be a string');
   if (options.botId) assertFolderOwnedByBot(homeDir, options.botId);
   const full = resolveSafeHomePath(homeDir, relPath);
+  // `resolveSafeHomePath` returns a path under the real home directory, so the
+  // managed-path check must be relative to that same real root rather than the
+  // caller's (possibly symlinked) homeDir.
+  const resolvedRel = path.relative(fs.realpathSync(homeDir), full);
+  if (!options.allowManaged && isManagedBotHomeRelPath(resolvedRel)) {
+    throw new BotFsError('managed_file_read_only', `Refusing to overwrite host-managed bot file: ${relPath}`);
+  }
   writeAtomicFile(full, content);
   return { path: full, bytes: Buffer.byteLength(content, 'utf8') };
 }

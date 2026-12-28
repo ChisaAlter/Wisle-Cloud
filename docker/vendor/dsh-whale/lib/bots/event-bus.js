@@ -439,14 +439,21 @@ export function createBotsEventBus({
     try {
       const needsYou = typeof getNeedsYou === 'function' ? getNeedsYou() : undefined;
       if (needsYou && typeof needsYou.then === 'function') {
-        void Promise.resolve(needsYou).then((resolved) => {
-          if (closed || res.writableEnded || res.destroyed) return;
-          try {
-            res.write(formatFrame('ready', { ok: true, ...(resolved ? { needsYou: resolved } : {}), ts: Date.now() }));
-          } catch {
+        void Promise.resolve(needsYou)
+          .then((resolved) => {
+            if (closed || res.writableEnded || res.destroyed) return;
+            try {
+              res.write(formatFrame('ready', { ok: true, ...(resolved ? { needsYou: resolved } : {}), ts: Date.now() }));
+            } catch {
+              sseClients.delete(res);
+            }
+          })
+          .catch(() => {
             sseClients.delete(res);
-          }
-        });
+            if (!res.writableEnded && !res.destroyed) {
+              try { res.end(); } catch { /* Best-effort SSE teardown after ready rejection. */ }
+            }
+          });
       } else {
         res.write(formatFrame('ready', { ok: true, ...(needsYou ? { needsYou } : {}), ts: Date.now() }));
       }

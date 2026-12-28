@@ -1,3 +1,4 @@
+import { eventLinks, validateReplacements } from './event-links.js';
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import {
   existsSync,
@@ -45,6 +46,7 @@ export interface SessionMaterializeEvent {
   time: number;
   data: unknown;
   surfaceOp?: unknown;
+  sourceEventSeqs?: number[];
   ignorable?: boolean;
 }
 
@@ -76,6 +78,7 @@ export interface SessionMaterializePayload {
   attachments: SessionMaterializeAttachment[];
   blobs: Record<string, string>;
   staging?: boolean;
+  sealedEventCount?: number;
   operationId?: string;
   rootDigest?: string;
   targetInstanceId?: string;
@@ -130,6 +133,7 @@ export interface ActivateStagedSessionResult {
   ok: true;
   verified: true;
   activated: true;
+  workspaceId?: string;
   operationId: string;
   rawSessionId: string;
   sessionId: string;
@@ -153,6 +157,7 @@ export interface BotStateFileEntry {
 }
 
 export interface StageBotStateResult {
+  domainDigest?: string;
   ok: true;
   verified: true;
   staged: true;
@@ -179,6 +184,10 @@ export interface ActivateBotStateResult {
 }
 
 export interface ExportedBotStateResult {
+  operationId?: string;
+  leaseEpoch?: number;
+  whaleDomain?: Record<string, unknown>;
+  fileCount: number;
   ok: true;
   botId: string;
   botHomeRel: string;
@@ -478,7 +487,7 @@ export function materializeBundleToDshHome(input: {
           String((evt.data as Record<string, unknown>).title).trim().length > 0),
     );
     const normalizedEvents: SessionMaterializeEvent[] = [...sortedEvents];
-    if (!hasTitleEvent && payload.title.trim()) {
+    if (payload.sealedEventCount === undefined && !hasTitleEvent && payload.title.trim()) {
       const nextSeq =
         normalizedEvents.length > 0 ? normalizedEvents[normalizedEvents.length - 1]!.seq + 1 : 0;
       normalizedEvents.push({
@@ -497,7 +506,7 @@ export function materializeBundleToDshHome(input: {
         time: evt.time,
         data: evt.data ?? {},
       };
-      if (evt.surfaceOp !== undefined) rec.surfaceOp = evt.surfaceOp;
+      Object.assign(rec, eventLinks(evt));
       if (evt.ignorable !== undefined) rec.ignorable = Boolean(evt.ignorable);
       lines.push(JSON.stringify(rec));
     }
@@ -848,6 +857,12 @@ export async function materializeSessionIntoUpstream(input: {
       });
     }
 
+    if (input.payload.sealedEventCount !== undefined && (
+      parsed.eventCount !== input.payload.sealedEventCount ||
+      parsed.attachmentCount !== input.payload.attachments.length
+    )) {
+      throw new AppError({ code: 'VERIFICATION_FAILED', status: 502, message: 'Missing or incomplete staging counts' });
+    }
     const returnedWorkspaceSynced =
       typeof parsed.workspaceSynced === 'boolean' ? parsed.workspaceSynced : undefined;
     const returnedWorkspaceDigest =
@@ -1063,18 +1078,18 @@ export async function exportActiveSessionFromSandbox(input: {
   }
 
   if (!res.ok) {
-    let detail = `HTTP ${res.status}`;
-    try {
-      const text = (await res.text()).trim();
-      if (text) detail = `${detail}: ${text.slice(0, 300)}`;
-    } catch {
-      // Ignore
+    const failure = await res.json().catch(() => null) as { code?: string } | null;
+    if (res.status === 409 && failure?.code === 'SESSION_BUSY') {
+      throw new AppError({
+        code: 'SESSION_BUSY', status: 409, retryable: true,
+        message: 'Wait for the current response to finish or stop generation before switching',
+      });
     }
     throw new AppError({
       code: 'RUNTIME_UNAVAILABLE',
       status: 502,
       retryable: true,
-      message: `Upstream active session export failed (${detail})`,
+      message: `Upstream active session export failed (HTTP ${res.status})`,
     });
   }
 
@@ -1144,11 +1159,12 @@ export async function exportActiveSessionFromSandbox(input: {
           ? Math.trunc(rec.time)
           : Date.now(),
       data: rec.data ?? {},
-      ...(rec.surfaceOp !== undefined ? { surfaceOp: rec.surfaceOp } : {}),
+      ...eventLinks({ type: rec.type, seq: idx, sourceEventSeqs: rec.sourceEventSeqs, surfaceOp: rec.surfaceOp }),
       ...(rec.ignorable !== undefined ? { ignorable: Boolean(rec.ignorable) } : {}),
     };
   });
 
+  validateReplacements(events);
   const attachments: SessionMaterializeAttachment[] = Array.isArray(parsed.attachments)
     ? parsed.attachments
         .filter((a): a is Record<string, unknown> => Boolean(a && typeof a === 'object'))
@@ -1219,7 +1235,7 @@ export async function exportActiveSessionFromSandbox(input: {
       attachmentCount:
         typeof parsed.attachmentCount === 'number' ? parsed.attachmentCount : attachments.length,
       rootDigest,
-      frozen: Boolean(parsed.frozen),
+      frozen: parsed.frozen === true,
       ...(parsed.freezeOperationId !== undefined
         ? { freezeOperationId: parsed.freezeOperationId as string | null }
         : {}),
@@ -1242,13 +1258,12 @@ export async function activateStagedSessionInSandbox(input: {
   upstreamBaseUrl: string;
   spaceId: string;
   internalToken?: string;
-  operationId: string;
-  rootDigest: string;
+  receipt: VerifiedMaterializationReceipt;
   leaseEpoch: number;
-  targetInstanceId: string;
   fetchImpl?: typeof fetch;
   timeoutMs?: number;
 }): Promise<ActivateStagedSessionResult> {
+  const { receipt } = input;
   const fetchFn = input.fetchImpl ?? fetch;
   const endpoint = `${input.upstreamBaseUrl.replace(/\/+$/, '')}/_wisle/sessions/activate`;
   const timeoutMs = input.timeoutMs ?? 20_000;
@@ -1265,10 +1280,10 @@ export async function activateStagedSessionInSandbox(input: {
         internalToken: input.internalToken,
       }),
       body: JSON.stringify({
-        operationId: input.operationId,
-        rootDigest: input.rootDigest,
+        operationId: receipt.operationId,
+        rootDigest: receipt.rootDigest,
         leaseEpoch: input.leaseEpoch,
-        targetInstanceId: input.targetInstanceId,
+        targetInstanceId: receipt.targetInstanceId,
       }),
       signal: controller.signal,
     });
@@ -1322,16 +1337,32 @@ export async function activateStagedSessionInSandbox(input: {
         : '';
   const cwd = typeof parsed.cwd === 'string' ? parsed.cwd.trim() : '';
   const rootDigest = typeof parsed.rootDigest === 'string' ? parsed.rootDigest.trim().toLowerCase() : '';
+  const workspaceId = typeof parsed.workspaceId === 'string' ? parsed.workspaceId.trim() : '';
   if (
-    !rawSessionId ||
-    !cwd ||
-    rootDigest !== input.rootDigest.trim().toLowerCase() ||
-    parsed.operationId !== input.operationId
+    rawSessionId !== receipt.rawSessionId ||
+    (parsed.sessionId !== undefined && parsed.sessionId !== rawSessionId) ||
+    cwd !== receipt.cwd ||
+    rootDigest !== receipt.rootDigest.trim().toLowerCase() ||
+    parsed.operationId !== receipt.operationId ||
+    parsed.leaseEpoch !== input.leaseEpoch ||
+    (parsed.targetInstanceId !== undefined && parsed.targetInstanceId !== receipt.targetInstanceId)
   ) {
     throw new AppError({
       code: 'VERIFICATION_FAILED',
       status: 502,
-      message: 'Sandbox activate receipt mismatched expected operationId/rootDigest/rawSessionId/cwd',
+      message: 'Sandbox activation does not match the prepared session and lease',
+    });
+  }
+
+  if (receipt.workspaceSynced && (
+    parsed.workspaceSynced !== true || !receipt.workspaceDigest ||
+    parsed.workspaceDigest !== receipt.workspaceDigest || !workspaceId ||
+    workspaceId.startsWith('peer~') || workspaceId.startsWith('ws_space_')
+  )) {
+    throw new AppError({
+      code: 'VERIFICATION_FAILED',
+      status: 502,
+      message: 'Sandbox did not confirm membership of the verified project',
     });
   }
 
@@ -1339,11 +1370,12 @@ export async function activateStagedSessionInSandbox(input: {
     ok: true,
     verified: true,
     activated: true,
-    operationId: input.operationId,
+    ...(receipt.workspaceSynced ? { workspaceId } : {}),
+    operationId: receipt.operationId,
     rawSessionId,
     sessionId: rawSessionId,
     cwd,
-    leaseEpoch: typeof parsed.leaseEpoch === 'number' ? parsed.leaseEpoch : input.leaseEpoch,
+    leaseEpoch: input.leaseEpoch,
     rootDigest,
   };
 }
@@ -1386,12 +1418,13 @@ export async function discardStagedSessionInSandbox(input: {
     });
     if (!res.ok) return null;
     const parsed = await parseStrictJsonResponseObject(res, 'Staging discard');
-    if (parsed.ok !== true) return null;
+    if (parsed.ok !== true || parsed.discarded !== true || parsed.operationId !== input.operationId ||
+        parsed.alreadyActivated === true) return null;
     return {
       ok: true,
       discarded: true,
       operationId: input.operationId,
-      unfrozen: Boolean(parsed.unfrozen),
+      unfrozen: parsed.unfrozen === true,
     };
   } catch {
     return null;
@@ -1523,6 +1556,8 @@ export async function stageBotStateInSandbox(input: {
   rootDigest?: string;
   leaseEpoch?: number;
   files: BotStateFileEntry[];
+  whaleDomain?: Record<string, unknown>;
+  targetSessionId?: string;
   fetchImpl?: typeof fetch;
   timeoutMs?: number;
 }): Promise<StageBotStateResult> {
@@ -1549,6 +1584,9 @@ export async function stageBotStateInSandbox(input: {
         botHomeRel: input.botHomeRel,
         ...(input.rootDigest ? { rootDigest: input.rootDigest } : {}),
         ...(input.leaseEpoch !== undefined ? { leaseEpoch: input.leaseEpoch } : {}),
+        ...(input.whaleDomain ? {
+          whaleDomain: { ...input.whaleDomain, files: undefined }, targetSessionId: input.targetSessionId,
+        } : {}),
         files: input.files.map((f) => ({
           relPath: f.relPath,
           sha256: f.sha256,
@@ -1649,6 +1687,7 @@ export async function stageBotStateInSandbox(input: {
     botHomeDir: returnedBotHomeDir,
     rootDigest: returnedRootDigest,
     contentDigest: returnedContentDigest,
+    ...(typeof parsed.domainDigest === 'string' ? { domainDigest: parsed.domainDigest } : {}),
     fileCount: typeof parsed.fileCount === 'number' ? parsed.fileCount : input.files.length,
   };
 }
@@ -1780,6 +1819,7 @@ export async function exportBotStateFromSandbox(input: {
   botHomeRel: string;
   operationId?: string;
   expectedLeaseEpoch?: number;
+  portable?: boolean;
   fetchImpl?: typeof fetch;
   timeoutMs?: number;
 }): Promise<
@@ -1808,6 +1848,7 @@ export async function exportBotStateFromSandbox(input: {
         botId: input.botId,
         botHomeRel: input.botHomeRel,
         ...(input.operationId ? { operationId: input.operationId } : {}),
+        ...(input.portable ? { portable: true } : {}),
         ...(input.expectedLeaseEpoch !== undefined
           ? { expectedLeaseEpoch: input.expectedLeaseEpoch }
           : {}),
@@ -1946,6 +1987,12 @@ export async function exportBotStateFromSandbox(input: {
       botId: returnedBotId,
       botHomeRel: returnedBotHomeRel,
       botStateDigest,
+      ...(typeof parsed.operationId === 'string' ? { operationId: parsed.operationId } : {}),
+      ...(typeof parsed.leaseEpoch === 'number' && Number.isSafeInteger(parsed.leaseEpoch)
+        ? { leaseEpoch: parsed.leaseEpoch } : {}),
+      ...(parsed.whaleDomain && typeof parsed.whaleDomain === 'object'
+        ? { whaleDomain: { ...parsed.whaleDomain, files } } : {}),
+      fileCount: typeof parsed.fileCount === 'number' ? parsed.fileCount : files.length,
       files,
     },
   };

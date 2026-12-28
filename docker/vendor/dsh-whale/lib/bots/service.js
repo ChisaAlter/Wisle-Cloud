@@ -24,15 +24,23 @@ import {
   removeBotToolFiles,
   saveAvatar,
   syncLinkedSkills,
-  writeAtomicFile,
   writeBotToolsConfig,
   writeHomeFile,
   writeManagedFiles,
   writeSoul,
 } from './fs-home.js';
 import {
+  purgeBotConnectorMetaFiles,
+  purgeBotRowsInTransaction,
+  removeBotKeyFromMetaJson,
+  stopActiveExecutionsAndReclaimWorktrees,
+} from './delete-cleanup.js';
+import {
   MEMORY_MIGRATION_REL_PATH,
+  NOTES_SOFT_LIMIT_CHARS,
+  extractByteLockedSections,
   parseMemoryLine,
+  readForgottenEntries,
   readMemoryMigrationReceipt,
   readNotesRaw,
 } from './memory-service.js';
@@ -67,22 +75,6 @@ function readGlobalSettingsMap(botsStore) {
     sidebarProjectsFirst: all.sidebarProjectsFirst === true,
     petBotId: all.petBotId ?? null,
   };
-}
-
-/** @param {string} filePath @param {string} botId */
-function removeBotKeyFromMetaJson(filePath, botId) {
-  if (!fs.existsSync(filePath)) return false;
-  try {
-    const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
-    if (!parsed || typeof parsed !== 'object' || !Object.prototype.hasOwnProperty.call(parsed, botId)) {
-      return false;
-    }
-    delete parsed[botId];
-    writeAtomicFile(filePath, `${JSON.stringify(parsed, null, 2)}\n`);
-    return true;
-  } catch {
-    return false;
-  }
 }
 
 /** @param {any} deps @param {any} sessionRuntime @param {any} saved */
@@ -349,7 +341,8 @@ export function createBotsService(deps) {
         else groupsStore.deleteGroup(group.id);
         deletedGroups += 1;
       } else {
-        groupsStore.updateGroup(group.id, { botIds: remaining });
+        if (typeof groupsSvc?.update === 'function') await groupsSvc.update({ groupId: group.id, botIds: remaining });
+        else groupsStore.updateGroup(group.id, { botIds: remaining });
         updatedGroups += 1;
       }
     }
@@ -363,10 +356,16 @@ export function createBotsService(deps) {
       try { workStore.deleteActsFor?.(chat.sessionId); } catch { /* Best-effort acts_for cleanup. */ }
     }
     if (db) {
-      try { db.prepare('DELETE FROM bot_work WHERE bot_id = ?').run(botId); } catch { /* Best-effort cleanup. */ }
-      try { db.prepare('DELETE FROM bot_access_requests WHERE bot_id = ?').run(botId); } catch { /* Best-effort cleanup. */ }
-      try { db.prepare('DELETE FROM bot_requests WHERE from_bot_id = ? OR to_bot_id = ?').run(botId, botId); } catch { /* Best-effort cleanup. */ }
+      purgeBotRowsInTransaction(db, botId);
     }
+    const connectorsSvc = typeof deps.getConnectorsService === 'function' ? deps.getConnectorsService() : null;
+    if (typeof connectorsSvc?.cleanupBotResources === 'function') {
+      connectorsSvc.cleanupBotResources(botId);
+    } else {
+      purgeBotConnectorMetaFiles(metaRoot, botId);
+    }
+    const mcpMgr = deps.mcpManager ?? (typeof deps.getMcpManager === 'function' ? deps.getMcpManager() : null);
+    mcpMgr?.clearBotState?.(botId);
     removeBotKeyFromMetaJson(path.join(metaRoot, 'bot-look-around.json'), botId);
     sessionRuntime.clearKickoff?.(botId);
     memoryService?.clearBotCompactionState?.(botId);
@@ -391,6 +390,15 @@ export function createBotsService(deps) {
       for (const auto of workStore.listAutomations({ botId: existing.id })) {
         if (workStore.deleteAutomation(auto.id)) deletedAutomations += 1;
       }
+      deps.getAutomationsService?.()?.syncFolderWatches?.();
+
+      const { stoppedExecutions, cleanedWorktrees } = await stopActiveExecutionsAndReclaimWorktrees({
+        botId: existing.id,
+        db,
+        workStore,
+        executionEngine: deps.executionEngine,
+        worktreeRunner: deps.worktreeRunner,
+      });
 
       const { updatedGroups, deletedGroups } = await cleanupBotGroupMemberships(existing.id);
       cleanupBotStorageAndMeta(existing.id, chats);
@@ -416,6 +424,8 @@ export function createBotsService(deps) {
           automations: deletedAutomations,
           updatedGroups,
           deletedGroups,
+          stoppedExecutions,
+          cleanedWorktrees,
         },
       };
     });
@@ -433,7 +443,7 @@ export function createBotsService(deps) {
       const execution = workStore.getExecutionByDispatch(work.dispatchId);
       if (execution) {
         const result = await deps.executionEngine.stopRemoteExecution(execution);
-        if (!result.stopped) throw Object.assign(new Error(result.error || '远端还未确认停止，任务状态保留。'), { code: result.code || 'stop_unconfirmed' });
+        if (!result.stopped) throw Object.assign(new Error(result.error || '尚未确认任务已停止，任务状态已保留。请稍后重试。'), { code: result.code || 'stop_unconfirmed' });
         return result;
       }
     }
@@ -491,11 +501,11 @@ export function createBotsService(deps) {
     };
   }
 
-  function soulWrite(botId, { content, expectedSignature = undefined }) {
+  function soulWrite(botId, { content, expectedSignature = undefined, preserveNever = false }) {
     const bot = requireBot(botId);
     const homeDir = homeDirFor(bot);
     try {
-      const written = writeSoul(homeDir, content, { expectedSignature, botId: bot.id });
+      const written = writeSoul(homeDir, content, { expectedSignature, botId: bot.id, preserveNever });
       eventBus.emit({ botIds: [bot.id], kinds: ['bot'] });
       return {
         botId: bot.id,
@@ -529,6 +539,11 @@ export function createBotsService(deps) {
     const bot = requireBot(botId);
     const homeDir = homeDirFor(bot);
     const normRel = String(relPath ?? '').replace(/\\/gu, '/').replace(/^\.\//u, '');
+    if (normRel.toLowerCase() === 'soul.md') {
+      const preserveNever = readSoul(homeDir).neverSectionStatus === 'ok';
+      const written = soulWrite(bot.id, { content, preserveNever });
+      return { botId: bot.id, path: relPath, bytes: Buffer.byteLength(written.content, 'utf8'), signature: written.signature };
+    }
     const res = normRel === 'NOTES.md' && typeof memoryService?.writeNotes === 'function'
       ? memoryService.writeNotes({ botId: bot.id, homeDir, content })
       : writeHomeFile(homeDir, relPath, content, { botId: bot.id });
@@ -558,6 +573,8 @@ export function createBotsService(deps) {
       ? fs.readdirSync(journalDir).filter((n) => n.endsWith('.md')).sort()
       : [];
     const migration = readMemoryMigrationReceipt(path.join(homeDir, MEMORY_MIGRATION_REL_PATH));
+    const forgotten = readForgottenEntries(homeDir).entries;
+    const lockedSections = extractByteLockedSections(raw).lockedBlocks.map((b) => b.heading);
     return {
       botId: bot.id,
       content: raw,
@@ -566,14 +583,38 @@ export function createBotsService(deps) {
       topicFiles,
       journalFiles,
       migration,
+      forgotten,
+      notesChars: raw.length,
+      notesSoftLimit: NOTES_SOFT_LIMIT_CHARS,
+      lockedSections,
     };
   }
 
-  function memoryAdd(botId, { text, date = null, sourceLabel = null }) {
+  function memoryAdd(botId, { text, date = null, sourceLabel = null, allowForgotten = false }) {
     const bot = requireBot(botId);
-    const res = memoryService.addFact({ botId: bot.id, homeDir: homeDirFor(bot), text, date, sourceLabel });
+    const res = memoryService.addFact({ botId: bot.id, homeDir: homeDirFor(bot), text, date, sourceLabel, allowForgotten });
     eventBus.emit({ botIds: [bot.id], kinds: ['bot'] });
     return res;
+  }
+
+  /** @param {string} botId @param {{ softLimitChars?: number }} [opts] */
+  function memorySlim(botId, opts = {}) {
+    const bot = requireBot(botId);
+    const res = memoryService.slimNotes({
+      botId: bot.id,
+      homeDir: homeDirFor(bot),
+      softLimitChars: opts?.softLimitChars,
+    });
+    if (res?.slimmed) eventBus.emit({ botIds: [bot.id], kinds: ['bot'] });
+    return { botId: bot.id, ...res };
+  }
+
+  /** @param {string} botId @param {string} match */
+  function memoryUnforget(botId, match) {
+    const bot = requireBot(botId);
+    const res = memoryService.unforgetFact({ homeDir: homeDirFor(bot), match });
+    if (res?.removedCount > 0) eventBus.emit({ botIds: [bot.id], kinds: ['bot'] });
+    return { botId: bot.id, ...res };
   }
 
   function memoryEdit(botId, { match, nextText, date = null }) {
@@ -680,7 +721,7 @@ export function createBotsService(deps) {
   return {
     getGlobalSettings, updateGlobalSettings, listBotsView, createBot, updateBot, deleteBot,
     deleteChat, stopWork, roster, listProjects, avatarRead, avatarUpload, soulRead, soulWrite,
-    filesList, filesRead, filesWrite, memoryList, memoryAdd, memoryEdit,
+    filesList, filesRead, filesWrite, memoryList, memoryAdd, memoryEdit, memorySlim, memoryUnforget,
     toolsList, toolsAdd, toolsUpdate, toolsRemove, toolsDetails, scanSkillProjects,
     ...crew, decisionsRead, decisionsAppend,
   };

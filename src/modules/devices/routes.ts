@@ -17,6 +17,12 @@ const RegisterDeviceSchema = z.object({
   machineId: z.string().min(1).optional(),
   hostname: z.string().min(1).max(200).optional(),
   alias: z.string().min(1).max(120).optional(),
+  ed25519PublicKey: z.string().min(32).max(2048).optional(),
+});
+
+const VerifyDeviceChallengeSchema = z.object({
+  challengeId: z.string().min(1).max(128),
+  signature: z.string().min(32).max(512),
 });
 
 const RevokeDeviceSchema = z.object({
@@ -187,6 +193,24 @@ export function createDeviceRoutes(
       signal: abortController.signal,
     });
     return okJson(c, result);
+  });
+
+  router.post('/:id/challenge', (c) => {
+    const auth = c.get('auth');
+    const challenge = devicesService.createDeviceChallenge(auth.actorUserId, c.req.param('id'));
+    return okJson(c, challenge, 201);
+  });
+
+  router.post('/:id/challenge/verify', async (c) => {
+    const auth = c.get('auth');
+    const body = await parseJsonBody(c, VerifyDeviceChallengeSchema);
+    const verified = devicesService.verifyDeviceChallengeSignature(
+      c.req.param('id'),
+      body.challengeId,
+      body.signature,
+      { expectedOwnerUserId: auth.actorUserId },
+    );
+    return okJson(c, verified, 200);
   });
 
   router.get('/:id', (c) => {

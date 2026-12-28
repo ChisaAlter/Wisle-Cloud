@@ -10,6 +10,7 @@ import {
   FORBIDDEN_VERIFY_SHELL_EXECUTABLES,
   parseAndValidateVerifyCommand,
 } from 'dsh-shared/verify-command';
+import { normalizeDeliverableChecks } from './deliverable-checks.js';
 
 export const EXECUTION_SPEC_VERSION = 1;
 export const MACHINE_KINDS = Object.freeze(['local', 'cloud', 'paired-device', 'ssh']);
@@ -348,7 +349,7 @@ function assertReportInputs(raw) {
     || raw.baseRef || raw.branchName || raw.useWorktree || raw.keepWorktree || (raw.into && raw.into !== 'report');
   if (repository || raw.verifyArgv || raw.verifyCmd || raw.verifyProfileId || raw.workerModel || raw.workerRuntime === 'acp'
       || (raw.workerAgent && raw.workerAgent !== 'wisle-core')) {
-    throw Object.assign(new Error('云端只读报告不支持指定仓库、隔离工作副本、验证命令或其他执行器。'), { code: 'WORKER_CAPABILITY_UNAVAILABLE' });
+    throw Object.assign(new Error('云端只读报告不支持仓库、副本、验证命令或其他执行参数，请调整配置。'), { code: 'WORKER_CAPABILITY_UNAVAILABLE' });
   }
 }
 
@@ -358,7 +359,7 @@ export function resolveExecutionWorkspace(raw, machineKind, capabilities, direct
   const cwd = optTrimmedStr(raw.cwd) ?? workspaceRef;
   if (machineKind === 'cloud' && (capabilities?.includes('read-only') || !cwd || raw.into === 'report')) {
     if (capabilities && !capabilities.includes('report')) {
-      throw Object.assign(new Error('此节点不支持只读报告。'), { code: 'WORKER_CAPABILITY_UNAVAILABLE' });
+      throw Object.assign(new Error('此云端运行位置不支持只读报告，请换选其他运行位置。'), { code: 'WORKER_CAPABILITY_UNAVAILABLE' });
     }
     assertReportInputs(raw);
     return { cwd: null, workspaceRef: null, into: 'report', useWorktree: false };
@@ -390,6 +391,7 @@ function extractOptionalMultimachineFields(raw) {
     writePaths: optFrozenArray(raw.writePaths),
     protectedRelPaths: optFrozenArray(raw.protectedRelPaths),
     checkManagedBotHome: raw.checkManagedBotHome === true ? true : undefined,
+    deliverableChecks: normalizeDeliverableChecks(raw.deliverableChecks) ?? undefined,
   };
 }
 

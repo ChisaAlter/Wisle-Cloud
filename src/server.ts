@@ -1,3 +1,4 @@
+import { existsSync, realpathSync } from 'node:fs';
 import type { Server as HttpServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { pathToFileURL } from 'node:url';
@@ -62,9 +63,15 @@ export async function startWisleCloudServer(
   };
 }
 
-const isEntrypoint =
-  typeof process.argv[1] === 'string' &&
-  import.meta.url === pathToFileURL(process.argv[1]).href;
+// On older Node 22 releases the ESM loader can canonicalize the module URL
+// while argv still names a symlink, for example a deployment's current release.
+const entry = process.argv[1];
+const isEntrypoint = import.meta.main ?? (
+  typeof entry === 'string' && (
+    import.meta.url === pathToFileURL(entry).href ||
+    (existsSync(entry) && import.meta.url === pathToFileURL(realpathSync(entry)).href)
+  )
+);
 
 if (isEntrypoint) {
   const running = await startWisleCloudServer();

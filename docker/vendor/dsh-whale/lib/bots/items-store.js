@@ -226,9 +226,9 @@ export function createItemsStore(db, options = {}) {
     selectWaitingUncheckedStmt,
   });
 
-  /** @param {any} item @param {number} now */
-  function assertNoOpenBlocking(item, now) {
-    reassignOps.assertCanCompleteItem(item, {}, now);
+  /** @param {any} item @param {number} now @param {{ force?: boolean, reason?: string | null }} [opts] */
+  function assertNoOpenBlocking(item, now, opts = {}) {
+    reassignOps.assertCanCompleteItem(item, opts, now);
   }
 
   const reviewOps = createItemReviewOps({
@@ -392,9 +392,20 @@ export function createItemsStore(db, options = {}) {
       return applyItemCommand({ type: 'cancel', uid, reason: params?.reason, note: params?.note }, actor, { now });
     }
     if (actor?.kind === 'owner' && current.nodeKind === 'task') {
-      return applyItemCommand({ type: 'owner_accept', uid, note: params?.note }, actor, { now });
+      return applyItemCommand({
+        type: 'owner_accept',
+        uid,
+        note: params?.note,
+        ...(params?.force === true ? { force: true, reason: params?.reason } : {}),
+      }, actor, { now });
     }
-    return applyItemCommand({ type: 'update', uid, status: 'done', note: params?.note }, actor, { now });
+    return applyItemCommand({
+      type: 'update',
+      uid,
+      status: 'done',
+      note: params?.note,
+      ...(params?.force === true ? { force: true, reason: params?.reason } : {}),
+    }, actor, { now });
   }
 
   /** @param {string} uid @param {any} linksInput @param {any} actor @param {number} [now] @param {any} [linkOptions] */
@@ -446,7 +457,14 @@ export function createItemsStore(db, options = {}) {
     const principal = actor !== undefined ? actor : { kind: 'owner' };
     const uids = Array.isArray(uidsInput) ? uidsInput : [uidsInput];
     return applyItemCommand(
-      { type: 'owner_status', uids, status: params?.status, reason: params?.reason, note: params?.note },
+      {
+        type: 'owner_status',
+        uids,
+        status: params?.status,
+        reason: params?.reason,
+        note: params?.note,
+        ...(params?.force === true ? { force: true } : {}),
+      },
       principal,
       { now },
     );

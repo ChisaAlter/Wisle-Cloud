@@ -232,14 +232,21 @@ function purgePendingForBot(db, groupId, botId) {
 function archiveRemovedMemberSessions(group, removedIds) {
   const memberSessions = { ...(group.memberSessionIds ?? {}) };
   const formerSessions = { ...(group.formerSessionIds ?? {}) };
+  if (removedIds.includes(memberSessions.__replyModeCoordinatorBotId__)) {
+    delete memberSessions.__replyModeCoordinatorBotId__;
+  }
   for (const botId of removedIds) {
-    const current = memberSessions[botId];
-    if (current !== undefined) {
-      const prev = Array.isArray(formerSessions[botId]) ? formerSessions[botId] : [];
-      const entries = Array.isArray(current) ? current : [current];
-      formerSessions[botId] = [...prev, ...entries];
-      delete memberSessions[botId];
+    const keys = Object.keys(memberSessions).filter((k) => k === botId || k.startsWith(`${botId}:`));
+    if (keys.length === 0) continue;
+    const archived = new Set(Array.isArray(formerSessions[botId]) ? formerSessions[botId] : []);
+    for (const k of keys) {
+      const val = memberSessions[k];
+      for (const sid of Array.isArray(val) ? val : [val]) {
+        if (typeof sid === 'string' && sid.trim()) archived.add(sid);
+      }
+      delete memberSessions[k];
     }
+    formerSessions[botId] = [...archived];
   }
   return { memberSessionIds: memberSessions, formerSessionIds: formerSessions };
 }
@@ -358,6 +365,7 @@ export function createGroupsStore(db) {
           : { ...current.memberSessionIds },
         formerSessionIds: { ...current.formerSessionIds },
       };
+      if (sessions.memberSessionIds.__replyModeCoordinatorBotId__ == null) delete sessions.memberSessionIds.__replyModeCoordinatorBotId__;
 
       if (removedIds.length > 0) {
         sessions = archiveRemovedMemberSessions({ ...current, ...sessions }, removedIds);
@@ -763,29 +771,12 @@ export function createGroupsStore(db) {
   }
 
   function bindWorker(dispatchId, operationId) {
-    db.prepare(`
-      INSERT INTO bot_group_worker_operations (dispatch_id, operation_id) VALUES (?, ?)
-      ON CONFLICT(dispatch_id) DO UPDATE SET operation_id = excluded.operation_id
-    `).run(String(dispatchId), String(operationId));
+    db.prepare('INSERT INTO bot_group_worker_operations (dispatch_id, operation_id) VALUES (?, ?) ON CONFLICT(dispatch_id) DO UPDATE SET operation_id = excluded.operation_id')
+      .run(String(dispatchId), String(operationId));
   }
-
-  function getWorkerOperation(dispatchId) {
-    const row = db.prepare('SELECT operation_id FROM bot_group_worker_operations WHERE dispatch_id = ?')
-      .get(String(dispatchId));
-    return row ? row.operation_id : null;
-  }
-
-  function listWorkersForOperation(operationId) {
-    return db.prepare('SELECT dispatch_id FROM bot_group_worker_operations WHERE operation_id = ?')
-      .all(String(operationId))
-      .map((r) => r.dispatch_id);
-  }
-
-  function unbindWorker(dispatchId) {
-    const info = db.prepare('DELETE FROM bot_group_worker_operations WHERE dispatch_id = ?')
-      .run(String(dispatchId));
-    return Number(info.changes ?? 0) > 0;
-  }
+  const getWorkerOperation = (dispatchId) => db.prepare('SELECT operation_id FROM bot_group_worker_operations WHERE dispatch_id = ?').get(String(dispatchId))?.operation_id ?? null;
+  const listWorkersForOperation = (operationId) => db.prepare('SELECT dispatch_id FROM bot_group_worker_operations WHERE operation_id = ?').all(String(operationId)).map((r) => r.dispatch_id);
+  const unbindWorker = (dispatchId) => Number(db.prepare('DELETE FROM bot_group_worker_operations WHERE dispatch_id = ?').run(String(dispatchId)).changes ?? 0) > 0;
 
   return {
     createGroup, getGroup, listGroups, updateGroup, renameGroup, deleteGroup, reorderGroups,

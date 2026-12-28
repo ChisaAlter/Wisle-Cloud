@@ -1,4 +1,19 @@
+import {
+  attachTargetMeta,
+  buildCloudWorkspaceMeta,
+  isUpstreamRecordManagedBot,
+  rememberDirectory,
+  toHarnessSessionSummary,
+  isSyntheticCloudWorkspace,
+  visibleWorkspace,
+  mergeCloudWorkspaceState,
+  mergeSessionSummaryLists,
+  readSessionDirectory,
+  SYNTHETIC_CLOUD_WORKSPACE_ID_PREFIX,
+} from './session-directory.js';
+import type { CatalogRead } from './session-catalog.js';
 import type { IncomingMessage } from 'node:http';
+import { join, posix } from 'node:path';
 import { Hono, type Context, type MiddlewareHandler } from 'hono';
 import WebSocket from 'ws';
 import type { WisleCloudConfig } from '../../config.js';
@@ -13,8 +28,16 @@ import {
   parsePeerId,
   type ParsedPeerId,
 } from '../../shared/peer-id.js';
-import { extractBearerToken } from '../auth/middleware.js';
-import type { AuthService } from '../auth/service.js';
+import {
+  assertNoTokenInQuery,
+  extractBearerToken,
+  hasForbiddenTokenInQuery,
+} from '../auth/middleware.js';
+import {
+  isDataPlaneJwt,
+  type DataPlaneTokenService,
+} from '../auth/data-plane-token.js';
+import { PASSWORD_PROVENANCE, type AuthService } from '../auth/service.js';
 import type { BotPlacementService } from '../bots/placement-service.js';
 import type { ExecutionContext, IdentityService } from '../identity/service.js';
 import {
@@ -25,7 +48,7 @@ import {
   type PeerStreamHandle,
   type PeerWorkspaceSummary,
 } from '../live-share/types.js';
-import { G1_WHALE_CONTRACT, isManagedBotOwnerTag } from '../switches/contract.js';
+import { G1_WHALE_CONTRACT } from '../switches/contract.js';
 import type { BundleService } from './bundle-service.js';
 import type { SpaceRuntimeService } from './sandbox-driver.js';
 import { assertSafeSpaceId } from './self-hosted-runner.js';
@@ -41,10 +64,10 @@ import {
 import type {
   SpaceSessionService,
   SpaceSessionView,
-  SpaceWorkspaceCacheView,
 } from './session-service.js';
 
 const STRIPPED_REQUEST_HEADERS = new Set([
+  'x-wisle-runtime-wake',
   'authorization',
   'cookie',
   'host',
@@ -70,6 +93,8 @@ const STRIPPED_REQUEST_HEADERS = new Set([
   'x-wisle-placement-epoch',
   'x-wisle-snapshot-revision',
   'x-wisle-admin-token',
+  'x-wisle-data-plane-token',
+  'x-wisle-tenant-id',
 ]);
 
 /**
@@ -370,10 +395,17 @@ function buildUpstreamApiUrl(
 }
 
 const DEFAULT_MAX_PROXY_BODY_BYTES = 10 * 1024 * 1024;
-const SYNTHETIC_CLOUD_WORKSPACE_ID_PREFIX = 'ws_space_';
+const WORKSPACE_FLAG_PATHS = new Set([
+  '/api/workspace/pinSession', '/api/workspace/unpinSession',
+  '/api/workspace/archiveSession', '/api/workspace/unarchiveSession', '/api/workspace/archiveAllSessions',
+]);
 const SESSION_PROXY_MERGE_PATHS = new Set([
+  ...WORKSPACE_FLAG_PATHS,
   '/api/session/list',
   '/api/session/create',
+  '/api/session/ensureBlank',
+  '/api/session/prompt',
+  '/api/session/delete',
   '/api/session/projections',
   '/api/session/search',
   '/api/workspace/list',
@@ -509,26 +541,6 @@ async function ensureDbSessionMaterializedOnUpstream(params: {
   }
 }
 
-function attachTargetMeta<T extends Record<string, unknown>>(
-  rec: T,
-  targetMeta: CloudTargetMetadata,
-): T {
-  const out: Record<string, unknown> = { ...rec };
-  if (typeof out.targetMode !== 'string' || !out.targetMode) {
-    out.targetMode = targetMeta.targetMode;
-  }
-  if (!out.executionTarget || typeof out.executionTarget !== 'object') {
-    out.executionTarget = targetMeta.executionTarget;
-  }
-  if (
-    targetMeta.targetDeviceId &&
-    (typeof out.targetDeviceId !== 'string' || !out.targetDeviceId)
-  ) {
-    out.targetDeviceId = targetMeta.targetDeviceId;
-  }
-  return out as T;
-}
-
 function extractHarnessRequestParams(
   reqJson: Record<string, unknown> | null,
 ): Record<string, unknown> | null {
@@ -543,9 +555,10 @@ function extractHarnessRequestParams(
     payload?.args && typeof payload.args === 'object' && !Array.isArray(payload.args)
       ? (payload.args as Record<string, unknown>)
       : null;
+  const request = args?.request ?? args?._request;
   const nestedRequest =
-    args?.request && typeof args.request === 'object' && !Array.isArray(args.request)
-      ? (args.request as Record<string, unknown>)
+    request && typeof request === 'object' && !Array.isArray(request)
+      ? (request as Record<string, unknown>)
       : null;
   return nestedRequest ?? args ?? payload ?? reqJson;
 }
@@ -563,38 +576,6 @@ function extractSessionIdFromHarnessParams(params: Record<string, unknown> | nul
     return address.sessionId.trim();
   }
   return '';
-}
-
-interface CloudWorkspaceMeta {
-  spaceId: string;
-  title: string;
-  createdAtMs: number;
-  updatedAtMs?: number;
-}
-
-function buildCloudWorkspaceMeta(
-  spaceId: string,
-  execCtx: ExecutionContext,
-  identityService?: IdentityService,
-): CloudWorkspaceMeta {
-  let title = execCtx.space?.name?.trim() || '';
-  let createdAtMs = execCtx.space?.createdAtMs;
-  const updatedAtMs = execCtx.space?.updatedAtMs;
-  if ((!title || !createdAtMs) && identityService) {
-    const match = identityService
-      .listUserSpaces(execCtx.actorUserId)
-      .find((space) => space.id === spaceId);
-    if (match) {
-      title ||= match.name?.trim() || '';
-      createdAtMs ||= match.createdAtMs;
-    }
-  }
-  return {
-    spaceId,
-    title: title || 'Wisle Cloud',
-    createdAtMs: createdAtMs || Date.now(),
-    updatedAtMs,
-  };
 }
 
 function isManagedBotScopeRequested(input: {
@@ -620,80 +601,6 @@ function isManagedBotScopeRequested(input: {
     if (input.params.scope === 'managed') return true;
   }
   return false;
-}
-
-function isUpstreamRecordManagedBot(
-  rec: Record<string, unknown>,
-  managedBotIds?: ReadonlySet<string>,
-): boolean {
-  const sid = typeof rec.sessionId === 'string' ? rec.sessionId : '';
-  if (sid && managedBotIds?.has(sid)) return true;
-  if (typeof rec.botId === 'string' && rec.botId.trim()) return true;
-  if (typeof rec.ownerTag === 'string' && isManagedBotOwnerTag(rec.ownerTag)) return true;
-  if (typeof rec.owner === 'string' && isManagedBotOwnerTag(rec.owner)) return true;
-  const pres =
-    rec.presentation && typeof rec.presentation === 'object' && !Array.isArray(rec.presentation)
-      ? (rec.presentation as Record<string, unknown>)
-      : null;
-  if (typeof pres?.owner === 'string' && isManagedBotOwnerTag(pres.owner)) return true;
-  const proj =
-    rec.projections && typeof rec.projections === 'object' && !Array.isArray(rec.projections)
-      ? (rec.projections as Record<string, unknown>)
-      : null;
-  const vals =
-    proj?.values && typeof proj.values === 'object' && !Array.isArray(proj.values)
-      ? (proj.values as Record<string, unknown>)
-      : null;
-  if (typeof vals?.owner === 'string' && isManagedBotOwnerTag(vals.owner)) return true;
-  const valPres =
-    vals?.presentation && typeof vals.presentation === 'object' && !Array.isArray(vals.presentation)
-      ? (vals.presentation as Record<string, unknown>)
-      : null;
-  if (typeof valPres?.owner === 'string' && isManagedBotOwnerTag(valPres.owner)) return true;
-  return false;
-}
-
-function toHarnessSessionSummary(view: SpaceSessionView, targetMeta: CloudTargetMetadata) {
-  const blank = view.projections?.values?.sessionListMetadata?.blank ?? false;
-  const title = view.projections?.values?.title ?? view.title;
-  const presentation =
-    view.presentation && view.presentation.owner
-      ? view.presentation
-      : view.ownerTag
-        ? { owner: view.ownerTag, title }
-        : undefined;
-  const placementEpoch = view.placementEpoch ?? view.leaseEpoch ?? 1;
-  const rootDigest = view.rootDigest ?? view.currentRootDigest ?? null;
-  return {
-    sessionId: view.sessionId,
-    updatedAt: view.updatedAtMs,
-    agentAvailable: true,
-    formatStatus: 'current' as const,
-    running: view.running,
-    blank,
-    targetMode: view.targetMode ?? targetMeta.targetMode,
-    executionTarget: view.executionTarget ?? targetMeta.executionTarget,
-    ...(view.targetDeviceId || targetMeta.targetDeviceId
-      ? { targetDeviceId: view.targetDeviceId ?? targetMeta.targetDeviceId }
-      : {}),
-    ...(view.workspaceId && !view.workspaceId.startsWith(SYNTHETIC_CLOUD_WORKSPACE_ID_PREFIX)
-      ? { workspaceId: view.workspaceId }
-      : {}),
-    ...(view.ownerTag ? { ownerTag: view.ownerTag } : {}),
-    ...(view.botId ? { botId: view.botId } : {}),
-    placementEpoch,
-    ...(rootDigest ? { rootDigest } : {}),
-    ...(presentation ? { presentation } : {}),
-    projections: {
-      kind: 'sequenced' as const,
-      asOfSeq: 0,
-      values: {
-        title,
-        sessionListMetadata: { blank },
-        ...(presentation ? { presentation } : {}),
-      },
-    },
-  };
 }
 
 function toControlProjectionEntry(view: SpaceSessionView) {
@@ -782,190 +689,6 @@ function toHarnessSummaryFromMuxPayload(
   };
 }
 
-function isSyntheticCloudWorkspace(rec: Record<string, unknown>, spaceId?: string): boolean {
-  const wsId = typeof rec.workspaceId === 'string' ? rec.workspaceId.trim() : '';
-  if (wsId.startsWith(SYNTHETIC_CLOUD_WORKSPACE_ID_PREFIX)) return true;
-  if (spaceId && typeof rec.path === 'string' && rec.path.trim() === `/wisle/spaces/${spaceId}`) {
-    return true;
-  }
-  return false;
-}
-
-function cachedWorkspaceToView(cw: SpaceWorkspaceCacheView): Record<string, unknown> {
-  return {
-    workspaceId: cw.workspaceId,
-    title: cw.title,
-    path: cw.path,
-    ...(cw.gitRemoteKey ? { gitRemoteKey: cw.gitRemoteKey } : {}),
-    shareSource: 'cloud-sandbox',
-    sessionIds: [],
-    createdAt: new Date(cw.createdAtMs).toISOString(),
-    updatedAt: new Date(cw.updatedAtMs).toISOString(),
-  };
-}
-
-function mergeCloudWorkspaceState(params: {
-  meta: CloudWorkspaceMeta;
-  rawItems: unknown[];
-  cachedWorkspaces?: SpaceWorkspaceCacheView[];
-  rawArchivedIds?: unknown[];
-  dbSessions: SpaceSessionView[];
-  hiddenSessionIds?: ReadonlySet<string>;
-}): {
-  items: Record<string, unknown>[];
-  archivedSessionIds: string[];
-} {
-  const {
-    meta,
-    rawItems,
-    cachedWorkspaces = [],
-    rawArchivedIds = [],
-    dbSessions,
-    hiddenSessionIds,
-  } = params;
-
-  const realWorkspaces: Record<string, unknown>[] = [];
-  const workspacesById = new Map<string, Record<string, unknown>>();
-
-  for (const item of rawItems) {
-    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
-    const rec = { ...(item as Record<string, unknown>) };
-    const wsId = typeof rec.workspaceId === 'string' ? rec.workspaceId.trim() : '';
-    if (!wsId || isSyntheticCloudWorkspace(rec, meta.spaceId)) continue;
-    if (workspacesById.has(wsId)) continue;
-    if (Array.isArray(rec.sessionIds)) {
-      const cleanIds: string[] = [];
-      const seenWsIds = new Set<string>();
-      for (const sid of rec.sessionIds) {
-        if (
-          typeof sid === 'string' &&
-          sid &&
-          !hiddenSessionIds?.has(sid) &&
-          !seenWsIds.has(sid)
-        ) {
-          seenWsIds.add(sid);
-          cleanIds.push(sid);
-        }
-      }
-      rec.sessionIds = cleanIds;
-    } else {
-      rec.sessionIds = [];
-    }
-    if (typeof rec.shareSource !== 'string' || !rec.shareSource) {
-      rec.shareSource = 'cloud-sandbox';
-    }
-    realWorkspaces.push(rec);
-    workspacesById.set(wsId, rec);
-  }
-
-  for (const cw of cachedWorkspaces) {
-    if (!cw.workspaceId || cw.workspaceId.startsWith(SYNTHETIC_CLOUD_WORKSPACE_ID_PREFIX)) continue;
-    if (workspacesById.has(cw.workspaceId)) continue;
-    const rec = cachedWorkspaceToView(cw);
-    realWorkspaces.push(rec);
-    workspacesById.set(cw.workspaceId, rec);
-  }
-
-  const sortedDb = [...dbSessions].sort((a, b) => b.updatedAtMs - a.updatedAtMs);
-  for (const dbView of sortedDb) {
-    if (hiddenSessionIds?.has(dbView.sessionId)) continue;
-    if (!dbView.workspaceId || dbView.workspaceId.startsWith(SYNTHETIC_CLOUD_WORKSPACE_ID_PREFIX)) {
-      continue;
-    }
-    const targetWs = workspacesById.get(dbView.workspaceId);
-    if (!targetWs) continue;
-    const existingIds = targetWs.sessionIds as string[];
-    if (!existingIds.includes(dbView.sessionId)) {
-      existingIds.push(dbView.sessionId);
-    }
-  }
-
-  const archivedSessionIds: string[] = [];
-  const seenArchived = new Set<string>();
-  for (const sid of rawArchivedIds) {
-    if (
-      typeof sid === 'string' &&
-      sid &&
-      !hiddenSessionIds?.has(sid) &&
-      !seenArchived.has(sid)
-    ) {
-      seenArchived.add(sid);
-      archivedSessionIds.push(sid);
-    }
-  }
-  for (const dbView of sortedDb) {
-    if (
-      dbView.archived &&
-      !hiddenSessionIds?.has(dbView.sessionId) &&
-      !seenArchived.has(dbView.sessionId)
-    ) {
-      seenArchived.add(dbView.sessionId);
-      archivedSessionIds.push(dbView.sessionId);
-    }
-  }
-
-  return {
-    items: realWorkspaces,
-    archivedSessionIds,
-  };
-}
-
-function mergeSessionSummaryLists(
-  upstreamItems: unknown[],
-  dbSessions: SpaceSessionView[],
-  targetMeta: CloudTargetMetadata,
-  hiddenSessionIds?: ReadonlySet<string>,
-  options: { includeManagedBots?: boolean; managedBotIds?: ReadonlySet<string> } = {},
-): unknown[] {
-  const byId = new Map<string, Record<string, unknown>>();
-  const extras: unknown[] = [];
-
-  for (const item of upstreamItems) {
-    if (item && typeof item === 'object' && !Array.isArray(item)) {
-      const rec = attachTargetMeta(item as Record<string, unknown>, targetMeta);
-      if (typeof rec.sessionId === 'string' && rec.sessionId.length > 0) {
-        if (hiddenSessionIds?.has(rec.sessionId)) {
-          continue;
-        }
-        if (
-          !options.includeManagedBots &&
-          isUpstreamRecordManagedBot(rec, options.managedBotIds)
-        ) {
-          continue;
-        }
-        byId.set(rec.sessionId, rec);
-        continue;
-      }
-    }
-    extras.push(item);
-  }
-
-  for (const dbView of dbSessions) {
-    if (hiddenSessionIds?.has(dbView.sessionId)) continue;
-    const summary = toHarnessSessionSummary(dbView, targetMeta);
-    const existing = byId.get(dbView.sessionId);
-    if (!existing) {
-      byId.set(dbView.sessionId, summary);
-    } else {
-      // Enrich upstream item with authoritative control-plane ownership & placement metadata.
-      if (dbView.ownerTag && !existing.ownerTag) existing.ownerTag = dbView.ownerTag;
-      if (dbView.botId && !existing.botId) existing.botId = dbView.botId;
-      if (dbView.placementEpoch && !existing.placementEpoch) {
-        existing.placementEpoch = dbView.placementEpoch;
-      }
-      if (dbView.rootDigest && !existing.rootDigest) existing.rootDigest = dbView.rootDigest;
-      if (dbView.ownerTag && dbView.presentation?.owner && !existing.presentation) {
-        existing.presentation = dbView.presentation;
-      }
-    }
-  }
-
-  const merged = Array.from(byId.values()).sort(
-    (a, b) => Number(b.updatedAt ?? 0) - Number(a.updatedAt ?? 0),
-  );
-  return extras.length > 0 ? [...merged, ...extras] : merged;
-}
-
 function parseJsonBytes(bytes: Uint8Array | undefined): Record<string, unknown> | null {
   if (!bytes || bytes.byteLength === 0) return null;
   try {
@@ -979,6 +702,7 @@ function parseJsonBytes(bytes: Uint8Array | undefined): Record<string, unknown> 
 }
 
 async function maybeMergeSessionProxyResponse(params: {
+  catalogRead?: CatalogRead;
   sessionService: SpaceSessionService;
   identityService: IdentityService;
   execCtx: ExecutionContext;
@@ -1022,12 +746,8 @@ async function maybeMergeSessionProxyResponse(params: {
   }
 
   const targetPath = new URL(targetUrl).pathname;
-  const dbSessions = sessionService.listSessions(actorUserId, spaceId, { includeManagedBots });
-  const hiddenIds = sessionService.getHiddenSessionIds(spaceId);
-  const managedBotIds = sessionService.getManagedBotSessionIds(spaceId);
-  const blockedIds = includeManagedBots
-    ? hiddenIds
-    : new Set<string>([...hiddenIds, ...managedBotIds]);
+  const { dbSessions, hiddenIds, managedBotIds, blockedIds } =
+    readSessionDirectory(sessionService, actorUserId, spaceId, includeManagedBots);
   const root = parsed as Record<string, unknown>;
   const isRpcEnvelope =
     root.type === 'server-response' &&
@@ -1042,12 +762,31 @@ async function maybeMergeSessionProxyResponse(params: {
         ? root
         : null;
 
+  if (targetObj && targetObj.ok !== false && !includeManagedBots &&
+    (WORKSPACE_FLAG_PATHS.has(targetPath) || targetPath === '/api/workspace/list' || targetPath === '/api/session/delete')) {
+    for (const field of ['pinnedSessionIds', 'archivedSessionIds', 'newlyArchivedSessionIds']) {
+      const ids = targetObj[field];
+      if (Array.isArray(ids)) targetObj[field] = ids.filter(id => typeof id === 'string' && !blockedIds.has(id));
+    }
+    sessionService.rememberSidebar(spaceId, targetObj);
+  }
+
   if (targetPath === '/api/session/list' && targetObj && Array.isArray(targetObj.items)) {
+    if (params.catalogRead && targetObj.ok !== false) {
+      rememberDirectory(sessionService, spaceId, targetObj.items, blockedIds, params.catalogRead,
+        !targetObj.hasMore && !targetObj.nextCursor);
+    }
     targetObj.items = mergeSessionSummaryLists(targetObj.items, dbSessions, targetMeta, hiddenIds, {
       includeManagedBots,
       managedBotIds,
     });
-  } else if (targetPath === '/api/session/create' && targetObj) {
+  } else if ((targetPath === '/api/session/create' || targetPath === '/api/session/ensureBlank') && targetObj) {
+    if (targetObj.session && typeof targetObj.session === 'object' && !Array.isArray(targetObj.session)) {
+      targetObj.session = attachTargetMeta(targetObj.session as Record<string, unknown>, targetMeta);
+    }
+    if (!includeManagedBots && targetObj.ok !== false) {
+      rememberDirectory(sessionService, spaceId, [targetObj.session ?? targetObj.summary], blockedIds);
+    }
     const enriched = attachTargetMeta(targetObj, targetMeta);
     Object.assign(targetObj, enriched);
     if (
@@ -1060,6 +799,11 @@ async function maybeMergeSessionProxyResponse(params: {
         targetMeta,
       );
     }
+  } else if (targetPath === '/api/session/prompt' && targetObj?.accepted === true && targetObj.ok !== false) {
+    const sid = extractSessionIdFromHarnessParams(extractHarnessRequestParams(parseJsonBytes(requestBody)));
+    if (sid && !blockedIds.has(sid) && !includeManagedBots) sessionService.catalog.prompted(spaceId, sid);
+  } else if (targetPath === '/api/session/delete' && targetObj?.ok !== false && Array.isArray(targetObj?.deletedSessionIds)) {
+    sessionService.catalog.removed(spaceId, targetObj.deletedSessionIds);
   } else if (targetPath === '/api/session/projections' && rpcResult && rpcResult.ok === true) {
     const reqJson = parseJsonBytes(requestBody);
     const reqParams = extractHarnessRequestParams(reqJson);
@@ -1125,7 +869,9 @@ async function maybeMergeSessionProxyResponse(params: {
       dbSessions,
       hiddenSessionIds: blockedIds,
     });
-    sessionService.upsertSpaceWorkspaces(spaceId, merged.items);
+    sessionService.upsertSpaceWorkspaces(spaceId, targetObj.items.filter(
+      (value): value is Record<string, unknown> => !!value && typeof value === 'object' && !Array.isArray(value),
+    ));
     targetObj.items = merged.items;
   } else if (targetPath === '/api/workspace/create' && targetObj) {
     const createdWs =
@@ -1267,6 +1013,16 @@ function isSandboxPausedError(err: unknown): boolean {
   return err instanceof AppError && err.code === 'CLOUD_SANDBOX_DISABLED';
 }
 
+function isBotAggregationUpstreamFallbackError(err: unknown): boolean {
+  return (
+    isSandboxPausedError(err) ||
+    (err instanceof AppError &&
+      (err.status === 402 ||
+        err.code === 'QUOTA_EXCEEDED' ||
+        err.code === 'SUBSCRIPTION_REQUIRED'))
+  );
+}
+
 function mapHarnessPathToPeerRpcMethod(
   targetPath: string,
   reqJson: Record<string, unknown> | null,
@@ -1292,6 +1048,9 @@ function mapHarnessPathToPeerRpcMethod(
     case 'session/rename':
     case 'session.rename':
       return 'host.session.rename';
+    case 'session/selectModel':
+    case 'session.selectModel':
+      return 'host.session.selectModel';
     case 'session/prompt':
     case 'session.prompt':
       return 'host.session.prompt';
@@ -1620,11 +1379,86 @@ export function createSpaceProxyRoutes(deps: {
   liveShare?: LiveShareGateway;
   resolveVerifiedAccountHubSpaceId?: (userId: string) => string | null;
   config?: Pick<WisleCloudConfig, 'jwtSecret'>;
+  dataPlaneTokens?: DataPlaneTokenService;
   requireAuth: MiddlewareHandler<AppEnv>;
   maxProxyBodyBytes?: number;
 }): Hono<AppEnv> {
   const router = new Hono<AppEnv>();
-  router.use('*', deps.requireAuth);
+  router.use('*', async (c, next) => {
+    assertNoTokenInQuery(c.req.url);
+    const dpHeaderToken = c.req.header('x-wisle-data-plane-token')?.trim() || null;
+    const bearerToken = extractBearerToken(c.req.header('authorization'));
+    const candidateDpToken = dpHeaderToken || (bearerToken && isDataPlaneJwt(bearerToken) ? bearerToken : null);
+
+    if (candidateDpToken) {
+      if (!deps.dataPlaneTokens) {
+        throw new AppError({
+          code: 'DATA_PLANE_TOKEN_INVALID',
+          status: 401,
+          message: 'Scoped data-plane token validation is not enabled',
+        });
+      }
+      const pathname = new URL(c.req.url).pathname;
+      const match = /^\/spaces\/([^/]+)(\/api(?:\/.*)?|\/dsh-bots\/(?:rpc|events))$/.exec(pathname);
+      if (!match) {
+        throw new AppError({
+          code: 'DATA_PLANE_TOKEN_ENDPOINT_MISMATCH',
+          status: 403,
+          message: 'Scoped token cannot access this space route',
+        });
+      }
+      let routeSpaceId: string;
+      try {
+        routeSpaceId = decodeURIComponent(match[1]!);
+      } catch {
+        throw new AppError({
+          code: 'VALIDATION_ERROR',
+          status: 400,
+          message: 'Malformed spaceId in path',
+        });
+      }
+      const apiSubPath = match[2] || '/api';
+      const headerTenantId = c.req.header('x-wisle-tenant-id')?.trim();
+      const verified = await deps.dataPlaneTokens.verifyToken(candidateDpToken, {
+        spaceId: routeSpaceId,
+        allowedAudiences: apiSubPath.startsWith('/dsh-bots/')
+          ? ['space-bots']
+          : ['wisle-data-plane', 'space-proxy', 'staged-read'],
+        endpoint: apiSubPath,
+      });
+      const reqMethod = c.req.method.toUpperCase();
+      const isReadMethod =
+        reqMethod === 'GET' || reqMethod === 'HEAD' || reqMethod === 'OPTIONS';
+      if (verified.dataPlaneToken.audience === 'staged-read' && !isReadMethod) {
+        throw new AppError({
+          code: 'DATA_PLANE_TOKEN_AUDIENCE_MISMATCH',
+          status: 403,
+          message: 'staged-read capability tokens are strictly read-only and cannot perform mutating requests',
+        });
+      }
+      if (headerTenantId && headerTenantId !== verified.tenantId) {
+        throw new AppError({
+          code: 'DATA_PLANE_TOKEN_TENANT_MISMATCH',
+          status: 403,
+          message: 'X-Wisle-Tenant-Id header does not match data-plane token tenant',
+        });
+      }
+      c.set('auth', {
+        actorUserId: verified.actorUserId,
+        sessionId: verified.sessionId,
+        activeSpaceId: verified.activeSpaceId,
+        tenantId: verified.tenantId,
+        sessionKind: 'user',
+        authProvenance: PASSWORD_PROVENANCE,
+        ...(verified.authEpoch !== undefined ? { authEpoch: verified.authEpoch } : {}),
+        dataPlaneToken: verified.dataPlaneToken,
+      });
+      await next();
+      return;
+    }
+
+    await deps.requireAuth(c, next);
+  });
   const maxBodyBytes = deps.maxProxyBodyBytes ?? DEFAULT_MAX_PROXY_BODY_BYTES;
   let sseDownstreamSeq = 0;
 
@@ -1651,8 +1485,11 @@ export function createSpaceProxyRoutes(deps: {
     const method = c.req.method.toUpperCase();
     const isReadOnly = method === 'GET' || method === 'HEAD' || method === 'OPTIONS';
 
+    const headerTenantId = c.req.header('x-wisle-tenant-id')?.trim() || undefined;
+    const expectedTenantId = auth.dataPlaneToken?.tenantId ?? headerTenantId;
     const execCtx = deps.identityService.resolveExecutionContext(auth.actorUserId, spaceId, {
       requireWrite: !isReadOnly,
+      expectedTenantId,
     });
 
     const body =
@@ -1762,6 +1599,8 @@ export function createSpaceProxyRoutes(deps: {
       );
     }
 
+    using prompt = method === 'POST' && apiSubPath === '/api/session/prompt'
+      ? deps.runtimeService.prompts.open(spaceId) : undefined;
     const isAccountHubAggregatedEndpoint =
       accountHubActive &&
       Boolean(deps.liveShare) &&
@@ -1773,6 +1612,7 @@ export function createSpaceProxyRoutes(deps: {
     let sandboxPausedFallback = false;
     try {
       upstream = await deps.runtimeService.ensureUpstreamForSpace(auth.actorUserId, spaceId, {
+        allowWake: c.req.header('x-wisle-runtime-wake') !== 'never',
         requireWrite: !isReadOnly,
       });
     } catch (err) {
@@ -1938,10 +1778,12 @@ export function createSpaceProxyRoutes(deps: {
     }
 
     if (method === 'POST' && body && targetPath.startsWith('/api/session/')) {
-      const requestedSessionId = extractSessionIdFromHarnessParams(reqParams);
+      const requestedSessionId = extractSessionIdFromHarnessParams(reqParams)
+        || new URL(c.req.url).searchParams.get('sessionId')?.trim();
       if (requestedSessionId && deps.sessionService) {
         const acl = deps.sessionService.getSessionAclState(spaceId, requestedSessionId);
-        const blockedByVisibility = acl.visibilityState === 'staging';
+        const blockedByVisibility = acl.hidden
+          || deps.sessionService.isTransferFenced(spaceId, requestedSessionId);
         const blockedByManagedAcl = !includeManagedBots && acl.isManagedBot;
         if (blockedByVisibility || blockedByManagedAcl) {
           if (
@@ -2021,6 +1863,8 @@ export function createSpaceProxyRoutes(deps: {
             .catch(() => ({ items: [], partial: true, timedOutDevices: [] }))
         : null;
 
+    using catalogRead = method === 'POST' && targetPath === '/api/session/list' &&
+      !includeManagedBots && !reqParams?.cursor ? deps.sessionService?.catalog.beginList(spaceId) : undefined;
     let upstreamRes: Response;
     try {
       upstreamRes = await fetch(targetUrl, {
@@ -2059,6 +1903,7 @@ export function createSpaceProxyRoutes(deps: {
       let baseRes: Response;
       if (deps.sessionService && method === 'POST') {
         baseRes = await maybeMergeSessionProxyResponse({
+          catalogRead,
           sessionService: deps.sessionService,
           identityService: deps.identityService,
           execCtx,
@@ -2340,16 +2185,20 @@ export function createSpaceProxyRoutes(deps: {
       (rpcMethod === 'bots.list' || rpcMethod === 'bots.roster');
 
     let upstream: Awaited<ReturnType<SpaceRuntimeService['ensureUpstreamForSpace']>> | null = null;
+    let botListSandboxFallback = false;
     try {
       upstream = await deps.runtimeService.ensureUpstreamForSpace(auth.actorUserId, spaceId, {
+        allowWake: c.req.header('x-wisle-runtime-wake') !== 'never',
         requireWrite: !isReadOnlyMethod,
       });
     } catch (err) {
       if (
         isAggregatedBotList &&
-        hasActiveLivePeers(deps.liveShare, execCtx.actorUserId, spaceId)
+        (hasActiveLivePeers(deps.liveShare, execCtx.actorUserId, spaceId) ||
+          isBotAggregationUpstreamFallbackError(err))
       ) {
         upstream = null;
+        botListSandboxFallback = isBotAggregationUpstreamFallbackError(err);
       } else {
         throw err;
       }
@@ -2359,7 +2208,7 @@ export function createSpaceProxyRoutes(deps: {
       if (
         isAggregatedBotList &&
         deps.liveShare &&
-        hasActiveLivePeers(deps.liveShare, execCtx.actorUserId, spaceId)
+        (hasActiveLivePeers(deps.liveShare, execCtx.actorUserId, spaceId) || botListSandboxFallback)
       ) {
         const peerBots = deps.liveShare.listAggregatedBots(execCtx.actorUserId, spaceId);
         return new Response(
@@ -2441,6 +2290,27 @@ export function createSpaceProxyRoutes(deps: {
     });
     resHeaders.set('cache-control', 'no-store');
 
+    if (isAggregatedBotList && deps.liveShare && upstreamRes.status !== 200) {
+      if (
+        hasActiveLivePeers(deps.liveShare, execCtx.actorUserId, spaceId) ||
+        upstreamRes.status === 404 ||
+        upstreamRes.status === 405
+      ) {
+        void upstreamRes.body?.cancel().catch(() => {});
+        const peerBots = deps.liveShare.listAggregatedBots(execCtx.actorUserId, spaceId);
+        return new Response(
+          JSON.stringify({ ok: true, result: { bots: mergePeerBotList([], peerBots) } }),
+          {
+            status: 200,
+            headers: {
+              'content-type': 'application/json; charset=utf-8',
+              'cache-control': 'no-store',
+            },
+          },
+        );
+      }
+    }
+
     if (isAggregatedBotList && deps.liveShare && upstreamRes.status === 200) {
       const peerBots = deps.liveShare.listAggregatedBots(execCtx.actorUserId, spaceId);
       if (peerBots.length > 0) {
@@ -2490,13 +2360,20 @@ export function createSpaceProxyRoutes(deps: {
       accountHubActive && hasActiveLivePeers(deps.liveShare, execCtx.actorUserId, spaceId);
 
     let upstream: Awaited<ReturnType<SpaceRuntimeService['ensureUpstreamForSpace']>> | null = null;
+    let botSseSandboxFallback = false;
     try {
       upstream = await deps.runtimeService.ensureUpstreamForSpace(auth.actorUserId, spaceId, {
+        allowWake: c.req.header('x-wisle-runtime-wake') !== 'never',
         requireWrite: false,
       });
     } catch (err) {
-      if (livePeersActive) {
+      if (
+        accountHubActive &&
+        deps.liveShare &&
+        (livePeersActive || isBotAggregationUpstreamFallbackError(err))
+      ) {
         upstream = null;
+        botSseSandboxFallback = isBotAggregationUpstreamFallbackError(err);
       } else {
         throw err;
       }
@@ -2505,7 +2382,7 @@ export function createSpaceProxyRoutes(deps: {
     const botIdQuery = incomingUrl.searchParams.get('botId');
     const hasUpstream = Boolean(upstream && upstream.state !== 'sleeping' && upstream.upstreamBaseUrl);
 
-    if (!hasUpstream && !livePeersActive) {
+    if (!hasUpstream && !livePeersActive && !(accountHubActive && deps.liveShare && botSseSandboxFallback)) {
       throw new AppError({
         code: 'RUNTIME_UNAVAILABLE',
         status: 503,
@@ -2544,6 +2421,15 @@ export function createSpaceProxyRoutes(deps: {
 
     if (upstreamRes) {
       deps.runtimeService.touchRuntime(spaceId);
+      if (
+        accountHubActive &&
+        deps.liveShare &&
+        upstreamRes.status !== 200 &&
+        (livePeersActive || upstreamRes.status === 404 || upstreamRes.status === 405)
+      ) {
+        void upstreamRes.body?.cancel().catch(() => {});
+        upstreamRes = null;
+      }
     }
 
     // If not Account Hub or no liveShare configured, preserve exact transparent upstream SSE pass-through.
@@ -2728,6 +2614,7 @@ export class SpaceWsProxyService {
       liveShare?: LiveShareGateway;
       resolveVerifiedAccountHubSpaceId?: (userId: string) => string | null;
       config?: Pick<WisleCloudConfig, 'jwtSecret'>;
+      dataPlaneTokens?: DataPlaneTokenService;
     },
   ) {
     this.unsubRevoke = deps.authService.onSessionRevoked((sessionId) => {
@@ -2758,35 +2645,48 @@ export class SpaceWsProxyService {
     });
   }
 
-  private extractJwt(req: IncomingMessage): { token: string | null; rejectedQuery: boolean } {
-    const parsed = new URL(req.url || '/', 'http://localhost');
-    for (const key of parsed.searchParams.keys()) {
-      const lower = key.toLowerCase();
-      if (
-        lower === 'token' ||
-        lower === 'access_token' ||
-        lower === 'jwt' ||
-        lower === 'authorization'
-      ) {
-        return { token: null, rejectedQuery: true };
-      }
+  private extractJwt(req: IncomingMessage): {
+    token: string | null;
+    rejectedQuery: boolean;
+    explicitDataPlane: boolean;
+  } {
+    if (hasForbiddenTokenInQuery(req.url || '/')) {
+      return { token: null, rejectedQuery: true, explicitDataPlane: false };
+    }
+    const dpHeader =
+      typeof req.headers['x-wisle-data-plane-token'] === 'string'
+        ? req.headers['x-wisle-data-plane-token'].trim()
+        : '';
+    if (dpHeader) {
+      return { token: dpHeader, rejectedQuery: false, explicitDataPlane: true };
     }
     const headerToken = extractBearerToken(
       typeof req.headers.authorization === 'string' ? req.headers.authorization : undefined,
     );
     if (headerToken) {
-      return { token: headerToken, rejectedQuery: false };
+      return { token: headerToken, rejectedQuery: false, explicitDataPlane: false };
     }
     const protoHeader = req.headers['sec-websocket-protocol'];
     if (typeof protoHeader === 'string') {
       for (const rawPart of protoHeader.split(',')) {
         const part = rawPart.trim();
         if (part.startsWith('bearer.') && part.length > 'bearer.'.length) {
-          return { token: part.slice('bearer.'.length), rejectedQuery: false };
+          return {
+            token: part.slice('bearer.'.length),
+            rejectedQuery: false,
+            explicitDataPlane: false,
+          };
+        }
+        if (part.startsWith('auth.') && part.length > 'auth.'.length) {
+          return {
+            token: part.slice('auth.'.length),
+            rejectedQuery: false,
+            explicitDataPlane: false,
+          };
         }
       }
     }
-    return { token: null, rejectedQuery: false };
+    return { token: null, rejectedQuery: false, explicitDataPlane: false };
   }
 
   async handleMuxConnection(clientWs: WebSocket, req: IncomingMessage, spaceId: string): Promise<void> {
@@ -2860,9 +2760,43 @@ export class SpaceWsProxyService {
           message: `X-Wisle-Space-Id header '${spaceHeader}' does not match route space '${spaceId}'`,
         });
       }
-      verified = await this.deps.authService.verifyBearerToken(extracted.token);
+      const headerTenantId =
+        typeof req.headers['x-wisle-tenant-id'] === 'string'
+          ? req.headers['x-wisle-tenant-id'].trim()
+          : '';
+      let expectedTenantId: string | undefined = headerTenantId || undefined;
+      if (extracted.explicitDataPlane || isDataPlaneJwt(extracted.token)) {
+        if (!this.deps.dataPlaneTokens) {
+          throw new AppError({
+            code: 'DATA_PLANE_TOKEN_INVALID',
+            status: 401,
+            message: 'Scoped data-plane token validation is not enabled',
+          });
+        }
+        const dpVerified = await this.deps.dataPlaneTokens.verifyToken(extracted.token, {
+          spaceId,
+          allowedAudiences: ['wisle-data-plane', 'space-mux'],
+          endpoint: '/api/remote.mux',
+        });
+        if (headerTenantId && headerTenantId !== dpVerified.tenantId) {
+          throw new AppError({
+            code: 'DATA_PLANE_TOKEN_TENANT_MISMATCH',
+            status: 403,
+            message: 'X-Wisle-Tenant-Id header does not match data-plane token tenant',
+          });
+        }
+        verified = {
+          actorUserId: dpVerified.actorUserId,
+          sessionId: dpVerified.sessionId,
+          activeSpaceId: dpVerified.activeSpaceId,
+        };
+        expectedTenantId = dpVerified.tenantId;
+      } else {
+        verified = await this.deps.authService.verifyBearerToken(extracted.token);
+      }
       execCtx = this.deps.identityService.resolveExecutionContext(verified.actorUserId, spaceId, {
         requireWrite: true,
+        expectedTenantId,
       });
       accountHubActive = Boolean(
         this.deps.liveShare &&
@@ -2876,7 +2810,7 @@ export class SpaceWsProxyService {
         upstreamDescriptor = await this.deps.runtimeService.ensureUpstreamForSpace(
           verified.actorUserId,
           spaceId,
-          { requireWrite: true },
+          { requireWrite: true, allowWake: req.headers['x-wisle-runtime-wake'] !== 'never' },
         );
         if (upstreamDescriptor.upstreamBaseUrl) {
           upstreamUrl = `${toWsBaseUrl(upstreamDescriptor.upstreamBaseUrl)}/api/remote.mux`;
@@ -2907,7 +2841,13 @@ export class SpaceWsProxyService {
     } catch (err) {
       const code =
         err instanceof AppError
-          ? err.code === 'RBAC_SPACE_ACCESS_DENIED' || err.code === 'SPACE_MISMATCH'
+          ? err.code === 'RBAC_SPACE_ACCESS_DENIED' ||
+            err.code === 'SPACE_MISMATCH' ||
+            err.code === 'DATA_PLANE_TOKEN_AUDIENCE_MISMATCH' ||
+            err.code === 'DATA_PLANE_TOKEN_SPACE_MISMATCH' ||
+            err.code === 'DATA_PLANE_TOKEN_TENANT_MISMATCH' ||
+            err.code === 'DATA_PLANE_TOKEN_ENDPOINT_MISMATCH' ||
+            err.code === 'DATA_PLANE_TOKEN_REPLAYED'
             ? 4003
             : err.code === 'PLAN_LIMIT_EXCEEDED' || err.code === 'AUTH_FORBIDDEN'
               ? 4403
@@ -3332,6 +3272,13 @@ export class SpaceWsProxyService {
                 readyEventStreams.add(root.streamId);
                 sendClientJson(root);
                 return;
+              } else if (endpoint === '$events' && val.type === 'emit' &&
+                (val.event === 'api-session/removed' || val.event === 'api-session/deleted') &&
+                Array.isArray(val.args) && typeof val.args[0] === 'string') {
+                const sessionId = val.args[0];
+                this.deps.sessionService?.catalog.removed(spaceId, [sessionId]);
+                if (!blockedIds.has(sessionId)) sendClientJson(root);
+                return;
               } else if (
                 endpoint === '$events' &&
                 val.type === 'emit' &&
@@ -3347,6 +3294,9 @@ export class SpaceWsProxyService {
                   (!allowManaged && isUpstreamRecordManagedBot(firstArg, managedBotIds))
                 ) {
                   return;
+                }
+                if (this.deps.sessionService && !allowManaged) {
+                  rememberDirectory(this.deps.sessionService, spaceId, [firstArg], blockedIds);
                 }
                 val.args[0] = attachTargetMeta(firstArg, targetMeta);
                 sendClientJson(root);
@@ -3364,6 +3314,14 @@ export class SpaceWsProxyService {
                   !Array.isArray(val.value)
                 ) {
                   const baselineVal = val.value as Record<string, unknown>;
+                  // Runtimes predating the scratchCwd field use their process
+                  // working directory for session/create without a project.
+                  if (!baselineVal.scratchCwd && upstreamDescriptor?.dshHomeDir) {
+                    const resolvePath = upstreamDescriptor.executionMode === 'cloud_sandbox' ? posix.join : join;
+                    baselineVal.scratchCwd = upstreamDescriptor.runnerSpec?.cwd ??
+                      resolvePath(upstreamDescriptor.dshHomeDir, 'workspace');
+                  }
+                  if (!allowManaged) this.deps.sessionService?.rememberSidebar(spaceId, baselineVal);
                   const merged = mergeCloudWorkspaceState({
                     meta: workspaceMeta,
                     rawItems: Array.isArray(baselineVal.items) ? baselineVal.items : [],
@@ -3373,7 +3331,11 @@ export class SpaceWsProxyService {
                     dbSessions,
                     hiddenSessionIds: blockedIds,
                   });
-                  this.deps.sessionService?.upsertSpaceWorkspaces(spaceId, merged.items);
+                  if (Array.isArray(baselineVal.items)) {
+                    this.deps.sessionService?.upsertSpaceWorkspaces(spaceId, baselineVal.items.filter(
+                      (value): value is Record<string, unknown> => !!value && typeof value === 'object' && !Array.isArray(value),
+                    ));
+                  }
                   lastUpstreamWorkspaces = merged.items;
                   const cloudPinned = Array.isArray(baselineVal.pinnedSessionIds)
                     ? baselineVal.pinnedSessionIds.filter(
@@ -3423,23 +3385,16 @@ export class SpaceWsProxyService {
                   if (isSyntheticCloudWorkspace(incomingWs, spaceId)) {
                     return;
                   }
-                  if (Array.isArray(incomingWs.sessionIds)) {
-                    incomingWs.sessionIds = incomingWs.sessionIds.filter(
-                      (sid) => typeof sid === 'string' && !blockedIds.has(sid),
-                    );
-                  }
-                  if (typeof incomingWs.shareSource !== 'string' || !incomingWs.shareSource) {
-                    incomingWs.shareSource = 'cloud-sandbox';
-                  }
-                  const incomingId =
-                    typeof incomingWs.workspaceId === 'string' ? incomingWs.workspaceId : '';
-                  if (incomingId) {
-                    const nextList = lastUpstreamWorkspaces.filter(
-                      (w) => w.workspaceId !== incomingId,
-                    );
-                    nextList.push(incomingWs);
-                    lastUpstreamWorkspaces = nextList;
-                    this.deps.sessionService?.upsertSpaceWorkspaces(spaceId, [incomingWs]);
+                  const incomingId = typeof incomingWs.workspaceId === 'string' ? incomingWs.workspaceId : '';
+                  if (!incomingId) return;
+                  this.deps.sessionService?.upsertSpaceWorkspaces(spaceId, [incomingWs]);
+                  const visible = visibleWorkspace(incomingWs, spaceId, blockedIds);
+                  lastUpstreamWorkspaces = lastUpstreamWorkspaces.filter(w => w.workspaceId !== incomingId);
+                  if (visible) {
+                    lastUpstreamWorkspaces.push(visible);
+                    val.workspace = visible;
+                  } else {
+                    root.value = { type: 'remove', workspaceId: incomingId };
                   }
                   sendClientJson(root);
                   return;
@@ -3454,6 +3409,9 @@ export class SpaceWsProxyService {
                   this.deps.sessionService?.deleteSpaceWorkspace(spaceId, val.workspaceId);
                   sendClientJson(root);
                   return;
+                }
+                if (!allowManaged && (val.type === 'pinned' || val.type === 'archived')) {
+                  this.deps.sessionService?.rememberSidebar(spaceId, val);
                 }
                 if (val.type === 'pinned' && Array.isArray(val.pinnedSessionIds)) {
                   const cloudPinned = val.pinnedSessionIds.filter(
@@ -3890,11 +3848,14 @@ export class SpaceWsProxyService {
                   return;
                 }
 
-                const allowManaged = isManagedBotScopeRequested({ params: payloadObj });
-                const followSessionId = extractSessionIdFromHarnessParams(payloadObj);
+                const followParams = extractHarnessRequestParams(msg);
+                const allowManaged = isManagedBotScopeRequested({ params: followParams });
+                const followSessionId = extractSessionIdFromHarnessParams(followParams);
                 if (followSessionId && this.deps.sessionService) {
                   const acl = this.deps.sessionService.getSessionAclState(spaceId, followSessionId);
-                  if (acl.visibilityState === 'staging' || (!allowManaged && acl.isManagedBot)) {
+                  if (acl.hidden
+                      || this.deps.sessionService.isTransferFenced(spaceId, followSessionId)
+                      || (!allowManaged && acl.isManagedBot)) {
                     sendClientJson({
                       type: 'error',
                       streamId: msg.streamId,

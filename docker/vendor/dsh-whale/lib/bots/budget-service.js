@@ -178,58 +178,76 @@ function resolveIsPeak(input, occurredAt) {
   return typeof input?.isPeak === 'boolean' ? input.isPeak : isPeakNow(occurredAt);
 }
 
-/** @param {any} budget @param {any} usage */
-function evaluateLimits(budget, usage) {
-  const usdLimit = budget.dailyLimitUsd;
-  const tokLimit = budget.dailyLimitTokens;
-  const usdUsedPct = typeof usdLimit === 'number' && usdLimit > 0
-    ? Number(((usage.costUsd / usdLimit) * 100).toFixed(2))
-    : null;
-  const tokensUsedPct = typeof tokLimit === 'number' && tokLimit > 0
-    ? Number(((usage.totalTokens / tokLimit) * 100).toFixed(2))
-    : null;
-  const exceededUsd = typeof usdLimit === 'number' && usdLimit >= 0 && usage.costUsd >= usdLimit;
-  const exceededTokens = typeof tokLimit === 'number' && tokLimit >= 0 && usage.totalTokens >= tokLimit;
-  const exceeded = exceededUsd || exceededTokens;
+/** @param {number} used @param {number | null | undefined} limit */
+function usedPctOf(used, limit) {
+  return typeof limit === 'number' && limit > 0 ? Number(((used / limit) * 100).toFixed(2)) : null;
+}
+
+/** @param {number} used @param {number | null | undefined} limit */
+function isLimitExceeded(used, limit) {
+  return typeof limit === 'number' && limit >= 0 && used >= limit;
+}
+
+/** @param {any} budget @param {any} usage @param {any} [month] @param {any} [inFlight] */
+function evaluateLimits(budget, usage, month = null, inFlight = null) {
+  const inFlightUsd = Math.max(0, Number(inFlight?.totalReservedUsd ?? 0));
+  const effectiveDayUsd = Number(usage.costUsd ?? 0) + inFlightUsd;
+  const effectiveMonthUsd = Number(month?.costUsd ?? usage.costUsd ?? 0) + inFlightUsd;
+  const usdUsedPct = usedPctOf(effectiveDayUsd, budget.dailyLimitUsd);
+  const monthlyUsedPct = usedPctOf(effectiveMonthUsd, budget.monthlyLimitUsd);
+  const tokensUsedPct = usedPctOf(usage.totalTokens, budget.dailyLimitTokens);
+  const exceededUsd = isLimitExceeded(effectiveDayUsd, budget.dailyLimitUsd);
+  const exceededMonthlyUsd = isLimitExceeded(effectiveMonthUsd, budget.monthlyLimitUsd);
+  const exceededTokens = isLimitExceeded(usage.totalTokens, budget.dailyLimitTokens);
+  const exceeded = exceededUsd || exceededMonthlyUsd || exceededTokens;
   const threshold = budget.alertThresholdPct ?? 80;
-  const nearLimit = !exceeded && (
-    (usdUsedPct !== null && usdUsedPct >= threshold)
-    || (tokensUsedPct !== null && tokensUsedPct >= threshold)
-  );
-  return { usdUsedPct, tokensUsedPct, exceededUsd, exceededTokens, exceeded, nearLimit };
+  const nearLimit = !exceeded && [usdUsedPct, monthlyUsedPct, tokensUsedPct].some((pct) => pct !== null && pct >= threshold);
+  return {
+    usdUsedPct, monthlyUsedPct, tokensUsedPct,
+    exceededUsd, exceededMonthlyUsd, exceededTokens, exceeded, nearLimit,
+  };
+}
+
+/** @param {any} summary */
+function formatBudgetLimitDescription(summary) {
+  const b = summary.budget;
+  return [
+    b.dailyLimitUsd !== null ? `日费用 $${summary.today.costUsd.toFixed(4)} / $${b.dailyLimitUsd}` : null,
+    b.monthlyLimitUsd !== null ? `月费用 $${Number(summary.month?.costUsd ?? 0).toFixed(4)} / $${b.monthlyLimitUsd}` : null,
+    b.dailyLimitTokens !== null ? `Token ${summary.today.totalTokens} / ${b.dailyLimitTokens}` : null,
+  ].filter(Boolean).join('；');
 }
 
 /** @param {any} itemsStore @param {any} botsStore @param {string} botId @param {any} summary @param {number} at */
 function createBudgetExceededItem(itemsStore, botsStore, botId, summary, at) {
   if (!itemsStore || typeof itemsStore.add !== 'function') return null;
-  const day = summary.dayUtc;
-  const dedupTitle = `日预算已达上限（${day}）`;
+  const monthlyOnly = Boolean(summary.exceededMonthlyUsd && !summary.exceededUsd && !summary.exceededTokens);
+  const dedupTitle = monthlyOnly ? `月预算已达上限（${summary.monthUtc}）` : `日预算已达上限（${summary.dayUtc}）`;
   const existing = itemsStore.needsYou?.({ ownerBotId: botId, now: at, includeSnoozed: true }) ?? [];
   const dup = existing.find((/** @type {any} */ item) => item.title === dedupTitle);
   if (dup) return dup;
 
   const bot = botsStore?.getBot?.(botId) ?? null;
   const chatId = bot?.chatSessionId || `bot-budget:${botId}`;
-  const limitDesc = [
-    summary.budget.dailyLimitUsd !== null ? `费用 $${summary.today.costUsd.toFixed(4)} / $${summary.budget.dailyLimitUsd}` : null,
-    summary.budget.dailyLimitTokens !== null ? `Token ${summary.today.totalTokens} / ${summary.budget.dailyLimitTokens}` : null,
-  ].filter(Boolean).join('；');
+  const limitDesc = formatBudgetLimitDescription(summary);
+  const periodLabel = monthlyOnly ? '本月' : '今日';
+  const scopeLabel = monthlyOnly ? '月' : '日';
 
   const res = itemsStore.add({
     ownerBotId: botId,
     chatId,
     source: { kind: 'automation', title: 'budget-guard' },
     title: dedupTitle,
-    description: `${bot?.name || botId} 今日用量已达到每日预算上限（${limitDesc}）。`,
+    description: `${bot?.name || botId} ${periodLabel}用量已达到预算上限（${limitDesc}）。`,
     status: 'needs_you',
     ask: {
-      context: `该队友已触发日预算保护并暂停新回合（${limitDesc}）。`,
+      context: `该队友已超出${scopeLabel}预算上限，新的轮次已暂停（${limitDesc}）。`,
       questions: [{
         prompt: '请选择处理方式：',
         options: [
-          { label: '提高今日预算上限并继续' },
-          { label: '保持暂停直到明日重置' },
-          { label: '仅在谷段继续运行后台任务' },
+          { label: '提高预算上限并继续' },
+          { label: '保持暂停直到预算重置' },
+          { label: '仅在低峰时段继续运行后台任务' },
         ],
         recommended: 1,
         multi: false,
@@ -286,7 +304,7 @@ export function createBudgetService(deps) {
       : { botId: id, totalReservedUsd: 0, activeCount: 0 };
     const todayRows = workStore.listBotUsageDaily({ botId: id, dayUtc });
     const history = workStore.listBotUsageDaily({ botId: id, fromDayUtc, toDayUtc: dayUtc });
-    const limits = evaluateLimits(budget, today);
+    const limits = evaluateLimits(budget, today, month, inFlight);
     const peakValley = getPeakValleyState(at);
 
     return {
@@ -336,11 +354,14 @@ export function createBudgetService(deps) {
   function checkExecutionAllowed(botId, options = {}) {
     const id = String(botId);
     const at = options.at ?? nowFn();
-    const isBackground = options.isBackground === true;
+    // Only explicitly-marked foreground user actions (`isBackground: false`) bypass
+    // pause-on-exceed/off-peak gates; background jobs and legacy callers omitting the
+    // flag stay governed by the budget circuit breaker.
+    const isBackground = options.isBackground !== false;
     const createNeedsYou = options.createNeedsYouOnExceed !== false;
     const summary = getBudgetSummary(id, { at });
 
-    if (summary.exceeded && summary.budget.pauseOnExceed) {
+    if (isBackground && summary.exceeded && summary.budget.pauseOnExceed) {
       let needsYouItem = null;
       if (typeof onBudgetExceeded === 'function') {
         needsYouItem = onBudgetExceeded({ botId: id, summary, at }) ?? null;

@@ -172,15 +172,15 @@ export function resolveCardCwd({ rawCwd, title, id, mode, settings, home }) {
  */
 export function formatStructuredReceipt(card, run) {
   const stateLabel = {
-    review: '待验收（review）',
+    review: '待验收',
     completed: '已完成',
     failed: '执行失败',
     cancelled: '已取消',
     interrupted: '已中断',
   }[card.state] ?? card.state;
   const lines = [
-    `[任务回执] ${card.title} (${card.id})`,
-    `模式：${card.mode}｜状态：${stateLabel}${run?.attempt ? `｜第 ${run.attempt} 次尝试` : ''}`,
+    `任务结果：${card.title}（${card.id}）`,
+    `状态：${stateLabel}${run?.attempt ? `｜第 ${run.attempt} 次尝试` : ''}`,
   ];
   if (card.summary) lines.push(`摘要：${String(card.summary).trim().slice(0, 1000)}`);
   if (card.error) lines.push(`异常：${String(card.error).trim().slice(0, 500)}`);
@@ -267,7 +267,7 @@ export function projectLegacyTaskToCard(legacy, { home, settings }) {
   return todoSchema.parse({
     id,
     title: String(row.goal || '历史后台整理任务').trim().slice(0, 200) || '历史后台整理任务',
-    description: '由历史后台资料整理任务平滑迁移（只读保留原记录）。',
+    description: '旧版任务迁移记录（只读）。',
     criteria: Array.isArray(row.criteria) ? row.criteria.join('；').slice(0, 6000) : '',
     mode: 'readonly-brief',
     cwd: resolvedTaskRootDir(settings, home),

@@ -1,3 +1,5 @@
+import { awaitVolumeReader, volumeReaderSpec, volumeUnavailable, type VolumeEndpoint, type VolumeRequest } from './volume-reader.js';
+import { probeRuntimeHealth, runnerCatalog } from './capabilities.js';
 import { execFile } from 'node:child_process';
 import { createHmac } from 'node:crypto';
 import { promisify } from 'node:util';
@@ -87,7 +89,7 @@ export type DockerCommandExecutor = (
 
 export type SandboxHealthProbe = (
   upstreamBaseUrl: string,
-  opts?: { signal?: AbortSignal },
+  opts?: { signal?: AbortSignal; spaceId?: string },
 ) => Promise<boolean>;
 
 export interface DockerInspectState {
@@ -201,6 +203,9 @@ export interface DockerSandboxDriverOptions {
 }
 
 export interface DockerRunSpec {
+  /** Restricted, single-operation maintenance process, separate from the billed runner. */
+  volumeReader?: string;
+  volumeReadOnly?: boolean;
   containerName: string;
   volumeName: string;
   mountTarget: string;
@@ -361,6 +366,7 @@ export function buildDockerRunSpec(
     controlUrl: config.sandboxControlUrl,
     internalToken,
   });
+  env.WISLE_RUNNER_CATALOG = runnerCatalog(config.defaultModels);
 
   const args: string[] = [
     'run',
@@ -787,7 +793,8 @@ class HttpDockerEngineBackend implements DockerBackend {
         Image: spec.image,
         User: spec.user,
         Env: Object.entries(spec.env).map(([k, v]) => `${k}=${v}`),
-        Labels: {
+        ...(spec.volumeReader ? { Entrypoint: ['node'], Cmd: [spec.volumeReader] } : {}),
+        Labels: spec.volumeReader ? { 'wisle.volume_job': spec.env.WISLE_VOLUME_JOB } : {
           'wisle.managed': 'true',
           'wisle.space_id': spec.env.WISLE_SPACE_ID ?? '',
           'wisle.owner_id': spec.env.WISLE_EXECUTION_OWNER_ID ?? '',
@@ -797,6 +804,7 @@ class HttpDockerEngineBackend implements DockerBackend {
         },
         ExposedPorts: { [portKey]: {} },
         HostConfig: {
+          ...(spec.volumeReader ? { AutoRemove: true, ReadonlyRootfs: true, LogConfig: { Type: 'none' } } : {}),
           CapDrop: ['ALL'],
           SecurityOpt: ['no-new-privileges:true'],
           Memory: parseMemoryLimitBytes(spec.memoryLimit),
@@ -807,7 +815,7 @@ class HttpDockerEngineBackend implements DockerBackend {
             ? { StorageOpt: { size: `${spec.diskLimitGb}G` } }
             : {}),
           ExtraHosts: spec.extraHosts,
-          Binds: [`${spec.volumeName}:${spec.mountTarget}`],
+          Binds: [`${spec.volumeName}:${spec.mountTarget}${spec.volumeReadOnly ? ':ro' : ''}`],
           PortBindings: {
             [portKey]: [{ HostIp: spec.hostIp, HostPort: String(spec.hostPort) }],
           },
@@ -1032,19 +1040,8 @@ export class DockerSandboxDriver implements SandboxDriver {
           options.executor ?? createDefaultDockerCommandExecutor(),
         );
     this.portAllocator = options.portAllocator ?? allocateLoopbackPort;
-    this.healthProbe =
-      options.healthProbe ??
-      (async (upstreamBaseUrl, opts) => {
-        try {
-          const res = await this.fetchImpl(`${upstreamBaseUrl}/healthz`, {
-            method: 'GET',
-            signal: opts?.signal,
-          });
-          return res.ok;
-        } catch {
-          return false;
-        }
-      });
+    this.healthProbe = options.healthProbe ?? ((url, opts) =>
+      probeRuntimeHealth(url, this.fetchImpl, opts?.signal ?? AbortSignal.timeout(1000), opts?.spaceId));
     this.runnerTokenProvider = options.runnerTokenProvider;
     this.persistPendingSettlement = options.persistPendingSettlement;
     this.onSettlementFailed = options.onSettlementFailed;
@@ -1082,6 +1079,31 @@ export class DockerSandboxDriver implements SandboxDriver {
         this.spaceOpChains.delete(spaceId);
       }
     }
+  }
+
+  // Use the same lifecycle lock as start, stop and wake. A volume job does
+  // not register a running owner, bill a slice, or receive runner credentials.
+  async withStoppedVolume<T>(request: VolumeRequest, use: (endpoint: VolumeEndpoint) => Promise<T>): Promise<T> {
+    const { spaceId } = request;
+    const volumeName = getSandboxVolumeName(spaceId);
+    return this.runSerialized(spaceId, async () => {
+      const entry = this.entries.get(spaceId);
+      if (this.closed || (entry && (!['sleeping', 'stopped'].includes(entry.descriptor.state) ||
+          entry.volumeName !== volumeName || entry.pendingReconcile))) throw volumeUnavailable();
+      const actual = await this.backend.inspect(getSandboxContainerName(spaceId), this.config.sandboxContainerPort, 0);
+      if (actual.outcome === 'unknown' || (actual.outcome === 'found' &&
+          (actual.state.running || !['exited', 'created'].includes(actual.state.status)))) throw volumeUnavailable();
+      const spec = volumeReaderSpec(this.config, request, volumeName, CONTAINER_DSH_HOME, await this.portAllocator());
+      try {
+        await this.backend.run(spec);
+        const endpoint = await awaitVolumeReader(spec, this.fetchImpl, this.config.sandboxHealthTimeoutMs);
+        return await use(endpoint);
+      } finally {
+        // A create or start timeout can leave a container without a returned id.
+        // Only the unique maintenance container is eligible for removal.
+        await this.backend.remove(spec.containerName);
+      }
+    });
   }
 
   private async acquireOwnerLock<T>(ownerUserId: string, fn: () => Promise<T>): Promise<T> {
@@ -1780,7 +1802,10 @@ export class DockerSandboxDriver implements SandboxDriver {
         });
       }
 
-      const healthy = await this.healthProbe(upstreamBaseUrl);
+      const healthy = await this.healthProbe(upstreamBaseUrl, {
+        spaceId: entry.descriptor.spaceId,
+        signal: AbortSignal.timeout(Math.max(1, Math.min(1000, deadline - Date.now()))),
+      });
       if (healthy) {
         return { port: effectivePort, containerId: inspected?.containerId };
       }
@@ -2025,6 +2050,9 @@ export class DockerSandboxDriver implements SandboxDriver {
     const desiredDiskLimitGb =
       input.diskLimitGb !== undefined ? input.diskLimitGb : entry.diskLimitGb;
     const diskLimitChanged = desiredDiskLimitGb !== entry.diskLimitGb;
+    // Capture the adopted image before publishing the new starting descriptor.
+    // A Docker start would keep the old runtime even after a release changed the tag.
+    const sameImage = entry.descriptor.containerImage === this.config.sandboxImage;
 
     const runnerId = entry.descriptor.runnerId || newId('sbx');
     const effectiveLaunchedByUserId =
@@ -2081,6 +2109,7 @@ export class DockerSandboxDriver implements SandboxDriver {
     try {
       if (
         input.preferWakeExisting &&
+        sameImage &&
         effectiveHostPort > 0 &&
         !machineSizeChanged &&
         !diskLimitChanged

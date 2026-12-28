@@ -13,6 +13,7 @@ const HostDescriptorSchema = z.object({
 });
 
 const CreateSwitchSchema = z.object({
+  transferProtocol: z.literal('wisle-portable/1').optional(),
   operationId: z.string().min(1).max(128),
   resourceKind: z.enum(['session', 'bot']),
   resourceId: z.string().min(1).max(128),
@@ -96,6 +97,7 @@ const PrepareSwitchSchema = z.object({
           time: z.number().finite(),
           data: z.unknown(),
           surfaceOp: z.unknown().optional(),
+          sourceEventSeqs: z.array(z.number().int().nonnegative()).min(1).optional(),
           ignorable: z.boolean().optional(),
         }),
       ),
@@ -150,10 +152,12 @@ export function createSwitchRoutes(deps: {
   router.post('/:spaceId/switches', async (c) => {
     const auth = c.get('auth');
     const body = await parseJsonBody(c, CreateSwitchSchema);
+    const expectedTenantId = c.req.header('x-wisle-tenant-id')?.trim() || undefined;
     const result = deps.switchService.createOrReplaySwitch(
       auth.actorUserId,
       c.req.param('spaceId'),
       body,
+      { expectedTenantId },
     );
     return okJson(c, result, result.replayed ? 200 : 201);
   });
@@ -164,21 +168,25 @@ export function createSwitchRoutes(deps: {
     const resourceKind = c.req.query('resourceKind') as SwitchResourceKind | undefined;
     const resourceId = c.req.query('resourceId') || undefined;
     const pendingOnly = c.req.query('pendingOnly') === 'true' || c.req.query('pendingOnly') === '1';
+    const expectedTenantId = c.req.header('x-wisle-tenant-id')?.trim() || undefined;
     const items = deps.switchService.listSwitches(auth.actorUserId, c.req.param('spaceId'), {
       ...(state ? { state } : {}),
       ...(resourceKind ? { resourceKind } : {}),
       ...(resourceId ? { resourceId } : {}),
       ...(pendingOnly ? { pendingOnly: true } : {}),
+      ...(expectedTenantId ? { expectedTenantId } : {}),
     });
     return okJson(c, { items });
   });
 
   router.get('/:spaceId/switches/:operationId', (c) => {
     const auth = c.get('auth');
+    const expectedTenantId = c.req.header('x-wisle-tenant-id')?.trim() || undefined;
     const item = deps.switchService.getSwitch(
       auth.actorUserId,
       c.req.param('spaceId'),
       c.req.param('operationId'),
+      { expectedTenantId },
     );
     return okJson(c, { switch: item });
   });
@@ -187,11 +195,13 @@ export function createSwitchRoutes(deps: {
     const auth = c.get('auth');
     const rawText = await c.req.text();
     const body = rawText.trim() ? SealSwitchSchema.parse(JSON.parse(rawText)) : {};
+    const expectedTenantId = c.req.header('x-wisle-tenant-id')?.trim() || undefined;
     const item = await deps.switchService.sealSwitch(
       auth.actorUserId,
       c.req.param('spaceId'),
       c.req.param('operationId'),
       body,
+      { expectedTenantId },
     );
     return okJson(c, { switch: item });
   });
@@ -199,21 +209,25 @@ export function createSwitchRoutes(deps: {
   router.post('/:spaceId/switches/:operationId/prepare', async (c) => {
     const auth = c.get('auth');
     const body = await parseJsonBody(c, PrepareSwitchSchema);
+    const expectedTenantId = c.req.header('x-wisle-tenant-id')?.trim() || undefined;
     const item = await deps.switchService.prepareSwitch(
       auth.actorUserId,
       c.req.param('spaceId'),
       c.req.param('operationId'),
       body,
+      { expectedTenantId },
     );
     return okJson(c, { switch: item });
   });
 
   router.post('/:spaceId/switches/:operationId/commit', async (c) => {
     const auth = c.get('auth');
+    const expectedTenantId = c.req.header('x-wisle-tenant-id')?.trim() || undefined;
     const result = await deps.switchService.commitSwitch(
       auth.actorUserId,
       c.req.param('spaceId'),
       c.req.param('operationId'),
+      { expectedTenantId },
     );
     return okJson(c, result);
   });
@@ -222,11 +236,13 @@ export function createSwitchRoutes(deps: {
     const auth = c.get('auth');
     const rawText = await c.req.text();
     const body = rawText.trim() ? AbortSwitchSchema.parse(JSON.parse(rawText)) : {};
+    const expectedTenantId = c.req.header('x-wisle-tenant-id')?.trim() || undefined;
     const result = await deps.switchService.abortSwitch(
       auth.actorUserId,
       c.req.param('spaceId'),
       c.req.param('operationId'),
       body,
+      { expectedTenantId },
     );
     return okJson(c, result);
   });

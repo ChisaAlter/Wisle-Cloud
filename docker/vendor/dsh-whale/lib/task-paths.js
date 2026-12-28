@@ -87,13 +87,13 @@ function checkForbidden(candidate, dshHome) {
 const REFUSAL_MESSAGE = {
   empty: '任务工作目录不能为空。',
   invalid: '任务工作目录必须是有效的绝对路径。',
-  symlink: '任务工作目录不能是符号链接或目录联接。',
+  symlink: '任务工作目录不能是快捷方式或链接文件夹。',
   missing: '任务工作目录不存在。',
   'not-directory': '任务工作目录必须是一个文件夹。',
   root: '任务工作目录不能指向磁盘根目录。',
   home: '任务工作目录不能指向用户主目录或其上级目录。',
   'system-data': '任务工作目录不能指向系统配置或凭据目录。',
-  'dsh-home': '任务工作目录不能指向应用数据目录或助手私有目录。',
+  'dsh-home': '任务工作目录不能指向应用数据等受保护目录。',
   'app-data': '任务工作目录不能指向应用数据目录或其上级目录。',
 };
 
@@ -133,7 +133,7 @@ export function taskCwdRefusal(raw, { dshHome = process.env.DSH_HOME || '', requ
 export function validateTaskCwd(raw, options = {}) {
   const refusal = taskCwdRefusal(raw, options);
   if (refusal) {
-    throw new Error(REFUSAL_MESSAGE[refusal] || `任务工作目录不可用（${refusal}）。`);
+    throw new Error(REFUSAL_MESSAGE[refusal] || '任务工作目录不可用，请重新选择。');
   }
   const trimmed = String(raw).trim();
   const hasTraversal = /(?:^|[\\/])\.\.(?:$|[\\/])/u.test(trimmed);
@@ -174,7 +174,7 @@ export function ensureSafeTaskDir(raw, { dshHome = process.env.DSH_HOME || '' } 
   }
   const after = taskCwdRefusal(resolved, { dshHome, requireExisting: true });
   if (after) {
-    throw new Error(REFUSAL_MESSAGE[after] || `任务工作目录不可用（${after}）。`);
+    throw new Error(REFUSAL_MESSAGE[after] || '任务工作目录不可用，请重新选择。');
   }
   return cwd;
 }

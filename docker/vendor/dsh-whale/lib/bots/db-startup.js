@@ -180,7 +180,7 @@ function revertPublishingReviewInTx(db, review, nextPhase, reason, actualOid, no
   if (item && item.status !== 'done' && item.status !== 'canceled') {
     const actor = JSON.stringify({ kind: 'orca', why: 'startup_reconcile' });
     const evData = JSON.stringify({
-      text: `Startup reconciliation moved publishing review ${review.review_uid} to ${nextPhase} (${reason}).`,
+      text: `启动时对账将发布评审 ${review.review_uid} 移至 ${nextPhase}（${reason}）。`,
       reviewUid: review.review_uid,
       phase: nextPhase,
       reason,

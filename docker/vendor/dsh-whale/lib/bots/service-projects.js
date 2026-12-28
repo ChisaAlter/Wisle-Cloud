@@ -11,23 +11,16 @@
  * without ever silently falling back to an arbitrary CWD.
  */
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { validateWorkspaceBoundary } from 'dsh-shared/lib/workspace-access.mjs';
+import { botsRootDir, isWhaleV1Path } from './fs-home.js';
+import { readCordisService, unwrapCordisHost } from './cordis-service.js';
 
 const SAFE_LEGACY_ID_RE = /^[A-Za-z0-9._-]+$/u;
 
-/** @param {any} ctx @param {string} key */
-function getCtxService(ctx, key) {
-  if (!ctx) return null;
-  if (typeof ctx.get === 'function') {
-    const val = ctx.get(key);
-    if (val !== undefined && val !== null) return val;
-  }
-  return ctx[key] ?? null;
-}
-
 /** @param {string} value */
-function normalizeComparePath(value) {
+export function normalizeComparePath(value) {
   const resolved = path.resolve(value);
   let canonical = resolved;
   try {
@@ -38,15 +31,27 @@ function normalizeComparePath(value) {
   return process.platform === 'win32' ? canonical.toLowerCase() : canonical;
 }
 
+/** @param {string} dshHome @param {string[] | undefined} extraForbiddenRoots */
+function buildForbiddenRoots(dshHome, extraForbiddenRoots) {
+  const roots = Array.isArray(extraForbiddenRoots) ? [...extraForbiddenRoots] : [];
+  if (dshHome) {
+    try { roots.push(botsRootDir(dshHome)); } catch { /* Ignore invalid dshHome. */ }
+  }
+  return roots;
+}
+
 /**
+ * Validate a local workspace directory against boundary, `$DSH_HOME`, bots root,
+ * `os.tmpdir()` root, and v1 whale isolation policies.
  * @param {string} rawPath
- * @param {{ dshHome?: string, extraForbiddenRoots?: string[] }} options
+ * @param {{ dshHome?: string, extraForbiddenRoots?: string[] }} [options]
  * @returns {{ ok: true, canonicalPath: string } | { ok: false, reason: string, code: string, error: string }}
  */
-function validateLocalWorkspaceDir(rawPath, options = {}) {
+export function validateLocalWorkspaceCwd(rawPath, options = {}) {
+  const dshHome = String(options.dshHome ?? '').trim();
   const boundary = validateWorkspaceBoundary(rawPath, {
-    dshHome: options.dshHome || '',
-    extraForbiddenRoots: options.extraForbiddenRoots,
+    dshHome,
+    extraForbiddenRoots: buildForbiddenRoots(dshHome, options.extraForbiddenRoots),
   });
   if (!boundary.ok) {
     const isMissing = boundary.code === 'workspace_not_found' || boundary.code === 'not_a_directory';
@@ -58,15 +63,55 @@ function validateLocalWorkspaceDir(rawPath, options = {}) {
     };
   }
   const canonicalPath = boundary.canonicalPath;
+  if (normalizeComparePath(canonicalPath) === normalizeComparePath(os.tmpdir())) {
+    return {
+      ok: false,
+      reason: 'high_risk_path',
+      code: 'tmpdir_root_denied',
+      error: `Refusing broad temporary root directory as workspace: ${canonicalPath}`,
+    };
+  }
+  if (isWhaleV1Path(dshHome || null, canonicalPath)) {
+    return {
+      ok: false,
+      reason: 'high_risk_path',
+      code: 'whale_v1_isolated',
+      error: `Access to v1 whale directory is prohibited for v2 bots: ${canonicalPath}`,
+    };
+  }
   try {
-    const stat = fs.statSync(canonicalPath);
-    if (!stat.isDirectory()) {
+    if (!fs.statSync(canonicalPath).isDirectory()) {
       return { ok: false, reason: 'path_missing', code: 'not_directory', error: `Not a directory: ${canonicalPath}` };
     }
   } catch {
     return { ok: false, reason: 'path_missing', code: 'path_missing', error: `Directory missing: ${canonicalPath}` };
   }
   return { ok: true, canonicalPath };
+}
+
+/** @param {string} rawPath @param {{ dshHome?: string, extraForbiddenRoots?: string[] }} options */
+function validateLocalWorkspaceDir(rawPath, options = {}) {
+  return validateLocalWorkspaceCwd(rawPath, options);
+}
+
+/** @param {any} ws */
+function extractSessionCount(ws) {
+  if (Number.isFinite(Number(ws?.sessionCount))) return Math.max(0, Math.trunc(Number(ws.sessionCount)));
+  if (Array.isArray(ws?.sessionIds)) return ws.sessionIds.length;
+  if (Array.isArray(ws?.sessions)) return ws.sessions.length;
+  return 0;
+}
+
+/** @param {any} ws */
+function normalizeRegisteredWorkspace(ws) {
+  const base = normalizeWorkspaceEntry(ws);
+  if (!base) return null;
+  return {
+    ...base,
+    updatedAt: ws.updatedAt ?? null,
+    createdAt: ws.createdAt ?? null,
+    sessionCount: extractSessionCount(ws),
+  };
 }
 
 /** @param {any} ws */
@@ -154,7 +199,7 @@ function makeNeedsRebindContext(id, title, rebindReason, source, error = null) {
     kind: /** @type {const} */ ('workspace'),
     source,
     status: /** @type {const} */ ('needs_rebind'),
-    needsRebind: true,
+    needsRebind: /** @type {const} */ (true),
     rebindReason,
     ...(error ? { error } : {}),
   };
@@ -177,7 +222,7 @@ function resolveMatchedRegistryWorkspace(wsMatch, opts) {
       kind: /** @type {const} */ ('cloud'),
       source: 'workspaceRegistry',
       status: /** @type {const} */ ('bound'),
-      needsRebind: false,
+      needsRebind: /** @type {const} */ (false),
     };
   }
   if (!wsMatch.path) {
@@ -195,7 +240,7 @@ function resolveMatchedRegistryWorkspace(wsMatch, opts) {
     kind: /** @type {const} */ ('workspace'),
     source: 'workspaceRegistry',
     status: /** @type {const} */ ('bound'),
-    needsRebind: false,
+    needsRebind: /** @type {const} */ (false),
   };
 }
 
@@ -219,7 +264,7 @@ function resolveLegacyProjectContext(legacy, bindingId, opts) {
     kind: /** @type {const} */ ('workspace'),
     source: 'legacy_project_json',
     status: /** @type {const} */ ('bound'),
-    needsRebind: false,
+    needsRebind: /** @type {const} */ (false),
   };
 }
 
@@ -252,7 +297,7 @@ function resolveCloudOrAbsoluteBinding(bindingId, boundaryOpts) {
     return {
       id: bindingId, title: bindingId.slice('cloud:'.length) || bindingId,
       path: null, goal: null, kind: /** @type {const} */ ('cloud'),
-      source: 'cloud', status: /** @type {const} */ ('bound'), needsRebind: false,
+      source: 'cloud', status: /** @type {const} */ ('bound'), needsRebind: /** @type {const} */ (false),
     };
   }
   if (!path.isAbsolute(bindingId)) return null;
@@ -263,7 +308,7 @@ function resolveCloudOrAbsoluteBinding(bindingId, boundaryOpts) {
   return {
     id: bindingId, title: path.basename(checked.canonicalPath) || bindingId,
     path: checked.canonicalPath, goal: null, kind: /** @type {const} */ ('workspace'),
-    source: 'local', status: /** @type {const} */ ('bound'), needsRebind: false,
+    source: 'local', status: /** @type {const} */ ('bound'), needsRebind: /** @type {const} */ (false),
   };
 }
 
@@ -280,11 +325,11 @@ export function resolveBoundWorkspaceContext(runtimeOrCtx, botOrBindingId, optio
   const bindingId = extractBindingId(botOrBindingId);
   if (!bindingId) return null;
 
-  const ctx = runtimeOrCtx?.ctx ?? runtimeOrCtx ?? null;
-  const dshHome = String(options.dshHome ?? runtimeOrCtx?.dshHome ?? process.env.DSH_HOME ?? '').trim();
+  const { ctx, dshHome: hostDshHome } = unwrapCordisHost(runtimeOrCtx);
+  const dshHome = String(options.dshHome ?? hostDshHome ?? process.env.DSH_HOME ?? '').trim();
   const boundaryOpts = { dshHome, extraForbiddenRoots: options.extraForbiddenRoots };
 
-  const wsMatches = findWorkspaceRegistryMatches(getCtxService(ctx, 'workspaceRegistry'), bindingId);
+  const wsMatches = findWorkspaceRegistryMatches(readCordisService(ctx, 'workspaceRegistry'), bindingId);
   const legacy = readLegacyProjectJson(dshHome, bindingId);
   const collision = detectWorkspaceIdCollision(wsMatches, legacy, bindingId);
   if (collision) return collision;
@@ -298,32 +343,82 @@ export function resolveBoundWorkspaceContext(runtimeOrCtx, botOrBindingId, optio
 }
 
 /**
+ * Resolve the canonical local directory for a bot's bound workspace, or `null`
+ * if unbound, cloud-only, missing, or failing workspace boundary validation.
+ * @param {any} runtimeOrCtx
+ * @param {any} botOrBindingId
+ * @param {{ dshHome?: string, extraForbiddenRoots?: string[] }} [options]
+ * @returns {string | null}
+ */
+export function resolveDefaultLocalBoundCwd(runtimeOrCtx, botOrBindingId, options = {}) {
+  const bound = resolveBoundWorkspaceContext(runtimeOrCtx, botOrBindingId, options);
+  if (!bound || bound.needsRebind || bound.kind === 'cloud' || !bound.path) return null;
+  const { dshHome: hostDshHome } = unwrapCordisHost(runtimeOrCtx);
+  const dshHome = String(options.dshHome ?? hostDshHome ?? process.env.DSH_HOME ?? '').trim();
+  const checked = validateLocalWorkspaceCwd(bound.path, { dshHome, extraForbiddenRoots: options.extraForbiddenRoots });
+  return checked.ok ? checked.canonicalPath : null;
+}
+
+/**
+ * Format the prompt delivered when taking over an isolated worktree, always
+ * retaining `worktreeId` even when a custom takeover prompt is supplied.
+ * @param {string} worktreeId
+ * @param {string | null | undefined} [customPrompt]
+ */
+export function formatTakeOverPrompt(worktreeId, customPrompt) {
+  const id = String(worktreeId ?? '').trim();
+  const custom = typeof customPrompt === 'string' ? customPrompt.trim() : '';
+  if (!custom) {
+    return `已将工作区 \`${id}\` 移交给你负责。请先了解当前仓库状态并回报。`;
+  }
+  return id && !custom.includes(id) ? `已将工作区 \`${id}\` 移交给你负责。\n${custom}` : custom;
+}
+
+/**
+ * Synchronously read Harness `workspaceRegistry`, filtering `bot-ws:*`, validating
+ * local boundaries, and preserving `updatedAt`, `createdAt`, and `sessionCount`.
+ * @param {any} hostCtx
+ * @param {{ dshHome?: string, extraForbiddenRoots?: string[] }} [options]
+ */
+export function listRegisteredWorkspacesSync(hostCtx, options = {}) {
+  const { ctx, dshHome: hostDshHome } = unwrapCordisHost(hostCtx);
+  const wsReg = readCordisService(ctx, 'workspaceRegistry');
+  const dshHome = String(options.dshHome ?? hostDshHome ?? process.env.DSH_HOME ?? '').trim();
+  if (!wsReg || typeof wsReg.list !== 'function') return [];
+  /** @type {Map<string, NonNullable<ReturnType<typeof normalizeRegisteredWorkspace>>>} */
+  const byId = new Map();
+  try {
+    const list = wsReg.list() ?? [];
+    for (const ws of Array.isArray(list) ? list : []) {
+      const opt = normalizeRegisteredWorkspace(ws);
+      if (!opt || byId.has(opt.id)) continue;
+      if (opt.kind !== 'cloud' && opt.path) {
+        const check = validateLocalWorkspaceCwd(opt.path, { dshHome, extraForbiddenRoots: options.extraForbiddenRoots });
+        if (!check.ok) continue;
+        byId.set(opt.id, { ...opt, path: check.canonicalPath });
+      } else {
+        byId.set(opt.id, opt);
+      }
+    }
+  } catch {
+    return [];
+  }
+  return [...byId.values()];
+}
+
+/**
  * Keep registry workspaces distinct from read-only project archives.
+ * Preserves the exact `{ id, title, path, kind }` shape for `bots.projects.list`.
  * @param {any} hostCtx
  * @param {{ dshHome?: string, extraForbiddenRoots?: string[] }} [options]
  */
 export async function listBindableWorkspaces(hostCtx, options = {}) {
   /** @type {Map<string, { id: string, title: string, path: string | null, kind: 'cloud' | 'workspace' | 'project', hasLegacy?: boolean }>} */
   const byId = new Map();
-  const wsReg = getCtxService(hostCtx, 'workspaceRegistry');
-  const dshHome = String(options.dshHome ?? process.env.DSH_HOME ?? '').trim();
-  if (wsReg && typeof wsReg.list === 'function') {
-    try {
-      const list = wsReg.list() ?? [];
-      for (const ws of Array.isArray(list) ? list : []) {
-        const opt = normalizeWorkspaceEntry(ws);
-        if (!opt || byId.has(opt.id)) continue;
-        if (opt.kind !== 'cloud' && opt.path) {
-          const check = validateWorkspaceBoundary(opt.path, { dshHome, extraForbiddenRoots: options.extraForbiddenRoots });
-          if (!check.ok) continue;
-          byId.set(opt.id, { ...opt, path: check.canonicalPath });
-        } else {
-          byId.set(opt.id, opt);
-        }
-      }
-    } catch {
-      // Ignore workspace registry read errors.
-    }
+  const { dshHome: hostDshHome } = unwrapCordisHost(hostCtx);
+  const dshHome = String(options.dshHome ?? hostDshHome ?? process.env.DSH_HOME ?? '').trim();
+  for (const ws of listRegisteredWorkspacesSync(hostCtx, { ...options, dshHome })) {
+    byId.set(ws.id, { id: ws.id, title: ws.title, path: ws.path, kind: ws.kind });
   }
   const workspaces = [...byId.values()];
   const projects = new Map(byId);
@@ -332,6 +427,33 @@ export async function listBindableWorkspaces(hostCtx, options = {}) {
     projects.set(legacy.id, existing ? { ...existing, hasLegacy: true } : legacy);
   }
   return { workspaces, projects: [...projects.values()] };
+}
+
+/** @param {string} dshHome */
+export function listLegacyProjectOptionsSync(dshHome) {
+  if (!dshHome) return [];
+  const root = path.join(dshHome, 'projects');
+  let entries;
+  try {
+    entries = fs.readdirSync(root, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+  const options = [];
+  for (const entry of entries) {
+    const id = entry.name;
+    if (!entry.isDirectory() || !SAFE_LEGACY_ID_RE.test(id)) continue;
+    const file = path.join(root, id, 'project.json');
+    try {
+      if (!fs.lstatSync(file).isFile()) continue;
+      const legacy = parseLegacyProjectObject(JSON.parse(fs.readFileSync(file, 'utf8')), id);
+      if (legacy.malformed) continue;
+      options.push({ id, title: legacy.title, path: legacy.rawPath, kind: /** @type {const} */ ('project') });
+    } catch {
+      // Ignore a single missing or malformed archive; the others remain available.
+    }
+  }
+  return options;
 }
 
 /** @param {string} dshHome */

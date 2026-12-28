@@ -15,13 +15,26 @@ export interface AuthProvenance {
   verifiedEmail: string | null;
 }
 
+export interface DataPlaneTokenContext {
+  jti: string;
+  tenantId: string;
+  spaceId: string;
+  audience: string;
+  endpoint: string;
+  singleUse: boolean;
+  operationId?: string;
+  exp: number;
+}
+
 export interface AuthContext {
   actorUserId: string;
   sessionId: string;
   activeSpaceId: string;
+  tenantId?: string;
   sessionKind: 'user' | 'runner';
   authProvenance: AuthProvenance;
   authEpoch?: number;
+  dataPlaneToken?: DataPlaneTokenContext;
 }
 
 export type AppEnv = {

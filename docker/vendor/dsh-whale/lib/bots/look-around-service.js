@@ -20,7 +20,7 @@ export const LOOK_AROUND_MAX_CONSECUTIVE_FAILURES = 3;
 export const LOOK_AROUND_ALLOWED_TOOLS = Object.freeze(new Set([
   // Native bot read-only & suggest tools
   'bot_suggest', 'bot_list', 'bot_chats', 'bot_work_list', 'bot_item_list', 'bot_item_show', 'bot_memory_search',
-  'bot_git_inspect', 'bot_gh_inspect',
+  'bot_list_workspaces', 'bot_delegate', 'bot_git_inspect', 'bot_gh_inspect',
   // Standard read-only filesystem / code inspection tools
   'read_file', 'view_file', 'view_file_outline', 'view_code_item', 'read', 'read_image',
   'list_dir', 'list_directory', 'ls', 'glob', 'find_files', 'find_by_name',
@@ -35,6 +35,7 @@ export const LOOK_AROUND_DISALLOWED_TOOLS = Object.freeze(new Set([
   'bot_create_offer', 'bot_automation_create', 'bot_new_chat',
   'bot_look_around_set', 'bot_item_add', 'bot_item_set', 'bot_item_comment',
   'bot_item_done', 'bot_item_cancel', 'bot_item_link',
+  'render_ui', 'whale_ui_guide',
   'write_file', 'edit_file', 'replace_file_content', 'multi_replace_file_content',
   'apply_patch', 'patch_file', 'delete_file', 'remove_file', 'rename_file', 'move_file',
   'mkdir', 'write', 'edit', 'notebook_edit', 'notebookedit',
@@ -59,13 +60,19 @@ function checkDangerousString(str, key) {
   return null;
 }
 
+/** @param {string} value */
+function isWriteModeString(value) {
+  const low = value.trim().toLowerCase();
+  return low !== 'read-only' && low !== 'readonly' && low !== 'r' && /[wa+]/i.test(low);
+}
+
 /** @param {unknown} value @param {string} [key] @param {number} [depth] @returns {string | null} */
 function findDangerousArgument(value, key = '', depth = 0) {
   if (depth > 6 || value === null || value === undefined) return null;
   if (DANGEROUS_ARG_KEYS.has(key) && value === true) {
     return `Dangerous boolean flag "${key}=true" is not allowed during Look Around`;
   }
-  if (key === 'mode' && typeof value === 'string' && /[wa+]/i.test(value)) {
+  if (key === 'mode' && typeof value === 'string' && isWriteModeString(value)) {
     return `Write mode "${value}" is not allowed during Look Around`;
   }
   if (typeof value === 'string') return checkDangerousString(value, key);
@@ -85,6 +92,17 @@ function findDangerousArgument(value, key = '', depth = 0) {
   return null;
 }
 
+/** @param {any} args */
+function evaluateLookAroundDelegateArgs(args) {
+  const mode = String(args?.mode ?? '').trim().toLowerCase();
+  const iso = String(args?.isolation ?? 'none').trim().toLowerCase();
+  const target = String(args?.target ?? 'local').trim().toLowerCase();
+  if (mode !== 'read-only' || iso === 'worktree' || Boolean(args?.verifyCmd) || target !== 'local') {
+    return { allowed: false, reason: 'bot_delegate in Look Around requires local mode="read-only" without worktree or verifyCmd' };
+  }
+  return { allowed: true };
+}
+
 /**
  * Evaluate code-level read-only tool guard policy for Look Around sessions.
  * Designed for Wave 2 integration in `bot-tools-registry.js` and Harness tool guards.
@@ -94,27 +112,20 @@ function findDangerousArgument(value, key = '', depth = 0) {
  */
 export function evaluateLookAroundToolPolicy(toolName, args = undefined) {
   const normalized = String(toolName ?? '').trim().toLowerCase();
-  if (!normalized) {
-    return { allowed: false, reason: 'Tool name is required' };
-  }
+  if (!normalized) return { allowed: false, reason: 'Tool name is required' };
   if (LOOK_AROUND_DISALLOWED_TOOLS.has(normalized)) {
     return { allowed: false, reason: `Tool "${toolName}" is disallowed during read-only Look Around sweeps` };
   }
   if (!LOOK_AROUND_ALLOWED_TOOLS.has(normalized)) {
     return { allowed: false, reason: `Tool "${toolName}" is not in the Look Around read-only allowlist` };
   }
-  // `bot_suggest` accepts natural-language suggestion prose; only validate non-prose fields.
   if (normalized === 'bot_suggest') {
-    if (args !== undefined && (typeof args !== 'object' || args === null || Array.isArray(args))) {
-      return { allowed: false, reason: 'bot_suggest requires an object argument' };
-    }
-    return { allowed: true };
+    const invalid = args !== undefined && (typeof args !== 'object' || args === null || Array.isArray(args));
+    return invalid ? { allowed: false, reason: 'bot_suggest requires an object argument' } : { allowed: true };
   }
+  if (normalized === 'bot_delegate') return evaluateLookAroundDelegateArgs(args);
   const danger = findDangerousArgument(args);
-  if (danger) {
-    return { allowed: false, reason: danger };
-  }
-  return { allowed: true };
+  return danger ? { allowed: false, reason: danger } : { allowed: true };
 }
 
 /**

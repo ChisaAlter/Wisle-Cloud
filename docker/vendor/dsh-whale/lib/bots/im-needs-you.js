@@ -6,6 +6,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { botItemSnoozePresets } from '../../src/shared/bot-items.js';
 import { executePlanGateAction } from './im-plan-gate.js';
+import { readCordisService } from './cordis-service.js';
 
 const IM_OUTBOUND_BRIDGE_SYMBOL = Symbol.for('whaleisle.dsh-im.bot-outbound-bridge');
 const IM_OUTBOUND_BRIDGE_LISTENERS_SYMBOL = Symbol.for('whaleisle.dsh-im.bot-outbound-bridge.listeners');
@@ -22,22 +23,12 @@ const SUPPORTED_IM_CHANNELS = new Set([
 ]);
 const PRIVATE_CHAT_TYPES = new Set(['private', 'direct', 'dm', 'p2p']);
 
-/** @param {any} ctx @param {string} key */
-function readCtxService(ctx, key) {
-  if (!ctx || typeof ctx !== 'object') return null;
-  try {
-    return typeof ctx.get === 'function' ? (ctx.get(key) ?? null) : (ctx[key] ?? null);
-  } catch {
-    return null;
-  }
-}
-
 /** @param {{ explicitBridge?: any, ctx?: any }} [params] */
 export function resolveRawImOutboundBridge({ explicitBridge = null, ctx = null } = {}) {
   return (
     explicitBridge
-    ?? readCtxService(ctx, 'botOutboundBridge')
-    ?? readCtxService(ctx, 'dshImOutboundBridge')
+    ?? readCordisService(ctx, 'botOutboundBridge')
+    ?? readCordisService(ctx, 'dshImOutboundBridge')
     ?? /** @type {Record<symbol, any>} */ (globalThis)[IM_OUTBOUND_BRIDGE_SYMBOL]
     ?? null
   );
@@ -124,16 +115,16 @@ function approveNeedsYouItem(rt, item, actor, event) {
     if (item.questionEvent) {
       rt.itemsStore.ownerComment(
         item.uid,
-        { text: 'Owner approved via IM card.', ...(reqId ? { requestId: reqId } : {}) },
+        { text: '已通过 IM 卡片批准。', ...(reqId ? { requestId: reqId } : {}) },
         actor,
       );
     }
     const current = rt.itemsStore.get(item.uid);
     if (current?.status === 'needs_you') {
-      rt.itemsStore.ownerStatus([item.uid], { status: 'working', note: 'Owner approved via IM card.' }, actor);
+      rt.itemsStore.ownerStatus([item.uid], { status: 'working', note: '已通过 IM 卡片批准。' }, actor);
     }
   } else if (item.status === 'planned') {
-    rt.itemsStore.ownerStatus([item.uid], { status: 'working', note: 'Owner approved via IM card.' }, actor);
+    rt.itemsStore.ownerStatus([item.uid], { status: 'working', note: '已通过 IM 卡片批准。' }, actor);
   }
   const updated = rt.itemsStore.get(item.uid);
   rt.eventBus?.emit({ botIds: [item.ownerBotId], kinds: ['items'] });
@@ -167,7 +158,7 @@ function answerNeedsYouItem(rt, item, actor, event) {
   );
   const current = rt.itemsStore.get(item.uid);
   if (current?.status === 'needs_you') {
-    rt.itemsStore.ownerStatus([item.uid], { status: 'working', note: 'Owner answered via IM.' }, actor);
+    rt.itemsStore.ownerStatus([item.uid], { status: 'working', note: '已通过 IM 回答。' }, actor);
   }
   const updated = rt.itemsStore.get(item.uid);
   rt.eventBus?.emit({ botIds: [item.ownerBotId], kinds: ['items'] });
@@ -380,7 +371,7 @@ function verifyExplicitOwnerHook(rt, identity, event) {
   if (typeof rt?.authorizedMemberLookup?.lookup === 'function') {
     return runMemberLookupVerifier(rt.authorizedMemberLookup, identity, event);
   }
-  const liveGate = rt?.singleOwnerGate ?? readCtxService(rt?.ctx, 'singleOwnerGate');
+  const liveGate = rt?.singleOwnerGate ?? readCordisService(rt?.ctx, 'singleOwnerGate');
   if (typeof liveGate?.isOwner === 'function') {
     const channelState = loadChannelAccountConfig(cleanNonEmpty(rt?.dshHome), identity.channel, identity.accountId);
     const configCheck = validateChannelConfigState(channelState);
@@ -509,12 +500,12 @@ function verifyNeedsYouOwnerActor(rt, event) {
 /** @param {any} rt @param {any} entry @returns {{ ok: true, botId: string } | { ok: false, code: string, error: string }} */
 function validateActiveRouteEntry(rt, entry) {
   if (!entry || typeof entry !== 'object' || entry.enabled === false || entry.paused === true) {
-    return { ok: false, code: 'bot_mismatch', error: '该 IM 账号绑定的队友路由已禁用或暂停。' };
+    return { ok: false, code: 'bot_mismatch', error: '该 IM 账号连接的队友已停用或暂停，请在桌面端恢复后再试。' };
   }
   const boundBotId = cleanNonEmpty(entry.botId);
   const bot = boundBotId ? rt.botsStore?.getBot?.(boundBotId) : null;
   if (!bot || bot.paused === true) {
-    return { ok: false, code: 'bot_mismatch', error: '该 IM 账号绑定的队友不存在或已暂停。' };
+    return { ok: false, code: 'bot_mismatch', error: '该 IM 账号连接的队友不存在或已暂停，请在桌面端检查配置。' };
   }
   return { ok: true, botId: bot.id };
 }
@@ -539,7 +530,7 @@ function loadImRouteTable(rt) {
   if (dshHome) {
     const routeDoc = readJsonFileSafe(path.join(dshHome, 'data', 'bots', '_meta', 'im-routes.json'));
     if (routeDoc.error) {
-      return { ok: false, code: 'route_store_unreadable', error: 'IM 路由配置损坏，拒绝执行卡片审批操作。' };
+      return { ok: false, code: 'route_store_unreadable', error: 'IM 账号配置损坏，无法处理该操作。请在桌面端检查并重新连接该账号。' };
     }
     if (routeDoc.exists) {
       const dataRoutes = routeDoc.data?.routes;
@@ -573,23 +564,23 @@ function resolveBoundBotIdForImAccount(rt, { channel, accountId }) {
   const explicitMatches = activeBots.filter((/** @type {any} */ b) => matchesExplicitImConnector(b, channel, accountId));
   if (explicitMatches.length === 1) return { ok: true, botId: explicitMatches[0].id };
   if (explicitMatches.length > 1) {
-    return { ok: false, code: 'bot_mismatch', error: '多个队友声明了该 IM 渠道且未配置显式路由，已拒绝操作。' };
+    return { ok: false, code: 'bot_mismatch', error: '多个队友声明了同一 IM 渠道，无法确定处理者。请检查 IM 渠道配置。' };
   }
   const defaultMatches = activeBots.filter((/** @type {any} */ b) => b.imDefault === true);
   if (defaultMatches.length === 1) return { ok: true, botId: defaultMatches[0].id };
-  return { ok: false, code: 'bot_mismatch', error: '该 IM 账号未绑定唯一有效队友路由，已拒绝操作。' };
+  return { ok: false, code: 'bot_mismatch', error: '该 IM 账号未绑定唯一有效的队友。请在桌面端检查 IM 渠道配置。' };
 }
 
 /** @param {any} item @param {'approve' | 'snooze' | 'answer'} kind */
 function validateNeedsYouItemStatus(item, kind) {
   if (item.status === 'done' || item.status === 'canceled') {
-    return { ok: false, handled: true, code: 'item_closed', error: `该事项当前已处于 ${item.status} 状态，无需重复操作。` };
+    return { ok: false, handled: true, code: 'item_closed', error: '该事项已处理，无需重复操作。' };
   }
   if (kind === 'approve' && item.status !== 'needs_you' && item.status !== 'planned') {
-    return { ok: false, handled: true, code: 'invalid_state', error: `该事项当前处于 ${item.status} 状态，无法执行批准操作。` };
+    return { ok: false, handled: true, code: 'invalid_state', error: '该事项当前无法批准，请刷新后重试。' };
   }
   if (kind === 'snooze' && item.status !== 'needs_you') {
-    return { ok: false, handled: true, code: 'invalid_state', error: `该事项当前处于 ${item.status} 状态，无法执行延后提醒操作。` };
+    return { ok: false, handled: true, code: 'invalid_state', error: '该事项当前无法延后提醒，请刷新后重试。' };
   }
   return null;
 }
@@ -601,10 +592,10 @@ function validateNeedsYouItemVersion(item, event) {
     : (event?.expectedRevision !== undefined ? event.expectedRevision : event?.version);
   if (rawVersion === undefined || rawVersion === null) return null;
   if (typeof rawVersion !== 'number' || !Number.isSafeInteger(rawVersion) || rawVersion < 0) {
-    return { ok: false, handled: true, code: 'invalid_version', error: '卡片版本号无效，请重新操作。' };
+    return { ok: false, handled: true, code: 'invalid_version', error: '操作卡片已过期，请重新操作。' };
   }
   if (Number.isInteger(item.version) && rawVersion !== item.version) {
-    return { ok: false, handled: true, code: 'stale_version', error: `该事项已更新至版本 ${item.version}，旧卡片操作已过期。` };
+    return { ok: false, handled: true, code: 'stale_version', error: `该事项已更新，旧卡片操作已过期（版本 ${item.version}），请使用最新卡片。` };
   }
   return null;
 }
@@ -615,11 +606,11 @@ function validateNeedsYouTargetItem(item, event, kind, boundBotId) {
     return { ok: false, handled: true, code: 'not_found', error: '未找到对应的工作项，可能已被移除。' };
   }
   if (!boundBotId || !item.ownerBotId || boundBotId !== item.ownerBotId) {
-    return { ok: false, handled: true, code: 'bot_mismatch', error: '该 IM 账号绑定的队友与工作项归属不一致。' };
+    return { ok: false, handled: true, code: 'bot_mismatch', error: '该工作项不属于当前队友，无法操作。' };
   }
   const eventBotId = cleanNonEmpty(event?.botId);
   if (eventBotId && eventBotId !== boundBotId) {
-    return { ok: false, handled: true, code: 'bot_mismatch', error: '该卡片所属队友与工作项归属不一致。' };
+    return { ok: false, handled: true, code: 'bot_mismatch', error: '该工作项不属于当前队友，无法操作。' };
   }
   return validateNeedsYouItemStatus(item, kind) ?? validateNeedsYouItemVersion(item, event);
 }

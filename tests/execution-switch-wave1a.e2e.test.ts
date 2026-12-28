@@ -16,6 +16,7 @@ import {
 import { computeBundleSha256, type BundleManifestV1 } from '../src/modules/runtime/bundle-service.js';
 import type { SandboxDriver, SandboxInstanceDescriptor } from '../src/modules/runtime/sandbox-driver.js';
 import {
+  activateStagedSessionInSandbox,
   deriveSandboxInternalToken,
   materializeSessionIntoUpstream,
   SANDBOX_INTERNAL_TOKEN_HEADER,
@@ -881,7 +882,7 @@ describe('Execution Switch Wave 1A Control Plane & Strict Verification E2E', () 
           const afterItems = (listAfterCommit.json as unknown as {
             result: { value: { items: Array<{ sessionId: string }> } };
           }).result.value.items;
-          expect(afterItems.some((i) => i.sessionId === preallocatedRawId)).toBe(true);
+          expect(afterItems.find((i) => i.sessionId === preallocatedRawId)).toMatchObject({ isScratch: true });
 
           // 7. Abort after COMMITTED MUST return 409 SWITCH_ALREADY_COMMITTED and NEVER roll back!
           const abortCommitted = await apiJson(
@@ -1235,6 +1236,28 @@ describe('Execution Switch Wave 1A Control Plane & Strict Verification E2E', () 
     );
   });
 
+  it('binds project publication to the exact prepared session, lease and workspace', async () => {
+    const receipt = {
+      ok: true, verified: true, operationId: 'move-1', sessionId: 'native', rawSessionId: 'native',
+      targetMode: 'cloud-sandbox', targetInstanceId: 'box', cwd: '/workspace/projects/example',
+      rootDigest: 'a'.repeat(64), workspaceSynced: true, workspaceDigest: 'b'.repeat(64),
+    } as const;
+    const activate = (overrides: Record<string, unknown>) => activateStagedSessionInSandbox({
+      upstreamBaseUrl: 'http://127.0.0.1:1', spaceId: 'space', receipt, leaseEpoch: 3,
+      fetchImpl: async () => Response.json({
+        ...receipt, activated: true, leaseEpoch: 3, workspaceId: 'project', ...overrides,
+      }),
+    });
+    await expect(activate({})).resolves.toMatchObject({ workspaceId: 'project' });
+    for (const invalid of [
+      { rawSessionId: 'other' }, { sessionId: 'other' }, { leaseEpoch: 2 }, { cwd: '/other' },
+      { targetInstanceId: 'other' }, { workspaceId: undefined }, { workspaceId: 'peer~other' },
+      { workspaceId: 'ws_space_space' }, { workspaceDigest: 'c'.repeat(64) }, { workspaceSynced: false },
+    ]) {
+      await expect(activate(invalid)).rejects.toMatchObject({ code: 'VERIFICATION_FAILED' });
+    }
+  });
+
   it('strictly rejects empty 200, non-JSON 200, verified:false, missing verified, digest mismatch, and 401 in session-materializer', async () => {
     const basePayload = {
       sessionId: 'ses_strict_1',
@@ -1368,6 +1391,7 @@ describe('Execution Switch Wave 1A Control Plane & Strict Verification E2E', () 
           'lease_epoch',
           'current_root_digest',
           'target_cwd',
+          'is_scratch',
         ]) {
           expect(colNames.has(required)).toBe(true);
         }

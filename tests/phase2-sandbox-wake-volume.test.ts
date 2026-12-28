@@ -668,6 +668,13 @@ describe('Phase 2 Sandbox Wake Execution, Bot State Staging/Activation, Cordis d
     }
   });
 
+  it('blocks a bootable sandbox without the desktop model, creation and workspace contracts', async () => {
+    const verifier = await import(new URL('verify-runtime.mjs', PLUGIN_URL).href);
+    await expect(verifier.verifySandboxRuntime(async () => ({}))).rejects.toThrow(
+      /models\/catalog.*session\/create.*workspace\/follow/,
+    );
+  });
+
   it('verifies Cordis single-mount dsh-whale patch, dsh-shared exports closure, and dsh-bot preset integrity', async () => {
     const buildMod = await import(BUILD_SCRIPT_URL);
     const plan = buildMod.buildDockerImagePlan(['--dry-run'], REPO_ROOT);
@@ -675,6 +682,7 @@ describe('Phase 2 Sandbox Wake Execution, Bot State Staging/Activation, Cordis d
       nodeRuntime: true,
       gitInstalled: true,
       harnessInstalled: true,
+      runtimeMethodsVerified: true,
       sandboxPluginPresent: true,
       nonRootUser: true,
       isolatedHomeEnv: true,

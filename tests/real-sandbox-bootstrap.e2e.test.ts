@@ -523,7 +523,9 @@ describe('Runner Control Credentials, Sandbox Bootstrap, Real dsh Bridge & Mobil
 
           const histResp = await sendRpc('m_hist', 'session.history', { sessionId: 'ses_real_1' });
           expect(histResp.payload.ok).toBe(true);
-          expect(histResp.payload.value.events).toHaveLength(1);
+          expect(histResp.payload.value).toEqual({
+            cursor: 2, hasMore: false, events: [{ type: 'event', event: { type: 'user/message', seq: 1 } }],
+          });
 
           const catResp = await sendRpc('m_models', 'llm.models');
           expect(catResp.payload.ok).toBe(true);

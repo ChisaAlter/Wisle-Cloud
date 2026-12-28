@@ -35,7 +35,7 @@ async function prepareLaunchSession({ auto, bot, sessionRuntime, timeoutMs, isCl
   let prepareTimer = null;
   const rawPrepare = auto.runsIn === 'new'
     ? sessionRuntime.startSideChat(bot.id, {
-      title: auto.name || 'Automation',
+      title: auto.name || '自动化',
       kind: 'automation',
       origin: 'automation',
       owner: BOT_OWNER_AUTOMATION,

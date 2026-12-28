@@ -300,10 +300,10 @@ function authorizeAndBuildCloudOutcome(spec, startRes, diffRes, localWorkspaceRo
 export function selectCloudWorker(ref, size, machines) {
   const implicit = ref === 'cloud' || ref === 'cloud:default';
   const online = machines.filter(m => m?.kind === 'cloud' && m.online && (implicit || m.machineRef === ref));
-  if (online.length !== 1) throw Object.assign(new Error('请从可用的云端节点中选择一个工作区。'), { code: 'cloud_worker_unavailable' });
+  if (online.length !== 1) throw Object.assign(new Error('请从可用的云端运行位置中选择一个工作区。'), { code: 'cloud_worker_unavailable' });
   const target = online[0];
   if (size && target.sizes && !target.sizes.includes(size)) {
-    throw Object.assign(new Error('运行节点的规格与所选规格不一致。'), { code: 'MACHINE_SIZE_CHANGED' });
+    throw Object.assign(new Error('云端运行规格与所选规格不一致，请重新选择。'), { code: 'MACHINE_SIZE_CHANGED' });
   }
   return target;
 }

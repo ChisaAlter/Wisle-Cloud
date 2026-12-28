@@ -185,7 +185,7 @@ function collectNeedsYouEntries(settings, residentSessionId, resident, cards) {
       actionSessionId: residentSessionId,
       state: waitingApproval ? 'waiting_approval' : 'waiting_input',
       pendingInput: residentOwnPending,
-      phase: waitingApproval ? '主对话等待审批' : '主对话等待回答',
+      phase: waitingApproval ? '主会话等待审批' : '主会话等待回答',
     });
   }
   for (const card of cards) {
