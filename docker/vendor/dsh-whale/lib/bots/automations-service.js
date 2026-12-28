@@ -11,6 +11,7 @@ import { collectDueScheduleSlots, computeNextScheduleAt } from './cron-rrule.js'
 import { createFolderWatcher } from './folder-watcher.js';
 import { ingestWebhookEvent, resolveWebhookDispatchPlan } from './automations-webhook.js';
 import { assertBotLeaseActive, checkFencedAutomationSlot, claimFencedCronSlot, isBotPlacementWritable } from './fencing-guard.js';
+import { isMigratedToDshSchedule } from './schedules-bridge.js';
 import {
   DEFAULT_LAUNCH_DELIVER_TIMEOUT_MS,
   DEFAULT_LAUNCH_FIRST_PACKET_TIMEOUT_MS,
@@ -587,6 +588,7 @@ export function createAutomationsService(deps) {
     const skippedMissed = [];
 
     for (const auto of workStore.listAutomations({ enabledOnly: true })) {
+      if (isMigratedToDshSchedule(auto) || deps.isMigratedToDshSchedule?.(auto)) continue;
       if (!auto.nextRunAt || auto.nextRunAt > now || runningIds.has(auto.id)) continue;
       const bot = botsStore.getBot(auto.botId);
       if (!bot || bot.paused) continue;
@@ -684,14 +686,15 @@ export function createAutomationsService(deps) {
     return { ok: true, waitId: wait.id };
   }
 
-  /** @param {{ runId: string, automationId: string }} params @param {number} [now] */
-  async function sendRunAgain({ runId, automationId }, now = nowFn()) {
+  /** @param {{ runId: string, automationId: string, placementEpoch?: number, leaseEpoch?: number }} params @param {number} [now] */
+  async function sendRunAgain({ runId, automationId, placementEpoch = undefined, leaseEpoch = undefined }, now = nowFn()) {
     if (!runId || !automationId) {
       throw invalidArg('runId and automationId are required');
     }
     const auto = workStore.getAutomation(automationId);
     if (!auto) throw Object.assign(new Error(`Automation not found: ${automationId}`), { code: 'not_found' });
     const bot = requireBot(auto.botId);
+    if (db) assertBotLeaseActive(db, bot.id, placementEpoch ?? leaseEpoch);
     const sessionId = bot.chatSessionId || `auto-${auto.id}`;
     const guard = workStore.recordRunResend(runId, sessionId, now);
     if (!guard.recorded) {

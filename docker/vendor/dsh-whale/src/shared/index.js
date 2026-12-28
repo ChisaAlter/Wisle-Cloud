@@ -80,3 +80,4 @@ export {
 export * from './bot-tools-schema.js';
 export * from './connector-prompt.js';
 export * from './locales.js';
+export * from './standing-labels.js';

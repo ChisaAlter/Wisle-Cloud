@@ -94,6 +94,7 @@ async function startMockSandboxUpstream(opts: {
           verified: true,
           activated: true,
           operationId: body.operationId,
+          leaseEpoch: body.leaseEpoch,
           rawSessionId: 'ses_bot_yuyu_1',
           sessionId: 'ses_bot_yuyu_1',
           cwd: '/home/wisle/.dsh/data/bots/yuyu',
@@ -208,9 +209,12 @@ describe('Wisle-Cloud v2: capabilities, runtime/probe, sessions/ready & switch a
         expect(res.json.ok).toBe(true);
         expect(res.json.data.protocolVersion).toBe('2.0');
         expect(res.json.data.isolationClass).toBe('docker');
+        expect(res.json.data.supportedFeatures).not.toContain('readOpen');
+        expect(res.json.data.sessionReadMode).toBe('legacyFollow');
         expect(res.json.data.features).toEqual({
           stagedRead: true,
-          readOpen: true,
+          readOpen: false,
+          executionSwitches: true,
           bots: true,
           worktrees: true,
           coldSnapshotExport: true,
@@ -221,7 +225,7 @@ describe('Wisle-Cloud v2: capabilities, runtime/probe, sessions/ready & switch a
         expect(res.json.data.supportedFeatures).toEqual(
           expect.arrayContaining([
             'stagedRead',
-            'readOpen',
+            'executionSwitches',
             'bots',
             'worktrees',
             'coldSnapshotExport',
@@ -262,6 +266,11 @@ describe('Wisle-Cloud v2: capabilities, runtime/probe, sessions/ready & switch a
           const token = reg.json.data.accessToken as string;
           const spaceId = reg.json.data.defaultSpace.id as string;
 
+          const signed = await apiJson(server.baseUrl, '/api/v1/capabilities', { token });
+          expect(signed.status).toBe(200);
+          expect(signed.json.data.features.executionSwitches).toBe(true);
+          expect(signed.json.data.supportedFeatures).toContain('executionSwitches');
+
           // 1. Before start -> waiting
           const waitingProbe = await apiJson(
             server.baseUrl,
@@ -273,6 +282,7 @@ describe('Wisle-Cloud v2: capabilities, runtime/probe, sessions/ready & switch a
           expect(waitingProbe.json.data.protocolVersion).toBe('2.0');
           expect(waitingProbe.json.data.compatible).toBe(true);
           expect(waitingProbe.json.data.capabilities.stagedRead).toBe(true);
+          expect(waitingProbe.json.data.capabilities.executionSwitches).toBe(true);
           expect(waitingProbe.json.data.modelCatalogReady).toBe(false);
 
           // 2. Start runtime -> ready with upstream catalog
@@ -290,6 +300,7 @@ describe('Wisle-Cloud v2: capabilities, runtime/probe, sessions/ready & switch a
           );
           expect(readyProbe.status).toBe(200);
           expect(readyProbe.json.data.state).toBe('ready');
+          expect(readyProbe.json.data.capabilities.executionSwitches).toBe(true);
           expect(readyProbe.json.data.modelCatalogReady).toBe(true);
           expect(readyProbe.json.data.defaultModelId).toBe('deepseek/deepseek-reasoner');
           expect(readyProbe.json.data.isolationClass).toBe('docker');
@@ -312,6 +323,7 @@ describe('Wisle-Cloud v2: capabilities, runtime/probe, sessions/ready & switch a
           );
           expect(failedProbe.status).toBe(200);
           expect(failedProbe.json.data.state).toBe('failed');
+          expect(failedProbe.json.data.capabilities.executionSwitches).toBe(true);
           expect(failedProbe.json.data.reasonCode).toBe('RUNTIME_ERROR');
         },
       );
@@ -579,6 +591,8 @@ describe('Wisle-Cloud v2: capabilities, runtime/probe, sessions/ready & switch a
                   cwd: '/home/wisle/.dsh/data/bots/yuyu',
                   events: [
                     { seq: 0, type: 'user/message', time: Date.now(), data: { text: 'hi' } },
+                    { seq: 1, type: 'model/selection', time: Date.now(),
+                      data: { next: { provider: 'deepseek', model: 'deepseek-reasoner' } } },
                   ],
                   expectedOwnerTag: 'bot:yuyu',
                   botHomeRel: 'data/bots/yuyu',
@@ -624,9 +638,8 @@ describe('Wisle-Cloud v2: capabilities, runtime/probe, sessions/ready & switch a
           expect(fetched1.json.data.switch.botStateStatus).toBe('pending');
           expect(fetched1.json.data.switch.serverEpoch).toBe(2);
 
-          // Append a valid model/selection event on the bot session and verify GET /sessions/:sid/ready
-          // WITHOUT ?operationId= still catches the pending botStateStatus on the latest committed switch!
-          await apiJson(
+          // Once a runtime owns the session, direct appends would fork its log.
+          const bypass = await apiJson(
             server.baseUrl,
             `/api/v1/spaces/${spaceId}/sessions/${rawSessionId}/events?includeManagedOwners=true`,
             {
@@ -638,6 +651,8 @@ describe('Wisle-Cloud v2: capabilities, runtime/probe, sessions/ready & switch a
               },
             },
           );
+          expect(bypass.status).toBe(409);
+          // Omitting operationId must still report the latest pending bot state.
           const pendingBotReady = await apiJson(
             server.baseUrl,
             `/api/v1/spaces/${spaceId}/sessions/${rawSessionId}/ready`,
@@ -682,6 +697,8 @@ describe('Wisle-Cloud v2: capabilities, runtime/probe, sessions/ready & switch a
           );
           expect(healedBotReady.status).toBe(200);
           expect(healedBotReady.json.data.ready).toBe(true);
+          expect(healedBotReady.json.data.appliedSeq).toBe(1);
+          expect(healedBotReady.json.data.modelSelection.model).toBe('deepseek-reasoner');
           expect(healedBotReady.json.data.botStateReady).toBe(true);
 
           const fetched2 = await apiJson(

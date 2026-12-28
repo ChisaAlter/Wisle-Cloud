@@ -102,18 +102,18 @@ function handlePlanGateReject(rt, event, actor) {
   }
   const group = rt.groupsStore?.getGroup?.(groupId);
   if (!group) {
-    return { ok: false, handled: true, code: 'not_found', error: `未找到群组：${groupId}` };
+    return { ok: false, handled: true, code: 'not_found', error: '未找到该群聊，请确认群聊是否仍存在。' };
   }
   const found = findGroupPlanMessage(rt, group, groupId, planMessageId, threadId);
   if (!found) {
-    return { ok: false, handled: true, code: 'not_found', error: `未找到对应的计划消息：${planMessageId}` };
+    return { ok: false, handled: true, code: 'not_found', error: '未找到对应的计划消息，可能已被移除。' };
   }
   if (found.planGate?.status !== 'awaiting_approval') {
     return {
       ok: false,
       handled: true,
       code: 'invalid_state',
-      error: `当前计划状态为 ${found.planGate?.status ?? 'unknown'}，无需重复拒绝。`,
+      error: '该计划已处理，无需重复拒绝。',
     };
   }
   const now = Date.now();

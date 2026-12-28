@@ -8,9 +8,13 @@
  * via `rewriteSoulWithPreservedNever`, and committing atomically via `handle.writeAtomicSync`.
  */
 import fs from 'node:fs';
+import path from 'node:path';
 import { rewriteSoulWithPreservedNever } from '../../src/shared/bot-soul.js';
 import { genericOutput } from '../shared.js';
 import { openBotAuthorizedPathHandle } from './bot-tools-guard.js';
+import { botsRootDir } from './fs-home.js';
+import { isIndexableBotSourceFile } from './memory-fts.js';
+import { withNotesLock } from './memory-helpers.js';
 import { resolveBotForSession } from './prompt-engine.js';
 
 export const HANDLE_BOUND_FS_TOOL_NAMES = Object.freeze(['bot_file_write', 'bot_file_edit']);
@@ -97,38 +101,94 @@ function formatCommitError(error) {
   return errOut(`${code}: ${String(err?.message ?? error)}`);
 }
 
+/** @param {any} runtime @param {any} caller */
+function resolveBotHomeDir(runtime, caller) {
+  if (!runtime?.dshHome || !caller?.bot?.folder) return null;
+  return path.join(botsRootDir(runtime.dshHome), caller.bot.folder);
+}
+
+/** @param {string} rawPath @param {string | null} homeDir */
+function targetsBotNotesMd(rawPath, homeDir) {
+  const norm = String(rawPath ?? '').trim().replace(/\\/gu, '/').replace(/^\.\//u, '');
+  if (norm.toLowerCase() === 'notes.md') return true;
+  if (!homeDir || !path.isAbsolute(rawPath)) return false;
+  const resolvedRaw = path.resolve(rawPath);
+  const rawCandidates = new Set([resolvedRaw]);
+  try { rawCandidates.add(fs.realpathSync(resolvedRaw)); } catch { /* New target may not exist yet. */ }
+  const homeCandidates = new Set([path.resolve(homeDir)]);
+  try { homeCandidates.add(fs.realpathSync(homeDir)); } catch { /* Fall back to the lexical home. */ }
+  for (const raw of rawCandidates) {
+    for (const home of homeCandidates) {
+      const rel = path.relative(home, raw).replace(/\\/gu, '/');
+      if (rel.toLowerCase() === 'notes.md') return true;
+    }
+  }
+  return false;
+}
+
+/** @template T @param {any} runtime @param {any} caller @param {string} rawPath @param {() => T} fn @returns {T} */
+function runWithOptionalNotesLock(runtime, caller, rawPath, fn) {
+  const homeDir = resolveBotHomeDir(runtime, caller);
+  if (homeDir && targetsBotNotesMd(rawPath, homeDir)) {
+    return withNotesLock(homeDir, fn);
+  }
+  return fn();
+}
+
+/** @param {any} runtime @param {any} caller @param {any} handle @param {any} committed @param {string} writtenText */
+function syncBotHomeMemoryAfterCommit(runtime, caller, handle, committed, writtenText) {
+  if (handle.rootKind !== 'botHome') return;
+  const rel = String(committed?.relPath ?? handle.relPath ?? '').replace(/\\/gu, '/').replace(/^\.\//u, '');
+  if (!isIndexableBotSourceFile(rel)) return;
+  const homeDir = resolveBotHomeDir(runtime, caller);
+  if (!homeDir) return;
+  try {
+    if (typeof runtime?.memoryService?.syncBotFile === 'function') {
+      runtime.memoryService.syncBotFile({ botId: caller.bot.id, homeDir, relPath: rel, content: writtenText });
+    } else if (typeof runtime?.memoryService?.indexBotMemory === 'function') {
+      runtime.memoryService.indexBotMemory({ botId: caller.bot.id, homeDir });
+    }
+    runtime?.eventBus?.emit?.({ botIds: [caller.bot.id], kinds: ['bot'] });
+  } catch {
+    // Best-effort FTS sync must not roll back an already committed file write.
+  }
+}
+
 /** @param {any} runtime @param {any} caller @param {any} args */
 function executeHandleBoundWrite(runtime, caller, args) {
   const rawPath = extractRawTargetPath(args?.path ?? args?.file_path ?? args?.filePath);
   if (!rawPath) return errOut('invalid_path: path is required.');
   if (typeof args?.content !== 'string') return errOut('invalid_argument: content must be a string.');
 
-  const handle = openBotAuthorizedPathHandle(runtime, caller.bot, rawPath, {
-    mode: 'write',
-    openFile: true,
-    createParents: true,
-    includeOfficeExportGrants: true,
-    sessionId: caller.sessionId ?? null,
-  });
-  if (!handle.ok) return errOut(`${handle.code}: ${handle.reason}`);
+  return runWithOptionalNotesLock(runtime, caller, rawPath, () => {
+    const handle = openBotAuthorizedPathHandle(runtime, caller.bot, rawPath, {
+      mode: 'write',
+      openFile: true,
+      createParents: true,
+      includeOfficeExportGrants: true,
+      sessionId: caller.sessionId ?? null,
+    });
+    if (!handle.ok) return errOut(`${handle.code}: ${handle.reason}`);
 
-  try {
-    const existingText = handle.existed ? readVerifiedFdUtf8(handle.fd) : '';
-    const soulCheck = applySoulNeverGuardIfNeeded(handle, existingText, args.content);
-    if (!soulCheck.ok) return errOut(soulCheck.error);
-    const committed = handle.writeAtomicSync(soulCheck.text);
-    return okOut(JSON.stringify({
-      ok: true,
-      path: committed.canonicalPath,
-      relPath: committed.relPath,
-      rootKind: handle.rootKind,
-      bytes: committed.bytes,
-    }));
-  } catch (error) {
-    return formatCommitError(error);
-  } finally {
-    handle.close();
-  }
+    try {
+      const existingText = handle.existed ? readVerifiedFdUtf8(handle.fd) : '';
+      const soulCheck = applySoulNeverGuardIfNeeded(handle, existingText, args.content);
+      if (!soulCheck.ok) return errOut(soulCheck.error);
+      const committed = handle.writeAtomicSync(soulCheck.text);
+      syncBotHomeMemoryAfterCommit(runtime, caller, handle, committed, soulCheck.text);
+      return okOut(JSON.stringify({
+        ok: true,
+        path: committed.canonicalPath,
+        relPath: committed.relPath,
+        rootKind: handle.rootKind,
+        bytes: committed.bytes,
+      }));
+    } catch (error) {
+      return formatCommitError(error);
+    } finally {
+      handle.close();
+    }
+  });
 }
 
 /**
@@ -155,38 +215,41 @@ function executeHandleBoundEdit(runtime, caller, args) {
   const parsed = parseEditArgs(args);
   if (!parsed.ok) return errOut(parsed.error);
 
-  const handle = openBotAuthorizedPathHandle(runtime, caller.bot, parsed.rawPath, {
-    mode: 'write',
-    openFile: true,
-    createParents: false,
-    includeOfficeExportGrants: true,
-    sessionId: caller.sessionId ?? null,
-  });
-  if (!handle.ok) return errOut(`${handle.code}: ${handle.reason}`);
+  return runWithOptionalNotesLock(runtime, caller, parsed.rawPath, () => {
+    const handle = openBotAuthorizedPathHandle(runtime, caller.bot, parsed.rawPath, {
+      mode: 'write',
+      openFile: true,
+      createParents: false,
+      includeOfficeExportGrants: true,
+      sessionId: caller.sessionId ?? null,
+    });
+    if (!handle.ok) return errOut(`${handle.code}: ${handle.reason}`);
 
-  try {
-    if (!handle.existed || handle.fd === null) {
-      return errOut(`path_not_found: Cannot edit non-existent file "${parsed.rawPath}".`);
+    try {
+      if (!handle.existed || handle.fd === null) {
+        return errOut(`path_not_found: Cannot edit non-existent file "${parsed.rawPath}".`);
+      }
+      const beforeText = readVerifiedFdUtf8(handle.fd);
+      const edited = computeExactEdit(beforeText, parsed.oldText, parsed.newText, parsed.replaceAll);
+      if (!edited.ok) return errOut(edited.error);
+      const soulCheck = applySoulNeverGuardIfNeeded(handle, beforeText, edited.nextText);
+      if (!soulCheck.ok) return errOut(soulCheck.error);
+      const committed = handle.writeAtomicSync(soulCheck.text);
+      syncBotHomeMemoryAfterCommit(runtime, caller, handle, committed, soulCheck.text);
+      return okOut(JSON.stringify({
+        ok: true,
+        path: committed.canonicalPath,
+        relPath: committed.relPath,
+        rootKind: handle.rootKind,
+        replacements: edited.replacements,
+        bytes: committed.bytes,
+      }));
+    } catch (error) {
+      return formatCommitError(error);
+    } finally {
+      handle.close();
     }
-    const beforeText = readVerifiedFdUtf8(handle.fd);
-    const edited = computeExactEdit(beforeText, parsed.oldText, parsed.newText, parsed.replaceAll);
-    if (!edited.ok) return errOut(edited.error);
-    const soulCheck = applySoulNeverGuardIfNeeded(handle, beforeText, edited.nextText);
-    if (!soulCheck.ok) return errOut(soulCheck.error);
-    const committed = handle.writeAtomicSync(soulCheck.text);
-    return okOut(JSON.stringify({
-      ok: true,
-      path: committed.canonicalPath,
-      relPath: committed.relPath,
-      rootKind: handle.rootKind,
-      replacements: edited.replacements,
-      bytes: committed.bytes,
-    }));
-  } catch (error) {
-    return formatCommitError(error);
-  } finally {
-    handle.close();
-  }
+  });
 }
 
 /**

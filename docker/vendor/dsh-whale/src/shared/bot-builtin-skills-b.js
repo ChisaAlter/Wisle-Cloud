@@ -126,6 +126,11 @@ description: When a Wisle workspace is done or abandoned, and what to check befo
 
 # Workspace hygiene
 
+## Discovery & inspection
+
+- Call \`bot_list_workspaces\` first to enumerate known workspaces in 0ms; NEVER crawl \`$HOME\` or \`/\` with \`glob\` or \`grep\`.
+- Delegate per-workspace git status, unpushed commit, and PR inspection via \`bot_delegate\` with \`mode="read-only"\`.
+
 ## Done or abandoned
 
 - **Done:** its pull request merged or closed, and nothing new since.

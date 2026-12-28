@@ -1,3 +1,4 @@
+import { eventLinks, surfaceEventTypes as SURFACE_EVENT_TYPES, validateReplacements } from './event-links.js';
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, resolve, sep } from 'node:path';
@@ -38,14 +39,6 @@ const ALLOWED_IMAGE_MEDIA_TYPES = new Set([
   'image/jpeg',
   'image/webp',
   'image/gif',
-]);
-
-const SURFACE_EVENT_TYPES = new Set([
-  'system/message',
-  'developer/message',
-  'user/message',
-  'assistant/message',
-  'tool/result',
 ]);
 
 const KNOWN_SESSION_EVENT_TYPES = new Set([
@@ -881,6 +874,10 @@ export class BundleService {
           if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
           const partRec = item as Record<string, unknown>;
           registerAttachment(partRec as AttachmentCandidate);
+          if (partRec.attachment && typeof partRec.attachment === 'object' && !Array.isArray(partRec.attachment)) {
+            registerAttachment({ ...(partRec.attachment as AttachmentCandidate),
+              kind: partRec.type === 'file' ? 'file' : partRec.type === 'image' ? 'image' : undefined });
+          }
           if (partRec.source && typeof partRec.source === 'object' && !Array.isArray(partRec.source)) {
             registerAttachment({
               ...(partRec as AttachmentCandidate),
@@ -907,6 +904,7 @@ export class BundleService {
       }
     }
 
+    const positions = new Map(rawEvents.map((row, index) => [row.seq, index]));
     const normalizedEvents = rawEvents.map((row, index) => {
       const parsedData = JSON.parse(row.dataJson) as unknown;
       if (parsedData && typeof parsedData === 'object' && !Array.isArray(parsedData)) {
@@ -926,7 +924,8 @@ export class BundleService {
         type: row.type,
         seq: index,
         time: row.createdAtMs,
-        ...(surfaceOp !== undefined ? { surfaceOp } : {}),
+        ...eventLinks({ type: row.type, seq: row.seq, surfaceOp,
+          sourceEventSeqs: row.sourceEventSeqsJson ? JSON.parse(row.sourceEventSeqsJson) : undefined }, positions),
         ...(row.ignorable ? { ignorable: true } : {}),
         data: sanitizeEventDataForExport(parsedData, row.type),
       };
@@ -986,7 +985,7 @@ export class BundleService {
       options.workspaceRef?.mode ??
       (logicalRepoKey && branch
         ? 'git-repo'
-        : logicalRepoKey
+        : logicalRepoKey || sessionRow.workspaceId
           ? 'logical-folder'
           : 'no-directory');
 
@@ -1213,7 +1212,7 @@ export class BundleService {
       });
     }
 
-    return this.persistActiveUpstreamExport({
+    return this.buildActiveExport({
       execCtx,
       spaceId,
       sessionId,
@@ -1223,7 +1222,25 @@ export class BundleService {
     });
   }
 
-  private persistActiveUpstreamExport(params: {
+  /** Switch downloads already have a durable source. Build the same verified
+   * wire payload without charging quota for an extra copy in bundle storage. */
+  exportFrozenSource(
+    actorUserId: string, spaceId: string, sessionId: string, exported: ActiveUpstreamExportResult,
+  ): ExportedBundleV1 {
+    const execCtx = this.identity.resolveExecutionContext(actorUserId, spaceId, { requireWrite: true });
+    const existingRow = this.db.select().from(spaceSessions)
+      .where(and(eq(spaceSessions.id, sessionId), eq(spaceSessions.spaceId, spaceId))).get();
+    if (exported.sessionId !== sessionId || exported.rawSessionId !== sessionId ||
+        exported.eventCount !== exported.events.length || exported.attachmentCount !== exported.attachments.length ||
+        exported.tailSeq !== exported.events.length - 1 || exported.events.some((e, i) => e.seq !== i)) {
+      throw new AppError({ code: 'VERIFICATION_FAILED', status: 422, message: 'Incomplete upstream snapshot' });
+    }
+    return this.buildActiveExport({ execCtx, spaceId, sessionId, exported, existingRow,
+      options: { includeWorkspace: true }, transient: true });
+  }
+
+  private buildActiveExport(params: {
+    transient?: boolean;
     execCtx: { actorUserId: string; executionOwnerId: string };
     spaceId: string;
     sessionId: string;
@@ -1328,8 +1345,9 @@ export class BundleService {
     }
 
     const filteredEvents = exported.events
-      .filter((evt) => evt.type !== 'assistant/chunk')
+      .filter((evt) => params.transient || evt.type !== 'assistant/chunk')
       .sort((a, b) => a.seq - b.seq);
+    const positions = new Map(filteredEvents.map((evt, index) => [evt.seq, index]));
     const normalizedEvents = filteredEvents.map((evt, index) => {
       const isSurface = SURFACE_EVENT_TYPES.has(evt.type);
       let surfaceOp = evt.surfaceOp;
@@ -1343,7 +1361,7 @@ export class BundleService {
         type: evt.type,
         seq: index,
         time: evt.time,
-        ...(surfaceOp !== undefined ? { surfaceOp } : {}),
+        ...eventLinks({ ...evt, surfaceOp }, positions),
         ...(evt.ignorable ? { ignorable: true } : {}),
         data: sanitizeEventDataForExport(evt.data, evt.type),
       };
@@ -1365,7 +1383,7 @@ export class BundleService {
       options.workspaceRef?.mode ??
       (logicalRepoKey && branch
         ? 'git-repo'
-        : logicalRepoKey
+        : logicalRepoKey || exported.workspaceSnapshot || existingRow?.workspaceId
           ? 'logical-folder'
           : 'no-directory');
     const relativeSubdir = options.workspaceRef?.relativeSubdir ?? '.';
@@ -1440,10 +1458,10 @@ export class BundleService {
       totalBytes += buf.byteLength;
     }
 
-    const bundleId = newId('bnd');
+    const bundleId = newId(params.transient ? 'cold' : 'bnd');
     const newlyWrittenShas: string[] = [];
     try {
-      this.db.transaction(
+      if (!params.transient) this.db.transaction(
         (tx) => {
           const trackedInTx = this.findTrackedBlobShas(spaceId, Array.from(blobsMap.keys()), tx);
           let newBlobBytesInTx = 0;
@@ -1689,6 +1707,7 @@ export class BundleService {
       time: number;
       data: unknown;
       surfaceOp?: unknown;
+      sourceEventSeqs?: number[];
       ignorable: boolean;
     }> = [];
 
@@ -1771,10 +1790,13 @@ export class BundleService {
         seq: i,
         time: Math.trunc(rec.time),
         data: rec.data,
-        ...(hasSurfaceOp ? { surfaceOp: rec.surfaceOp } : {}),
+        ...eventLinks({ type: rec.type, seq: i, surfaceOp: hasSurfaceOp ? rec.surfaceOp : undefined,
+          sourceEventSeqs: rec.sourceEventSeqs }),
         ignorable,
       });
     }
+
+    validateReplacements(parsedEvents);
 
     // Decode & verify all inline attachment blobs first (and support pre-uploaded Space CAS blobs).
     const providedBlobs = new Map<string, Buffer>();
@@ -1876,6 +1898,7 @@ export class BundleService {
     const newBundleId = newId('bnd');
     const storedGzipBase64 = storedGzipBuf.toString('base64');
     const visibilityState: SessionVisibilityState = options?.visibilityState ?? 'active';
+    const isScratch = storedManifest.workspaceRef.mode === 'no-directory' && !options?.botId && !options?.ownerTag;
 
     const newlyWrittenShas: string[] = [];
     try {
@@ -1906,6 +1929,7 @@ export class BundleService {
               executionOwnerId: execCtx.executionOwnerId,
               title: storedManifest.title,
               workspaceId: null,
+              isScratch,
               logicalRepoKey: storedManifest.workspaceRef.logicalRepoKey ?? null,
               branch: storedManifest.workspaceRef.branch ?? null,
               archived: false,
@@ -1928,6 +1952,7 @@ export class BundleService {
               target: spaceSessions.id,
               set: {
                 title: storedManifest.title,
+                isScratch,
                 logicalRepoKey: storedManifest.workspaceRef.logicalRepoKey ?? null,
                 branch: storedManifest.workspaceRef.branch ?? null,
                 visibilityState,
@@ -1952,6 +1977,7 @@ export class BundleService {
                 type: evt.type,
                 dataJson: JSON.stringify(evt.data ?? {}),
                 surfaceOpJson: evt.surfaceOp !== undefined ? JSON.stringify(evt.surfaceOp) : null,
+                sourceEventSeqsJson: evt.sourceEventSeqs ? JSON.stringify(evt.sourceEventSeqs) : null,
                 ignorable: evt.ignorable,
                 createdAtMs: evt.time,
               })
@@ -2023,6 +2049,7 @@ export class BundleService {
       executionOwnerId: createdRow.executionOwnerId,
       title: createdRow.title,
       workspaceId: createdRow.workspaceId,
+      ...(createdRow.isScratch && !createdRow.workspaceId ? { isScratch: true } : {}),
       logicalRepoKey: createdRow.logicalRepoKey,
       branch: createdRow.branch,
       archived: createdRow.archived,
@@ -2158,26 +2185,14 @@ export class BundleService {
       .all();
 
     const events: SessionMaterializeEvent[] = eventRows.map((evt) => {
-      let data: unknown = {};
-      try {
-        data = JSON.parse(evt.dataJson);
-      } catch {
-        data = {};
-      }
-      let surfaceOp: unknown = undefined;
-      if (evt.surfaceOpJson) {
-        try {
-          surfaceOp = JSON.parse(evt.surfaceOpJson);
-        } catch {
-          surfaceOp = undefined;
-        }
-      }
       return {
         seq: evt.seq,
         type: evt.type,
         time: evt.createdAtMs,
-        data,
-        ...(surfaceOp !== undefined ? { surfaceOp } : {}),
+        data: JSON.parse(evt.dataJson),
+        ...eventLinks({ type: evt.type, seq: evt.seq,
+          surfaceOp: evt.surfaceOpJson ? JSON.parse(evt.surfaceOpJson) : undefined,
+          sourceEventSeqs: evt.sourceEventSeqsJson ? JSON.parse(evt.sourceEventSeqsJson) : undefined }),
         ...(evt.ignorable ? { ignorable: true } : {}),
       };
     });

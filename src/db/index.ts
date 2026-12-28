@@ -246,6 +246,7 @@ CREATE TABLE IF NOT EXISTS space_sessions (
   lease_epoch INTEGER NOT NULL DEFAULT 1,
   current_root_digest TEXT,
   target_cwd TEXT,
+  is_scratch INTEGER NOT NULL DEFAULT 0,
   created_at_ms INTEGER NOT NULL,
   updated_at_ms INTEGER NOT NULL
 );
@@ -257,6 +258,7 @@ CREATE TABLE IF NOT EXISTS space_session_events (
   type TEXT NOT NULL,
   data_json TEXT NOT NULL,
   surface_op_json TEXT,
+  source_event_seqs_json TEXT,
   ignorable INTEGER NOT NULL DEFAULT 0,
   created_at_ms INTEGER NOT NULL
 );
@@ -703,6 +705,13 @@ CREATE TABLE IF NOT EXISTS execution_switches (
 CREATE INDEX IF NOT EXISTS execution_switches_space_resource_idx ON execution_switches(space_id, resource_kind, resource_id);
 CREATE INDEX IF NOT EXISTS execution_switches_space_state_idx ON execution_switches(space_id, state, updated_at_ms);
 
+CREATE TABLE IF NOT EXISTS session_transfer_fences (
+  space_id TEXT NOT NULL REFERENCES spaces(id) ON DELETE CASCADE,
+  session_id TEXT NOT NULL,
+  operation_id TEXT NOT NULL UNIQUE REFERENCES execution_switches(operation_id) ON DELETE CASCADE,
+  PRIMARY KEY (space_id, session_id)
+);
+
 CREATE TABLE IF NOT EXISTS bot_placements (
   space_id TEXT NOT NULL REFERENCES spaces(id) ON DELETE CASCADE,
   bot_id TEXT NOT NULL,
@@ -982,12 +991,32 @@ CREATE TABLE IF NOT EXISTS space_invitations (
 CREATE UNIQUE INDEX IF NOT EXISTS space_invitations_code_hash_uq ON space_invitations(code_hash);
 CREATE INDEX IF NOT EXISTS space_invitations_space_created_idx ON space_invitations(space_id, created_at_ms);
 
+CREATE TABLE IF NOT EXISTS space_session_catalog (
+  space_id TEXT NOT NULL REFERENCES spaces(id) ON DELETE CASCADE,
+  session_id TEXT NOT NULL,
+  title TEXT NOT NULL,
+  workspace_id TEXT,
+  cwd TEXT,
+  blank INTEGER NOT NULL,
+  is_scratch INTEGER NOT NULL,
+  updated_at_ms INTEGER NOT NULL,
+  PRIMARY KEY (space_id, session_id)
+);
+
+CREATE TABLE IF NOT EXISTS space_sidebar_state (
+  space_id TEXT PRIMARY KEY REFERENCES spaces(id) ON DELETE CASCADE,
+  pinned_ids_json TEXT NOT NULL DEFAULT '[]',
+  archived_ids_json TEXT NOT NULL DEFAULT '[]',
+  scratch_cwd TEXT
+);
+
 CREATE TABLE IF NOT EXISTS space_workspaces (
   space_id TEXT NOT NULL REFERENCES spaces(id) ON DELETE CASCADE,
   workspace_id TEXT NOT NULL,
   title TEXT NOT NULL,
   path TEXT NOT NULL,
   git_remote_key TEXT,
+  session_ids_json TEXT NOT NULL DEFAULT '[]',
   created_at_ms INTEGER NOT NULL,
   updated_at_ms INTEGER NOT NULL,
   PRIMARY KEY (space_id, workspace_id)
@@ -1243,6 +1272,18 @@ function ensureSqliteColumns(rawSqlite: Database.Database): void {
       rawSqlite.exec(`ALTER TABLE ${tableName} ADD COLUMN auth_verified_email TEXT`);
     }
   }
+  const catalogColumns = rawSqlite.prepare('PRAGMA table_info(space_session_catalog)').all() as Array<{ name: string }>;
+  if (catalogColumns.length && !catalogColumns.some(column => column.name === 'cwd')) {
+    rawSqlite.exec('ALTER TABLE space_session_catalog ADD COLUMN cwd TEXT');
+  }
+  const workspaceColumns = rawSqlite.prepare('PRAGMA table_info(space_workspaces)').all() as Array<{ name: string }>;
+  if (workspaceColumns.length && !workspaceColumns.some(column => column.name === 'session_ids_json')) {
+    rawSqlite.exec("ALTER TABLE space_workspaces ADD COLUMN session_ids_json TEXT NOT NULL DEFAULT '[]'");
+  }
+  const eventColumns = rawSqlite.prepare('PRAGMA table_info(space_session_events)').all() as Array<{ name: string }>;
+  if (eventColumns.length && !eventColumns.some(column => column.name === 'source_event_seqs_json')) {
+    rawSqlite.exec('ALTER TABLE space_session_events ADD COLUMN source_event_seqs_json TEXT');
+  }
   const sessionColumns = rawSqlite
     .prepare('PRAGMA table_info(space_sessions)')
     .all() as Array<{ name?: string }>;
@@ -1259,6 +1300,7 @@ function ensureSqliteColumns(rawSqlite: Database.Database): void {
       ['lease_epoch', 'INTEGER NOT NULL DEFAULT 1'],
       ['current_root_digest', 'TEXT'],
       ['target_cwd', 'TEXT'],
+      ['is_scratch', 'INTEGER NOT NULL DEFAULT 0'],
     ];
     for (const [colName, colDef] of missingSessionCols) {
       if (!sessionColumns.some((col) => col.name === colName)) {

@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { and, desc, eq, inArray, isNull, lte, or, sql } from 'drizzle-orm';
+import { and, desc, eq, inArray, isNull, lt, lte, or, sql } from 'drizzle-orm';
 import type { WisleCloudConfig } from '../../config.js';
 import type { SqliteDb } from '../../db/index.js';
 import {
@@ -107,6 +107,7 @@ export interface CreditHoldView {
 }
 
 export interface CreditLedgerEntryView {
+  availableDeltaMilliCredits: number;
   entryId: string;
   tenantId: string;
   spaceId: string | null;
@@ -118,6 +119,7 @@ export interface CreditLedgerEntryView {
   createdAtMs: number;
   postings: Array<{
     postingId: string;
+    accountKind: string;
     accountId: string;
     tenantId: string;
     amountSigned: number;
@@ -759,9 +761,10 @@ export class CreditsService {
       expectedTenantId?: string;
       limit?: number;
       offset?: number;
+      cursor?: string;
       entryKind?: CreditEntryKind;
     } = {},
-  ): { tenantId: string; items: CreditLedgerEntryView[]; total: number } {
+  ): { tenantId: string; items: CreditLedgerEntryView[]; total: number; nextCursor: string | null } {
     const ctx = this.resolveTenantContext(actorUserId, opts.spaceId, opts.expectedTenantId);
     const limit = Math.min(Math.max(opts.limit ?? 50, 1), 200);
     const offset = Math.max(opts.offset ?? 0, 0);
@@ -774,20 +777,41 @@ export class CreditsService {
       conditions.push(eq(creditJournalEntries.entryKind, opts.entryKind));
     }
 
-    const allEntries = this.db
-      .select()
-      .from(creditJournalEntries)
+    const total = this.db.select({ n: sql<number>`count(*)` })
+      .from(creditJournalEntries).where(and(...conditions)).get()!.n;
+    if (opts.cursor !== undefined) {
+      const match = /^(\d{1,16}):([\w-]{1,128})$/.exec(opts.cursor);
+      if (!match || !Number.isSafeInteger(Number(match[1])) || offset > 0) {
+        throw new AppError({ code: 'VALIDATION_ERROR', status: 400, message: 'Invalid ledger cursor or offset' });
+      }
+      const time = Number(match[1]);
+      conditions.push(or(
+        lt(creditJournalEntries.createdAtMs, time),
+        and(eq(creditJournalEntries.createdAtMs, time), lt(creditJournalEntries.id, match[2]!)),
+      )!);
+    }
+    const page = this.db.select().from(creditJournalEntries)
       .where(and(...conditions))
       .orderBy(desc(creditJournalEntries.createdAtMs), desc(creditJournalEntries.id))
-      .all();
-
-    const page = allEntries.slice(offset, offset + limit);
+      .limit(limit + 1).offset(offset).all();
+    const hasMore = page.length > limit;
+    if (hasMore) page.pop();
+    const last = page.at(-1);
     const entryIds = page.map((e) => e.id);
     const postingsRows =
       entryIds.length > 0
         ? this.db
-            .select()
+            .select({
+              id: creditPostings.id,
+              accountId: creditPostings.accountId,
+              journalEntryId: creditPostings.journalEntryId,
+              tenantId: creditPostings.tenantId,
+              amountSigned: creditPostings.amountSigned,
+              balanceAfter: creditPostings.balanceAfter,
+              accountKind: creditAccounts.accountKind,
+            })
             .from(creditPostings)
+            .innerJoin(creditAccounts, eq(creditPostings.accountId, creditAccounts.id))
             .where(inArray(creditPostings.journalEntryId, entryIds))
             .all()
         : [];
@@ -800,9 +824,14 @@ export class CreditsService {
 
     return {
       tenantId: ctx.tenantId,
-      total: allEntries.length,
+      total,
+      nextCursor: hasMore && last ? `${last.createdAtMs}:${last.id}` : null,
       items: page.map((e) => ({
         entryId: e.id,
+        availableDeltaMilliCredits: (postingsByEntry.get(e.id) ?? []).reduce(
+          (sum, p) => p.tenantId === ctx.tenantId && (p.accountKind === 'cycle_grant' || p.accountKind === 'prepaid_wallet')
+            ? sum + p.amountSigned : sum, 0,
+        ),
         tenantId: e.tenantId,
         spaceId: e.spaceId ?? null,
         entryKind: e.entryKind as CreditEntryKind,
@@ -813,6 +842,7 @@ export class CreditsService {
         createdAtMs: e.createdAtMs,
         postings: (postingsByEntry.get(e.id) ?? []).map((p) => ({
           postingId: p.id,
+          accountKind: p.accountKind,
           accountId: p.accountId,
           tenantId: p.tenantId,
           amountSigned: p.amountSigned,
@@ -1535,10 +1565,9 @@ export class CreditsService {
     },
   ): { hold: CreditHoldView; entryId: string; replayed: boolean } {
     const actual = assertNonNegativeMilliCredits(input.actualMilliCredits, 'actualMilliCredits');
-    const nowMs = this.now();
-
-    return this.db.transaction(
+    const result = this.db.transaction(
       (tx) => {
+        const nowMs = this.now();
         const holdRow = tx.select().from(creditHolds).where(eq(creditHolds.id, holdId)).get();
         if (!holdRow) {
           throw new AppError({
@@ -1575,6 +1604,7 @@ export class CreditsService {
           return { ...idem.response, replayed: true };
         }
 
+        if (holdRow.status === 'EXPIRED' || this.expireHoldInTx(tx, holdRow, nowMs)) return null;
         if (holdRow.status !== 'HELD') {
           throw new AppError({
             code: 'CREDIT_HOLD_CONFLICT',
@@ -1693,6 +1723,9 @@ export class CreditsService {
       },
       { behavior: 'immediate' },
     );
+    // Report the conflict only after committing the expiry and its balanced journal entry.
+    if (!result) throw this.expiredHoldError(holdId);
+    return result;
   }
 
   /**
@@ -1708,10 +1741,9 @@ export class CreditsService {
       expectedTenantId?: string;
     } = {},
   ): { hold: CreditHoldView; entryId: string; refundReceiptId: string; replayed: boolean } {
-    const nowMs = this.now();
-
-    return this.db.transaction(
+    const result = this.db.transaction(
       (tx) => {
+        const nowMs = this.now();
         const holdRow = tx.select().from(creditHolds).where(eq(creditHolds.id, holdId)).get();
         if (!holdRow) {
           throw new AppError({
@@ -1745,6 +1777,7 @@ export class CreditsService {
           return { ...idem.response, replayed: true };
         }
 
+        if (holdRow.status === 'EXPIRED' || this.expireHoldInTx(tx, holdRow, nowMs)) return null;
         if (holdRow.status !== 'HELD') {
           throw new AppError({
             code: 'CREDIT_HOLD_CONFLICT',
@@ -1827,6 +1860,80 @@ export class CreditsService {
       },
       { behavior: 'immediate' },
     );
+    // Report the conflict only after committing the expiry and its balanced journal entry.
+    if (!result) throw this.expiredHoldError(holdId);
+    return result;
+  }
+
+  private expiredHoldError(holdId: string): AppError {
+    return new AppError({
+      code: 'CREDIT_HOLD_CONFLICT', status: 409, message: `Credit hold ${holdId} expired`,
+      details: { holdId, status: 'EXPIRED' },
+    });
+  }
+
+  private expireHoldInTx(tx: CreditsTx, row: typeof creditHolds.$inferSelect, nowMs: number): boolean {
+    if (row.status !== 'HELD' || row.expiresAtMs > nowMs) return false;
+    const refundReceiptId = newId('rfd');
+    const cas = tx
+      .update(creditHolds)
+      .set({
+        status: 'EXPIRED',
+        version: row.version + 1,
+        refundedMilliCredits: row.amountMilliCredits,
+        refundReceiptId,
+        updatedAtMs: nowMs,
+        finalizedAtMs: nowMs,
+      })
+      .where(
+        and(
+          eq(creditHolds.id, row.id),
+          eq(creditHolds.status, 'HELD'),
+          eq(creditHolds.version, row.version),
+        ),
+      )
+      .run();
+    if (cas.changes !== 1) return false;
+
+    const holdSources = JSON.parse(row.holdSourcesJson) as HoldSourceAllocation[];
+    const refundPostings = this.buildBucketRefundPostings(
+      row.tenantId,
+      holdSources,
+      row.amountMilliCredits,
+      nowMs,
+    );
+    this.postBalancedEntryInTx(tx, {
+      tenantId: row.tenantId,
+      spaceId: row.spaceId,
+      entryKind: 'expire',
+      holdId: row.id,
+      description: `Orphan hold ${row.id} expired and refunded`,
+      metadata: { refundReceiptId, expiresAtMs: row.expiresAtMs },
+      nowMs,
+      postings: [
+        {
+          accountId: escrowHoldAccountId(row.tenantId),
+          tenantId: row.tenantId,
+          accountKind: 'escrow_hold',
+          amountSigned: -row.amountMilliCredits,
+        },
+        ...refundPostings,
+      ],
+    });
+    return true;
+  }
+
+  readHold(actorUserId: string, holdId: string, expectedTenantId?: string): CreditHoldView {
+    return this.db.transaction((tx) => {
+      const row = tx.select().from(creditHolds).where(eq(creditHolds.id, holdId)).get();
+      if (!row) throw new AppError({ code: 'CREDIT_HOLD_NOT_FOUND', status: 404, message: 'Unknown hold' });
+      const ctx = this.resolveTenantContext(actorUserId, row.spaceId, expectedTenantId);
+      if (row.tenantId !== ctx.tenantId) {
+        throw new AppError({ code: 'RBAC_SPACE_ACCESS_DENIED', status: 403, message: 'Hold belongs to another tenant' });
+      }
+      const updated = this.expireHoldInTx(tx, row, this.now());
+      return this.toHoldView(updated ? tx.select().from(creditHolds).where(eq(creditHolds.id, holdId)).get()! : row);
+    }, { behavior: 'immediate' });
   }
 
   /**
@@ -1849,56 +1956,7 @@ export class CreditsService {
             .from(creditHolds)
             .where(eq(creditHolds.id, candidate.id))
             .get();
-          if (!row || row.status !== 'HELD' || row.expiresAtMs > nowMs) {
-            return false;
-          }
-          const refundReceiptId = newId('rfd');
-          const cas = tx
-            .update(creditHolds)
-            .set({
-              status: 'EXPIRED',
-              version: row.version + 1,
-              refundedMilliCredits: row.amountMilliCredits,
-              refundReceiptId,
-              updatedAtMs: nowMs,
-              finalizedAtMs: nowMs,
-            })
-            .where(
-              and(
-                eq(creditHolds.id, row.id),
-                eq(creditHolds.status, 'HELD'),
-                eq(creditHolds.version, row.version),
-              ),
-            )
-            .run();
-          if (cas.changes !== 1) return false;
-
-          const holdSources = JSON.parse(row.holdSourcesJson) as HoldSourceAllocation[];
-          const refundPostings = this.buildBucketRefundPostings(
-            row.tenantId,
-            holdSources,
-            row.amountMilliCredits,
-            nowMs,
-          );
-          this.postBalancedEntryInTx(tx, {
-            tenantId: row.tenantId,
-            spaceId: row.spaceId,
-            entryKind: 'expire',
-            holdId: row.id,
-            description: `Orphan hold ${row.id} expired and refunded`,
-            metadata: { refundReceiptId, expiresAtMs: row.expiresAtMs },
-            nowMs,
-            postings: [
-              {
-                accountId: escrowHoldAccountId(row.tenantId),
-                tenantId: row.tenantId,
-                accountKind: 'escrow_hold',
-                amountSigned: -row.amountMilliCredits,
-              },
-              ...refundPostings,
-            ],
-          });
-          return true;
+          return !!row && this.expireHoldInTx(tx, row, nowMs);
         },
         { behavior: 'immediate' },
       );

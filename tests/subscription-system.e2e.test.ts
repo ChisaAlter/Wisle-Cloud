@@ -33,6 +33,7 @@ import {
   apiJson,
   createPkcePair,
   nextWsJson,
+  serveMuxBaselines,
   waitForWsClose,
   waitForWsOpen,
   withTempCloudServer,
@@ -2175,6 +2176,7 @@ describe('Wisle-Cloud Subscription System, Machine Specs, Codes, Anti-Abuse Gate
       res.end(JSON.stringify({ ok: true }));
     });
     const fakeUpWss = new WebSocketServer({ server: fakeUpstream });
+    fakeUpWss.on('connection', ws => serveMuxBaselines(ws));
     await new Promise<void>((resolve) => fakeUpstream.listen(0, '127.0.0.1', resolve));
     const upstreamPort = (fakeUpstream.address() as AddressInfo).port;
 
@@ -4019,6 +4021,8 @@ describe('Wisle-Cloud Subscription System, Machine Specs, Codes, Anti-Abuse Gate
       res.writeHead(200, { 'content-type': 'application/json' });
       res.end(JSON.stringify({ ok: true }));
     });
+    const upstreamMux = new WebSocketServer({ server: fakeUpstream });
+    upstreamMux.on('connection', ws => serveMuxBaselines(ws));
     await new Promise<void>((resolve) => fakeUpstream.listen(0, '127.0.0.1', resolve));
     const upstreamPort = (fakeUpstream.address() as AddressInfo).port;
 
@@ -4154,7 +4158,7 @@ describe('Wisle-Cloud Subscription System, Machine Specs, Codes, Anti-Abuse Gate
           expect(noFallback.payload.code).toBe('RUNTIME_UNAVAILABLE');
           server.ctx.services.runtime.ensureUpstreamForSpace = origEnsure;
 
-          // 3. Rapid A -> B -> C mobile.space.select keeps muxWanted & delivers frames for C cleanly!
+          // 3. B can never become the implicit target before its subscription is ready.
           const subAP = nextWsJson(
             mobWs,
             (m) => m.type === 'dshd.host.rpc.response' && m.payload?.requestId === 'sub_a',
@@ -4165,10 +4169,13 @@ describe('Wisle-Cloud Subscription System, Machine Specs, Codes, Anti-Abuse Gate
           expect((await subAP).payload.ok).toBe(true);
 
           let releaseB!: () => void;
+          let enteredB!: () => void;
+          const bPending = new Promise<void>(resolve => { enteredB = resolve; });
           server.ctx.services.runtime.ensureUpstreamForSpace = (async (a, s, o) => {
             if (s === spaceB) {
               await new Promise<void>((r) => {
                 releaseB = r;
+                enteredB();
               });
             }
             return origEnsure(a, s, o);
@@ -4177,13 +4184,20 @@ describe('Wisle-Cloud Subscription System, Machine Specs, Codes, Anti-Abuse Gate
           mobWs.send(
             JSON.stringify({ type: 'mobile.space.select', requestId: 'sel_b', spaceId: spaceB }),
           );
-          await new Promise((r) => setTimeout(r, 25));
+          await bPending;
+          const pendingReply = nextWsJson(mobWs, m => m.payload?.requestId === 'during_selection');
+          mobWs.send(JSON.stringify({
+            type: 'dshd.host.rpc.request', requestId: 'during_selection', method: 'session.create',
+          }));
+          expect((await pendingReply).payload).toMatchObject({ ok: false, code: 'SPACE_SELECT_PENDING' });
+          const canceledB = nextWsJson(mobWs, m => m.payload?.requestId === 'sel_b');
           const ackCP = nextWsJson(mobWs, (m) => m.type === 'mobile.hello_ack' && m.spaceId === spaceC);
           mobWs.send(
             JSON.stringify({ type: 'mobile.space.select', requestId: 'sel_c', spaceId: spaceC }),
           );
-          expect((await ackCP).spaceId).toBe(spaceC);
-          releaseB?.();
+          expect((await canceledB).payload).toMatchObject({ ok: false, code: 'SPACE_SELECT_SUPERSEDED' });
+          expect(await ackCP).toMatchObject({ spaceId: spaceC, requestId: 'sel_c' });
+          releaseB();
           server.ctx.services.runtime.ensureUpstreamForSpace = origEnsure;
 
           const frameCP = nextWsJson(
@@ -4196,7 +4210,7 @@ describe('Wisle-Cloud Subscription System, Machine Specs, Codes, Anti-Abuse Gate
             type: 'host/session-added',
             sessionId: 'ses_c_live',
           });
-          await frameCP;
+          expect((await frameCP).spaceId).toBe(spaceC);
 
           // 4. Non-AppError thrown in checkRunningEntitlement evicts spaceC and closes WS with 4503 (RUNTIME_UNAVAILABLE)
           const dockerDriver = server.ctx.services.runtime.getDockerDriver()!;
@@ -4213,6 +4227,7 @@ describe('Wisle-Cloud Subscription System, Machine Specs, Codes, Anti-Abuse Gate
         },
       );
     } finally {
+      upstreamMux.close();
       await new Promise<void>((resolve) => fakeUpstream.close(() => resolve()));
     }
   });

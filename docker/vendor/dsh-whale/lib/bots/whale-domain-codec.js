@@ -211,6 +211,21 @@ export async function sealBotDomainState(params) {
   }
 }
 
+/** Validate the entire domain before the control plane can commit ownership.
+ * @param {any} domain @param {string} botId */
+export function verifyBotDomainState(domain, botId) {
+  validateHydrateDomainInput(domain, botId);
+  decodeAndVerifyDomainFiles(domain.files, botId);
+  if (!domain.botRecord || domain.botRecord.id !== botId || domain.botRecord.folder !== domain.folder ||
+      !Array.isArray(domain.chats) || !Array.isArray(domain.workItems) ||
+      !domain.chats.some((/** @type {any} */ chat) => chat.kind === 'home' && chat.botId === botId &&
+        chat.sessionId === domain.botRecord.chatSessionId)) {
+    throw new WhaleDomainCodecError('BOT_STATE_INVALID', 'Invalid bot or home chat');
+  }
+  const { files: _files, ...metadata } = domain;
+  assertNoPlaintextSecretsInFiles({ 'domain.json': JSON.stringify(metadata) }, botId);
+}
+
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/iu;
 
 /** @param {any} domain @param {string} botId */

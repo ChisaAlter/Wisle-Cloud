@@ -19,6 +19,8 @@ import {
   normalizeQuietDelivery,
 } from '../../src/shared/bot-quiet-result.js';
 import { isStoppedAt } from './groups-store.js';
+import { botMetaDir } from './fs-home.js';
+import { cleanupDeletedGroupResources } from './delete-cleanup.js';
 import { BOT_OWNER_GROUP_MEMBER } from './session-runtime.js';
 import { listCrossHostGroupDeliveries, submitCrossHostGroupDelivery } from './resident-fencing.js';
 
@@ -101,7 +103,13 @@ function createSafeGroupOpQueue() {
 
 /**
  * Create the multi-bot groups runtime service.
- * @param {{ ctx?: any, db?: any, dshHome?: string, botsStore: any, groupsStore: any, sessionRuntime: any, executionEngine?: any, eventBus: any, logger?: any }} deps
+ * @param {{
+ *   ctx?: any, db?: any, dshHome?: string, botsStore: any, groupsStore: any,
+ *   workStore?: any, memoryService?: any, sessionRuntime: any, executionEngine?: any,
+ *   eventBus: any, logger?: any,
+ *   getConnectorsService?: () => any, connectorsService?: any,
+ *   getAutomationsService?: () => any, automationsService?: any,
+ * }} deps
  */
 export function createGroupsService(deps) {
   const { ctx = null, db = null, dshHome = '', botsStore, groupsStore, sessionRuntime, eventBus, executionEngine = null, logger = console } = deps;
@@ -176,10 +184,16 @@ export function createGroupsService(deps) {
   function update(params = {}) {
     const id = String(params.groupId ?? params.id ?? '').trim();
     if (!id) throw Object.assign(new Error('groupId is required'), { code: 'invalid_argument' });
-    return enqueueGroupOp(id, () => {
+    return enqueueGroupOp(id, async () => {
       const existing = groupsStore.getGroup(id);
       if (!existing) throw Object.assign(new Error(`Group not found: ${id}`), { code: 'not_found' });
       const nextBotIds = Array.isArray(params.botIds) ? params.botIds : existing.botIds;
+      const removedIds = Array.isArray(existing.botIds)
+        ? existing.botIds.filter((/** @type {string} */ botId) => !nextBotIds.includes(botId))
+        : [];
+      for (const removedBotId of removedIds) {
+        await cancelActiveTurnsForGroup(id, removedBotId);
+      }
       /** @type {Record<string, any>} */
       const patch = {};
       for (const key of ['name', 'botIds', 'avatar', 'avatarColor']) {
@@ -189,6 +203,11 @@ export function createGroupsService(deps) {
         const coordMode = parseCoordinatorReplyMode(params.replyMode, nextBotIds);
         patch.replyMode = coordMode ? { kind: 'bot', botId: coordMode.coordinatorBotId } : params.replyMode;
         patch.memberSessionIds = { [COORDINATOR_META_KEY]: coordMode ? coordMode.coordinatorBotId : null };
+      } else if (removedIds.length > 0) {
+        const prevCoord = resolveStoredCoordinatorId(existing);
+        if (prevCoord && removedIds.includes(prevCoord)) {
+          patch.memberSessionIds = { [COORDINATOR_META_KEY]: null };
+        }
       }
       const updated = groupsStore.updateGroup(id, patch, {
         expectedRevision: params.expectedRevision ?? params.revision,
@@ -204,9 +223,22 @@ export function createGroupsService(deps) {
     const id = typeof params === 'string' ? params : String(params?.groupId ?? params?.id ?? '');
     if (!id) return Promise.resolve({ deleted: false });
     return enqueueGroupOp(id, async () => {
+      const existing = groupsStore.getGroup(id);
       await cancelActiveTurnsForGroup(id, null);
       const deleted = groupsStore.deleteGroup(id);
-      if (deleted) eventBus.emit({ kinds: ['groups'] });
+      if (deleted) {
+        cleanupDeletedGroupResources({
+          db,
+          metaRoot: dshHome ? botMetaDir(dshHome) : '',
+          group: existing ?? { id },
+          botsStore,
+          workStore: deps.workStore ?? null,
+          memoryService: deps.memoryService ?? null,
+          connectorsService: typeof deps.getConnectorsService === 'function' ? deps.getConnectorsService() : (deps.connectorsService ?? null),
+          automationsService: typeof deps.getAutomationsService === 'function' ? deps.getAutomationsService() : (deps.automationsService ?? null),
+        });
+        eventBus.emit({ kinds: ['groups', 'chats', 'automations'] });
+      }
       return { deleted };
     });
   }

@@ -41,6 +41,50 @@ function parseOptionalJson(raw) {
   try { return JSON.parse(String(raw)); } catch { return null; }
 }
 
+/** @param {unknown} raw @param {number} [maxLen] */
+export function excerptPromptTitle(raw, maxLen = 72) {
+  const firstLine = String(raw ?? '')
+    .split(/\r?\n/u)
+    .map((line) => line.replace(/^[#*\-\d.\s]+/u, '').replace(/\s+/gu, ' ').trim())
+    .find(Boolean) ?? '';
+  if (!firstLine) return '';
+  if (firstLine.length <= maxLen) return firstLine;
+  return `${firstLine.slice(0, Math.max(1, maxLen - 1)).trimEnd()}…`;
+}
+
+/** @param {any} spec */
+export function resolveWorkTitleFromSpec(spec) {
+  if (!spec || typeof spec !== 'object') return '';
+  for (const candidate of [spec.title, spec.description, spec.summary]) {
+    const clean = trimStr(candidate);
+    if (clean) return clean;
+  }
+  return excerptPromptTitle(spec.prompt);
+}
+
+/** @param {any} row */
+function extractJoinedExecutionFields(row) {
+  const spec = parseOptionalJson(row.execution_spec_json);
+  const title = resolveWorkTitleFromSpec(spec);
+  const rawSummary = spec && typeof spec === 'object' ? (trimStr(spec.summary) || trimStr(spec.description)) : '';
+  const summary = rawSummary && rawSummary !== title ? rawSummary : '';
+  const startedAt = Number.isFinite(row.execution_created_at) ? Number(row.execution_created_at) : null;
+  const updatedAt = Number.isFinite(row.execution_updated_at) ? Number(row.execution_updated_at) : null;
+  const settledAt = Number.isFinite(row.execution_settled_at) ? Number(row.execution_settled_at) : null;
+  return {
+    ...(title ? { title } : {}),
+    ...(summary ? { summary } : {}),
+    ...(startedAt !== null ? { startedAt } : {}),
+    ...(updatedAt !== null ? { updatedAt } : {}),
+    ...(settledAt !== null ? { settledAt } : {}),
+    ...(trimStr(row.execution_worker_session_id) ? { workerSessionId: trimStr(row.execution_worker_session_id) } : {}),
+    ...(trimStr(row.execution_cwd) ? { cwd: trimStr(row.execution_cwd) } : {}),
+    ...(trimStr(row.execution_repo_root) ? { repoRoot: trimStr(row.execution_repo_root) } : {}),
+    ...(trimStr(row.execution_worktree_path) ? { worktreePath: trimStr(row.execution_worktree_path) } : {}),
+    ...(trimStr(row.execution_branch_name) ? { branchName: trimStr(row.execution_branch_name) } : {}),
+  };
+}
+
 /** @param {any} row */
 export function mapWorkRow(row) {
   if (!row) return null;
@@ -53,6 +97,7 @@ export function mapWorkRow(row) {
     taskId: row.task_id,
     dispatchId: row.dispatch_id,
     ...(row.execution_state ? { executionState: row.execution_state } : {}),
+    ...extractJoinedExecutionFields(row),
     host: row.host,
     machineKind: row.machine_kind ?? 'local',
     machineId: row.machine_id ?? null,

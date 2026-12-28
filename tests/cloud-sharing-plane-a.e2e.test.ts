@@ -781,6 +781,26 @@ describe('Cloud Sharing Plane A: Live Federation, Tunnel, Aggregated Gateway & 0
           { title: 'Cloud Repo Session', workspaceId: 'ws_cloud_real_1' },
         );
 
+        // Simulate the same owner membership before and after returning a
+        // session. The cache must preserve empty user projects and suppress
+        // retired imports on both HTTP and workspace/follow.
+        const retiredSession = server.ctx.services.session.createSession(
+          user.userId, user.hubSpaceId, { title: 'Transferred away' },
+        );
+        server.ctx.services.session.upsertSpaceWorkspaces(user.hubSpaceId, [
+          { workspaceId: 'ws_empty', path: '/workspace/empty', sessionIds: [] },
+          { workspaceId: 'ws_moved', path: '/workspace/moved', sessionIds: [retiredSession.sessionId] },
+        ]);
+        if (server.ctx.dbHandle.dialect !== 'sqlite') throw new Error('Missing embedded database');
+        server.ctx.dbHandle.rawSqlite.prepare(
+          "UPDATE space_sessions SET visibility_state='retired' WHERE space_id=? AND id=?",
+        ).run(user.hubSpaceId, retiredSession.sessionId);
+        const checkMembership = (items: Array<{ workspaceId: string; sessionIds: string[] }>) => {
+          expect(items.find(w => w.workspaceId === 'ws_empty')?.sessionIds).toEqual([]);
+          expect(items.find(w => w.workspaceId === 'ws_moved')).toBeUndefined();
+          expect(items.flatMap(w => w.sessionIds)).not.toContain(retiredSession.sessionId);
+        };
+
         // BUG-10: Register active device + revoked device, verify default includeRevoked=false
         const regActive = await apiJson(server.baseUrl, '/api/v1/devices/register', {
           method: 'POST',
@@ -985,6 +1005,7 @@ describe('Cloud Sharing Plane A: Live Federation, Tunnel, Aggregated Gateway & 0
         );
         expect(httpWsList.status).toBe(200);
         const httpWsVal = ((await httpWsList.json()) as any).result.value;
+        checkMembership(httpWsVal.items);
         // No fake ws_space_* ghost workspace
         expect(
           httpWsVal.items.some((w: any) => String(w.workspaceId).startsWith('ws_space_')),
@@ -1082,6 +1103,7 @@ describe('Cloud Sharing Plane A: Live Federation, Tunnel, Aggregated Gateway & 0
         expect(
           wsBase.value.value.items.some((w: any) => String(w.workspaceId).startsWith('ws_space_')),
         ).toBe(false);
+        checkMembership(wsBase.value.value.items);
         expect(wsBase.value.value.pinnedSessionIds).toContain(peerSes1Prefixed);
         expect(wsBase.value.value.archivedSessionIds).toContain(peerSes2Prefixed);
         expect(wsBase.value.value.remoteScratchCwds).toContain('/Users/dev/.dsh/scratch');

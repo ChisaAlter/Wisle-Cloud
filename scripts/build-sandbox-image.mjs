@@ -272,6 +272,8 @@ export function validateSandboxDockerfile(repoRoot = REPO_ROOT) {
     nodeRuntime: /^FROM\s+node:(2[4-9]|[3-9]\d)/m.test(content),
     gitInstalled: /\bgit\b/.test(content),
     harnessInstalled: /@deepseek-ai\/dsh/.test(content),
+    runtimeMethodsVerified: /wisle-sandbox-plugin\/verify-runtime\.mjs/.test(content) &&
+      /await verifySandboxRuntime\(\)/.test(content),
     sandboxPluginPresent: /wisle-sandbox-plugin/.test(content),
     nonRootUser: /^USER\s+wisle\b/m.test(content),
     isolatedHomeEnv: /DSH_CLOUD_ISOLATED_HOME=1/.test(content),

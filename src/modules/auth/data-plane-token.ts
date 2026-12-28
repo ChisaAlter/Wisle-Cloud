@@ -17,6 +17,7 @@ export const ALLOWED_DATA_PLANE_AUDIENCES = new Set([
   'wisle-data-plane',
   'space-proxy',
   'space-mux',
+  'space-bots',
   'staged-read',
 ]);
 
@@ -114,7 +115,7 @@ export class DataPlaneTokenService {
     });
 
     const maxTtl = Math.min(MAX_DATA_PLANE_TTL_SEC, this.config.dataPlaneTokenMaxTtlSec ?? MAX_DATA_PLANE_TTL_SEC);
-    const ttlSec = input.ttlSec ?? 120;
+    const ttlSec = input.ttlSec ?? Math.min(120, maxTtl);
     if (!Number.isInteger(ttlSec) || ttlSec < 1 || ttlSec > maxTtl) {
       throw new AppError({
         code: 'VALIDATION_ERROR',

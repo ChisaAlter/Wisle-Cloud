@@ -112,7 +112,7 @@ async function cleanupExpiredBudgetAndItem({ workStore, budgetService, itemsStor
     try {
       itemsStore.recordWorkerReceipt(execution.itemUid, {
         dispatchId: execution.dispatchId, executionId: execution.executionId, attemptEpoch: targetEpoch,
-        deliverySessionId: execution.parentSessionId, status: 'needs_you', text: `Parked worker \`${execution.dispatchId}\` expired (${reason}).`, receipt,
+        deliverySessionId: execution.parentSessionId, status: 'needs_you', text: `暂挂的工作单元 \`${execution.dispatchId}\` 已过期，请重新发起。`, receipt,
       });
     } catch { /* Preserve expiration even if linked item was closed concurrently. */ }
   }
@@ -160,7 +160,7 @@ async function settleExpiry(params, execution, now, reason) {
     wakePayload: {
       kind: 'worker_settled', executionId: execution.executionId, dispatchId: execution.dispatchId,
       attempt: targetEpoch, state: 'failed', passed: false, reason,
-      summary: `Parked worker ${execution.dispatchId} expired (${reason}).`, receipt,
+      summary: `暂挂的工作单元 ${execution.dispatchId} 已过期，请重新发起。`, receipt,
     },
     now,
   });

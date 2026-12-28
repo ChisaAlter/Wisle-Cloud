@@ -320,6 +320,23 @@ export function parseBotPackage(value) {
   return { bot, droppedKeys };
 }
 
+/** @param {string} subPath */
+function isSafePackageSubpath(subPath) {
+  if (typeof subPath !== 'string' || !subPath || subPath.includes('\\') || subPath.includes('\0')) {
+    return false;
+  }
+  if (subPath.startsWith('/') || subPath.endsWith('/')) {
+    return false;
+  }
+  const segments = subPath.split('/');
+  for (const seg of segments) {
+    if (!seg || seg === '.' || seg === '..' || seg.includes(':') || /[. ]$/u.test(seg)) {
+      return false;
+    }
+  }
+  return true;
+}
+
 export function botPackagePartOf(filePath) {
   if (filePath === BOT_PACKAGE_MANIFEST_PATH) {
     return { role: 'manifest' };
@@ -335,7 +352,7 @@ export function botPackagePartOf(filePath) {
     return { role: 'memory', topic: mem[1] };
   }
   const skill = SKILL_PATH_RE.exec(filePath);
-  if (skill && isValidPartName(skill[1]) && !skill[2].split('/').includes('..')) {
+  if (skill && isValidPartName(skill[1]) && isSafePackageSubpath(skill[2])) {
     return { role: 'skill', name: skill[1], path: skill[2] };
   }
   return null;

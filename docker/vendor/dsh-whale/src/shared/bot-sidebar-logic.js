@@ -318,7 +318,7 @@ export function botRowLineText(line, t, waitTime = (ts) => String(ts)) {
 
 export const BOT_SIDEBAR_SORT_CHOICES = Object.freeze([
   { id: 'manual', label: 'Manual', description: 'Drag bots to arrange them. New bots go on top.' },
-  { id: 'smart', label: 'Agent Activity', description: 'Bots that need you, then most recent activity.' },
+  { id: 'smart', label: 'Agent activity', description: 'Bots that need you, then most recent activity.' },
   { id: 'recent', label: 'Recent' },
   { id: 'name', label: 'Name' },
 ]);

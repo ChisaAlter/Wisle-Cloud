@@ -2639,6 +2639,11 @@ describe('Wisle-Cloud Admin Console E2E', () => {
       '0015_account_remote_grants',
       '0016_cloud_sharing_and_platform',
       '0017_space_workspaces_cache',
+      '0018_session_event_sources',
+      '0019_workspace_membership',
+      '0020_space_session_catalog',
+      '0021_space_sidebar_state',
+      '0022_session_scratch',
     ]);
 
     // 2a. Upgrading DB that ran original 6-stmt 0006_admin_console

@@ -13,6 +13,7 @@ const HostDescriptorSchema = z.object({
 });
 
 const CreateSwitchSchema = z.object({
+  transferProtocol: z.literal('wisle-portable/1').optional(),
   operationId: z.string().min(1).max(128),
   resourceKind: z.enum(['session', 'bot']),
   resourceId: z.string().min(1).max(128),
@@ -96,6 +97,7 @@ const PrepareSwitchSchema = z.object({
           time: z.number().finite(),
           data: z.unknown(),
           surfaceOp: z.unknown().optional(),
+          sourceEventSeqs: z.array(z.number().int().nonnegative()).min(1).optional(),
           ignorable: z.boolean().optional(),
         }),
       ),

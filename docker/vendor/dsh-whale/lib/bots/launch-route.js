@@ -55,6 +55,84 @@ function parseProviderModel(spec) {
   return provider && model ? { provider, model } : null;
 }
 
+export const DEFAULT_COORDINATOR_EFFORT = 'low';
+export const DEFAULT_WORKER_EFFORT = 'high';
+
+const VALID_EFFORT_LEVELS = new Set(['low', 'medium', 'high']);
+
+/**
+ * Resolve asymmetric worker model & reasoning effort for delegated tasks.
+ * Priority: explicit per-dispatch override > bot `defaultWorker*` / `workerLaunch` > defaults (`high` effort).
+ * @param {any} bot
+ * @param {string | null | undefined} [overrideModel]
+ * @returns {{ model?: string, reasoningEffort: string }}
+ */
+export function resolveBotWorkerLaunch(bot, overrideModel = null) {
+  const model = cleanStr(overrideModel)
+    || cleanStr(bot?.defaultWorkerModel)
+    || cleanStr(bot?.workerLaunch?.model)
+    || '';
+  const rawEffort = (
+    cleanStr(bot?.defaultWorkerReasoningEffort)
+    || cleanStr(bot?.workerLaunch?.reasoningEffort)
+    || ''
+  ).toLowerCase();
+  const reasoningEffort = VALID_EFFORT_LEVELS.has(rawEffort)
+    ? rawEffort
+    : DEFAULT_WORKER_EFFORT;
+  return {
+    ...(model ? { model } : {}),
+    reasoningEffort,
+  };
+}
+
+/** @param {unknown} knownProviders */
+function toProviderSet(knownProviders) {
+  if (knownProviders instanceof Set) return knownProviders;
+  if (!Array.isArray(knownProviders)) return null;
+  return new Set(knownProviders.map(cleanStr).filter(Boolean));
+}
+
+/** @param {string} rawModel @param {string} parentProvider @param {ReadonlySet<string> | null} known */
+function splitWorkerModelRoute(rawModel, parentProvider, known) {
+  if (parentProvider && rawModel.startsWith(`${parentProvider}/`)) {
+    const subModel = rawModel.slice(parentProvider.length + 1).trim();
+    if (subModel) return { provider: parentProvider, model: subModel };
+  }
+  const slash = rawModel.indexOf('/');
+  if (slash <= 0) return { model: rawModel };
+  const firstSeg = rawModel.slice(0, slash).trim();
+  const rest = rawModel.slice(slash + 1).trim();
+  if (known) {
+    if (!known.has(firstSeg)) {
+      return { ...(parentProvider ? { provider: parentProvider } : {}), model: rawModel };
+    }
+    return firstSeg && rest ? { provider: firstSeg, model: rest } : { model: rawModel };
+  }
+  if (parentProvider && firstSeg !== parentProvider) {
+    return { provider: parentProvider, model: rawModel };
+  }
+  return firstSeg && rest ? { provider: firstSeg, model: rest } : { model: rawModel };
+}
+
+/**
+ * Convert `resolveBotWorkerLaunch` output into Harness `agentOptions` (`{ provider?, model?, reasoningEffort }`).
+ * Correctly splits combined `provider/model` routes (including namespaced ids like
+ * `magpie/od/kimi-k3.2-flash` -> `{ provider: 'magpie', model: 'od/kimi-k3.2-flash' }`).
+ * @param {any} bot
+ * @param {string | null | undefined} [overrideModel]
+ * @param {{ parentProvider?: string | null, knownProviders?: ReadonlySet<string> | string[] | null }} [context]
+ * @returns {{ provider?: string, model?: string, reasoningEffort: string }}
+ */
+export function resolveBotWorkerAgentOptions(bot, overrideModel = null, context = {}) {
+  const launch = resolveBotWorkerLaunch(bot, overrideModel);
+  const rawModel = cleanStr(launch.model);
+  if (!rawModel) return { reasoningEffort: launch.reasoningEffort };
+  const parentProvider = cleanStr(context?.parentProvider) || cleanStr(bot?.launch?.provider);
+  const route = splitWorkerModelRoute(rawModel, parentProvider, toProviderSet(context?.knownProviders));
+  return { ...route, reasoningEffort: launch.reasoningEffort };
+}
+
 /**
  * Resolve a bot launch route (`{ provider, model, reasoningEffort? }`),
  * falling back to `fallbackDefault` when `launch` omits explicit provider/model.

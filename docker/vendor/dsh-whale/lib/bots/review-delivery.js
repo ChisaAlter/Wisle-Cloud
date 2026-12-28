@@ -75,7 +75,7 @@ function selectDispatch(db, uid, command) {
   const explicit = normalizeOptionalText(command.dispatchId, 'dispatchId', 128);
   if (explicit) {
     const dispatch = rows.find(row => row.dispatch_id === explicit);
-    if (!dispatch) mismatch('The requested dispatch does not belong to this item');
+    if (!dispatch) mismatch('所选执行记录不属于当前事项，请刷新后重试。');
     return dispatch;
   }
   if (rows.length <= 1) return rows[0];
@@ -102,7 +102,7 @@ function verificationFor(dispatch, candidateOid) {
 /** @param {string | null} key @param {string} supplied @param {string} tracked */
 function submissionRepo(key, supplied, tracked) {
   const repo = extractRepoPathFromTargetKey(key) || supplied || tracked;
-  if (tracked && repo !== tracked) mismatch('Repository does not match the selected dispatch');
+  if (tracked && repo !== tracked) mismatch('仓库与所选执行记录不匹配，请检查后重试。');
   return repo;
 }
 
@@ -148,7 +148,7 @@ function parseCandidateInputs(dispatch, command) {
 function resolveCandidate(dispatch, command) {
   const { deliveredOid, source, key, expected, repo } = parseCandidateInputs(dispatch, command);
   const candidateOid = repo && source ? git(repo, ['rev-parse', '--verify', '--end-of-options', `${source}^{commit}`]) : source;
-  if (deliveredOid && candidateOid !== deliveredOid) mismatch('Candidate differs from the selected execution receipt');
+  if (deliveredOid && candidateOid !== deliveredOid) mismatch('候选提交与所选执行记录不一致，请刷新后重试。');
   return { repo, candidateOid, key, expected };
 }
 
@@ -156,7 +156,7 @@ function resolveCandidate(dispatch, command) {
 async function resolveCandidateAsync(dispatch, command) {
   const { deliveredOid, source, key, expected, repo } = parseCandidateInputs(dispatch, command);
   const candidateOid = repo && source ? await gitAsync(repo, ['rev-parse', '--verify', '--end-of-options', `${source}^{commit}`]) : source;
-  if (deliveredOid && candidateOid !== deliveredOid) mismatch('Candidate differs from the selected execution receipt');
+  if (deliveredOid && candidateOid !== deliveredOid) mismatch('候选提交与所选执行记录不一致，请刷新后重试。');
   return { repo, candidateOid, key, expected };
 }
 
@@ -165,7 +165,7 @@ function bindCheckout(dispatch, repo, candidateOid) {
   const worktreePath = dispatch?.status === 'cleaned' ? null : dispatch?.worktree_path || null;
   const head = worktreePath && candidateOid ? git(worktreePath, ['rev-parse', 'HEAD']) : null;
   const frozenHeadOid = head && head !== candidateOid ? head : null;
-  if (frozenHeadOid && git(repo, ['rev-parse', '--verify', '--end-of-options', `${candidateOid}^1`]) !== frozenHeadOid) mismatch('Worker base changed before submission');
+  if (frozenHeadOid && git(repo, ['rev-parse', '--verify', '--end-of-options', `${candidateOid}^1`]) !== frozenHeadOid) mismatch('提交前基准分支已更新，请重新同步后再提交。');
   return { worktreePath, frozenHeadOid };
 }
 
@@ -226,7 +226,7 @@ export async function freezeDeliveryAsync(db, uid, command) {
     frozenHeadOid ? gitAsync(repo, ['rev-parse', '--verify', '--end-of-options', `${candidateOid}^1`]) : Promise.resolve(null),
   ]);
 
-  if (frozenHeadOid && parentOid !== frozenHeadOid) mismatch('Worker base changed before submission');
+  if (frozenHeadOid && parentOid !== frozenHeadOid) mismatch('提交前基准分支已更新，请重新同步后再提交。');
   const binding = buildDeliveryBinding(dispatch, worktreePath, frozenHeadOid, candidateOid);
   return {
     candidateOid, expectedOid, targetKey, binding,

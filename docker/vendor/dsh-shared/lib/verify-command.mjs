@@ -430,7 +430,7 @@ function extractJsEntryFromCmdShim(cmdPath) {
       ?? /(?:%~dp0|%dp0%)[\\/]*([^\s"'\r\n]+?\.(?:m?js|cjs))/iu.exec(text);
     if (!match?.[1]) return null;
     const cmdDir = path.dirname(cmdPath);
-    const resolved = path.resolve(cmdDir, match[1].replace(/^[\\/]+/u, ''));
+    const resolved = path.resolve(cmdDir, match[1].replace(/^[\\/]+/u, '').replaceAll('\\', path.sep));
     const anchor = path.basename(cmdDir).toLowerCase() === '.bin' ? path.dirname(cmdDir) : cmdDir;
     return withinPath(anchor, resolved) && isRegularFile(resolved) ? resolved : null;
   } catch {

@@ -720,9 +720,77 @@ export function createConnectorsService(deps) {
     return decided;
   }
 
+  /**
+   * Remove all webhook credentials, rate-limit buckets, and direct IM routes owned by `botId`.
+   * @param {string} botId
+   * @param {number} [now]
+   */
+  function cleanupBotResources(botId, now = Date.now()) {
+    const cleanBotId = cleanStr(botId);
+    if (!cleanBotId) return { webhooksRemoved: 0, routesRemoved: 0 };
+    let webhooksRemoved = 0;
+    const creds = readWebhookCredentials(metaRoot);
+    for (const [webhookId, entry] of Object.entries(creds)) {
+      if (entry?.botId === cleanBotId) {
+        delete creds[webhookId];
+        webhookRateBuckets.delete(webhookId);
+        webhooksRemoved += 1;
+      }
+    }
+    if (webhooksRemoved > 0) writeWebhookCredentials(metaRoot, creds);
+
+    let routesRemoved = 0;
+    const doc = readImRoutes(metaRoot);
+    const routes = doc.routes && typeof doc.routes === 'object' ? { ...doc.routes } : {};
+    const channelSettings = doc.channelSettings && typeof doc.channelSettings === 'object' ? doc.channelSettings : {};
+    for (const [routeKey, entry] of Object.entries(routes)) {
+      if (entry && entry.targetKind !== 'group' && entry.botId === cleanBotId) {
+        delete routes[routeKey];
+        routesRemoved += 1;
+      }
+    }
+    if (routesRemoved > 0) {
+      writeImRoutes(metaRoot, {
+        version: doc.version ?? IM_ROUTES_SCHEMA_VERSION,
+        routes,
+        channelSettings,
+        updatedAt: now,
+      });
+    }
+    return { webhooksRemoved, routesRemoved };
+  }
+
+  /**
+   * Remove IM routes targeting a deleted multi-bot group.
+   * @param {string} groupId
+   * @param {number} [now]
+   */
+  function cleanupGroupResources(groupId, now = Date.now()) {
+    const cleanGroupId = cleanStr(groupId);
+    if (!cleanGroupId) return { routesRemoved: 0 };
+    let routesRemoved = 0;
+    const doc = readImRoutes(metaRoot);
+    const routes = doc.routes && typeof doc.routes === 'object' ? { ...doc.routes } : {};
+    for (const [routeKey, entry] of Object.entries(routes)) {
+      if (entry && entry.targetKind === 'group' && entry.groupId === cleanGroupId) {
+        delete routes[routeKey];
+        routesRemoved += 1;
+      }
+    }
+    if (routesRemoved > 0) {
+      writeImRoutes(metaRoot, {
+        version: doc.version ?? IM_ROUTES_SCHEMA_VERSION,
+        routes,
+        channelSettings: doc.channelSettings && typeof doc.channelSettings === 'object' ? doc.channelSettings : {},
+        updatedAt: now,
+      });
+    }
+    return { routesRemoved };
+  }
+
   return {
     listConnectors, updateConnectors, setChannelBotRoute, setChannelTaskEnabled, listChannelBotRoutes, syncBotImRoutes,
-    listWebhooks, createWebhook, deleteWebhook, checkWebhookIpRateLimit, verifyInboundWebhook,
+    listWebhooks, createWebhook, deleteWebhook, checkWebhookIpRateLimit, verifyInboundWebhook, cleanupBotResources, cleanupGroupResources,
     getRateLimiterStats: () => ({ ipBucketCount: ipRateBuckets.size(), webhookBucketCount: webhookRateBuckets.size() }),
     listAccessRequests, decideAccessRequest, redeemAccessToken,
   };

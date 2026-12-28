@@ -16,16 +16,22 @@ import {
   eventText,
   sessionIdFromRow,
   sessionRowsFrom,
-  trimTo,
 } from '../shared.js';
 import { botsRootDir, readSoul } from './fs-home.js';
-import { assertBotLeaseActive, getBotPlacementFence } from './fencing-guard.js';
+import { assertBotLeaseActive, defaultFence, getBotPlacementFence } from './fencing-guard.js';
 import { resolveBotLaunchRoute } from './launch-route.js';
 import { applySessionPermissionPreset, installAgentPermissionSync, resolveHarnessPermissionPreset, syncBotSessionsPermissionMode, syncHomeChatPresentation } from './permission-sync.js';
 import { BOT_PRESET_ID } from './prompt-engine.js';
+import { formatTakeOverPrompt, validateLocalWorkspaceCwd } from './service-projects.js';
 import { createKickoffService } from './session-kickoff.js';
 import { createOwedMailDrainer } from './session-mail.js';
-import { createResetHomeChatHelper } from './session-handover.js';
+import {
+  createResetHomeChatHelper,
+  installLiveSessionLifecycleGuards,
+  liveUpdatedAtForState,
+  nextLiveStateFromEvent,
+  settleActiveLiveSession,
+} from './session-handover.js';
 import {
   buildSideChatSpec,
   createSessionWorkOps,
@@ -40,6 +46,38 @@ export const BOT_OWNER_CHAT = 'dsh-bots:chat';
 export const BOT_OWNER_GROUP_MEMBER = 'dsh-bots:group-member';
 export const BOT_OWNER_WORK = 'dsh-bots:work';
 export const BOT_OWNER_AUTOMATION = 'dsh-bots:automation';
+
+/** @param {unknown} raw @param {number} fallback */
+function positiveIntOr(raw, fallback) {
+  const n = Number(raw);
+  return Number.isInteger(n) && n >= 1 ? n : fallback;
+}
+
+/** @param {any} db @param {any} bot */
+function resolveBotPlacementFields(db, bot) {
+  const fence = db ? getBotPlacementFence(db, bot.id) : null;
+  const base = fence ?? defaultFence(bot.id);
+  const src = !fence && bot.placement && typeof bot.placement === 'object' ? { ...base, ...bot.placement } : base;
+  const placement = {
+    activeHostKind: src.activeHostKind,
+    activeHostId: src.activeHostId,
+    targetInstanceId: src.targetInstanceId ?? null,
+    leaseEpoch: positiveIntOr(src.leaseEpoch ?? src.placementEpoch, base.leaseEpoch),
+    currentRootDigest: src.currentRootDigest ?? null,
+    hostState: src.hostState,
+    snapshotRevision: positiveIntOr(src.snapshotRevision, base.snapshotRevision),
+  };
+  return {
+    placement,
+    hostId: placement.activeHostId,
+    placementEpoch: placement.leaseEpoch,
+    snapshotRevision: placement.snapshotRevision,
+    activeHostKind: placement.activeHostKind,
+    activeHostId: placement.activeHostId,
+    hostState: placement.hostState,
+    currentRootDigest: placement.currentRootDigest,
+  };
+}
 
 const TURN_TIMEOUT_DEFAULT_MS = 120_000;
 const freshSignal = () => new AbortController().signal;
@@ -108,27 +146,6 @@ function normalizeModelCatalog(catalog) {
       defaultEffort: String(m.reasoning?.defaultEffort ?? ''),
     })),
   })).filter((g) => g.id && g.models.length > 0);
-}
-
-/** @param {any} event @param {{ state: string, preview: string | null }} prev */
-function nextLiveStateFromEvent(event, prev) {
-  const type = event?.type;
-  if (type === 'turn/start' || type === 'approval/decided' || type === 'user-questions/answered') {
-    return { state: 'working', preview: prev.preview };
-  }
-  if (type === 'approval/asked' || type === 'user-questions/asked') {
-    return { state: 'permission', preview: prev.preview };
-  }
-  if (type === 'assistant/message') {
-    const text = eventText(event).trim();
-    return { state: prev.state, preview: text ? trimTo(text.replace(/\s+/gu, ' '), 180) : prev.preview };
-  }
-  if (type === 'turn/end') {
-    const kind = event?.data?.reason?.kind;
-    const state = kind === 'error' ? 'failed' : (kind === 'aborted' ? 'interrupted' : 'idle');
-    return { state, preview: prev.preview };
-  }
-  return null;
 }
 
 /** @param {any} ctrl @param {any} launch @param {boolean} fallbackDefault @param {boolean} strictRequire */
@@ -268,7 +285,7 @@ export function createSessionRuntime(deps) {
           cwd,
           agentPreset: preset,
           ...(harnessPerm ? { permissionMode: harnessPerm } : {}),
-          presentation: { owner, title },
+          presentation: { owner, title, rightbar: 'none' },
         }, freshSignal());
       } finally {
         startingSessions.delete(sessionId);
@@ -281,7 +298,7 @@ export function createSessionRuntime(deps) {
       return { ok: true, sessionId: actualSessionId, created: true };
     }
     if (typeof controller.setPresentation === 'function') {
-      await controller.setPresentation({ sessionId, presentation: { owner, title } }, freshSignal()).catch(() => null);
+      await controller.setPresentation({ sessionId, presentation: { owner, title, rightbar: 'none' } }, freshSignal()).catch(() => null);
     }
     applySessionPermissionPreset({ ctx, sessionId, mode: permissionMode });
     return { ok: true, sessionId, created: false };
@@ -321,7 +338,7 @@ export function createSessionRuntime(deps) {
       botId: bot.id,
       kind: 'home',
       origin: 'home',
-      title: 'Home Chat',
+      title: '主会话',
       logicalChatId: `home:${bot.id}`,
       hostRawSessionId: sessionId,
       createdAt: now,
@@ -357,7 +374,7 @@ export function createSessionRuntime(deps) {
       botId: bot.id,
       kind: 'home',
       origin: 'home',
-      title: 'Home Chat',
+      title: '主会话',
       logicalChatId: resolvedLogicalId,
       hostRawSessionId: sessionId,
       closedAt: null,
@@ -381,7 +398,12 @@ export function createSessionRuntime(deps) {
   async function startSideChat(botId, options = {}) {
     const bot = requireBot(botId);
     if (db) assertBotLeaseActive(db, bot.id, options.leaseEpoch);
-    const isBackground = options.isBackground === true || options.owner === BOT_OWNER_AUTOMATION;
+    // Explicit `isBackground: false` marks a user-initiated foreground action (e.g. manual
+    // schedule run), which takes precedence over automation ownership; otherwise automation
+    // owners and background ticks are governed by the budget pause gate.
+    const isBackground = options.isBackground === false
+      ? false
+      : (options.isBackground === true || options.owner === BOT_OWNER_AUTOMATION);
     const gate = checkBudgetGate(bot.id, { isBackground });
     if (!gate.allowed) {
       return {
@@ -417,15 +439,19 @@ export function createSessionRuntime(deps) {
     if (!cwd || typeof cwd !== 'string') {
       throw Object.assign(new Error('cwd is required for takeOver'), { code: 'invalid_argument' });
     }
+    const checked = validateLocalWorkspaceCwd(cwd, { dshHome });
+    if (!checked.ok) {
+      throw Object.assign(new Error(checked.error), { code: checked.code || 'workspace_boundary_denied' });
+    }
     const now = Date.now();
     const handed = Array.isArray(bot.handedPairedWorkspaces) ? [...bot.handedPairedWorkspaces] : [];
-    const entry = { environmentId: 'local', worktreeId: path.resolve(cwd), at: now };
+    const entry = { environmentId: 'local', worktreeId: checked.canonicalPath, at: now };
     const filtered = handed.filter((h) => h.worktreeId !== entry.worktreeId).slice(-49);
     filtered.push(entry);
     botsStore.updateBot(bot.id, { handedPairedWorkspaces: filtered }, now);
 
     const target = chat === 'new'
-      ? await startSideChat(bot.id, { title: title || path.basename(cwd), cwd: entry.worktreeId })
+      ? await startSideChat(bot.id, { title: title || path.basename(checked.canonicalPath), cwd: entry.worktreeId })
       : await openHomeChat(bot.id);
     if (!target || target.ok === false || !target.sessionId) {
       const failure = extractSessionOpenFailure(target);
@@ -438,7 +464,7 @@ export function createSessionRuntime(deps) {
         ...(failure.refusal ? { refusal: failure.refusal } : {}),
       };
     }
-    const text = prompt || `已将工作区 \`${entry.worktreeId}\` 移交给你负责。请先了解当前仓库状态并回报。`;
+    const text = formatTakeOverPrompt(entry.worktreeId, prompt);
     const controller = controllerOf();
     if (typeof controller?.prompt === 'function') {
       await controller.prompt({
@@ -504,13 +530,7 @@ export function createSessionRuntime(deps) {
       }
     }
 
-    const live = liveBySession.get(sid);
-    if (live && (live.state === 'working' || live.state === 'permission' || live.state === 'monitoring')) {
-      liveBySession.set(sid, { ...live, state: 'interrupted', updatedAt: Date.now() });
-      if (live.lastBotId) {
-        eventBus.emit({ botIds: [live.lastBotId], kinds: ['status', 'chats'] });
-      }
-    }
+    settleActiveLiveSession({ liveBySession, botsStore, eventBus, sessionId: sid, nextState: 'interrupted' });
     return { ok: true, sessionId: sid, cancelled };
   }
 
@@ -543,6 +563,17 @@ export function createSessionRuntime(deps) {
     const effectiveSource = resolveTurnSource(source, sourceKind, requestId);
     return executeControllerTurn({
       ctx, controller, sessionId, promptText, images, timeoutMs, requestId, effectiveSource, registerInFlight, eventText,
+    }).then((result) => {
+      if (result && !result.ok) {
+        settleActiveLiveSession({
+          liveBySession,
+          botsStore,
+          eventBus,
+          sessionId: String(sessionId),
+          nextState: result.reason === 'aborted' ? 'interrupted' : 'failed',
+        });
+      }
+      return result;
     });
   }
 
@@ -562,7 +593,7 @@ export function createSessionRuntime(deps) {
     })
     : null;
 
-  const staleInboxPruner = installStaleInboxMailPruner({ ctx, botsStore, itemsStore });
+  const staleInboxPruner = installStaleInboxMailPruner({ ctx, botsStore, itemsStore, eventBus });
   const pruneStaleInboxMail = () => staleInboxPruner.pruneAll();
 
   const {
@@ -600,6 +631,7 @@ export function createSessionRuntime(deps) {
     botsStore,
     workStore,
     eventBus,
+    liveBySession,
     requireBot,
     ensureControllerSession,
     homeDirFor,
@@ -655,30 +687,20 @@ export function createSessionRuntime(deps) {
     });
     const ownDot = homeChat?.dotState ?? 'idle';
     const otherDots = chats.filter((c) => !c.isHome).map((c) => c.dotState);
-    const dotState = needsYouCount > 0 ? 'permission' : rollUpBotStatus(ownDot, otherDots);
+    const chatDotState = rollUpBotStatus(ownDot, otherDots);
+    const dotState = needsYouCount > 0 ? 'permission' : chatDotState;
     const unread = chats.some((c) => c.unread);
     const lastActiveAt = Math.max(bot.updatedAt ?? 0, ...chats.map((c) => c.lastActiveAt ?? 0));
     const kickoff = kickoffService.view(bot);
-    const fence = db ? getBotPlacementFence(db, bot.id) : null;
-    const placement = fence
-      ? {
-        activeHostKind: fence.activeHostKind,
-        activeHostId: fence.activeHostId,
-        targetInstanceId: fence.targetInstanceId,
-        leaseEpoch: fence.leaseEpoch,
-        currentRootDigest: fence.currentRootDigest,
-        hostState: fence.hostState,
-        snapshotRevision: fence.snapshotRevision,
-      }
-      : bot.placement;
     return {
       ...bot,
-      ...(placement ? { placement, hostId: placement.activeHostId } : {}),
+      ...resolveBotPlacementFields(db, bot),
       writableDirs: Array.isArray(bot.writableDirs) ? [...bot.writableDirs] : [],
       homePath,
       description,
       activityLine,
       dotState,
+      chatDotState,
       unread,
       needsYouCount,
       upNextCount,
@@ -700,10 +722,13 @@ export function createSessionRuntime(deps) {
       const prev = liveBySession.get(sid) ?? { state: 'idle', updatedAt: now, preview: null, lastBotId: chat.botId };
       const delta = nextLiveStateFromEvent(event, prev);
       if (!delta) return;
-      liveBySession.set(sid, { ...delta, updatedAt: now, lastBotId: chat.botId });
+      const updatedAt = liveUpdatedAtForState(delta.state, chat, now);
+      liveBySession.set(sid, { ...delta, updatedAt, lastBotId: chat.botId });
       eventBus.emit({ botIds: [chat.botId], kinds: ['status', 'chats'] });
     }, { global: true })
     : null;
+
+  const offLifecycleGuards = installLiveSessionLifecycleGuards({ ctx, botsStore, eventBus, liveBySession });
 
   const offAgentPermissionSync = deps.installAgentPermissionSync === false
     ? () => {}
@@ -711,6 +736,7 @@ export function createSessionRuntime(deps) {
 
   function close() {
     try { offEvents?.(); } catch { /* Ignore cleanup error. */ }
+    offLifecycleGuards();
     offAgentPermissionSync();
     staleInboxPruner.dispose();
     try { offItemClosed?.(); } catch { /* Ignore item close listener cleanup error. */ }

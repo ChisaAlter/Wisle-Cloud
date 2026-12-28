@@ -3,6 +3,8 @@
  * `delegationRunner.delegate` without double worktree creation (`isolation: "shared"`).
  */
 
+import { readCordisService } from './cordis-service.js';
+
 export const ACP_DELEGATION_BRIDGE_SYMBOL = Symbol.for('whaleisle.dsh-acp.delegation-bridge');
 
 const NATIVE_WORKER_ALIASES = new Set(['', 'native', 'wisle-core', 'deepseek-harness']);
@@ -11,7 +13,7 @@ const NATIVE_WORKER_ALIASES = new Set(['', 'native', 'wisle-core', 'deepseek-har
 export function resolveAcpBridge(runtime, options = {}) {
   const candidate = options?.acpBridge
     ?? runtime?.acpBridge
-    ?? runtime?.ctx?.get?.('acpDelegationBridge')
+    ?? readCordisService(runtime?.ctx, 'acpDelegationBridge')
     ?? /** @type {Record<symbol, any>} */ (globalThis)[ACP_DELEGATION_BRIDGE_SYMBOL]
     ?? null;
   if (!candidate || typeof candidate !== 'object') return null;
@@ -155,7 +157,7 @@ const FAILED_STOP_REASONS = new Set(['error', 'failed', 'aborted', 'cancelled'])
 /** @param {any} runtime @param {any} caller @param {string} effectiveCwd @param {any} exec */
 function buildAcpParentAgent(runtime, caller, effectiveCwd, exec) {
   return exec?.agent
-    ?? runtime?.ctx?.get?.('agents')?.get?.(caller.sessionId)
+    ?? readCordisService(runtime?.ctx, 'agents')?.get?.(caller.sessionId)
     ?? {
       id: caller.sessionId,
       session: {
@@ -203,7 +205,7 @@ function buildAcpDelegateArgs({ target, workerPrompt, effectiveCwd, args, caller
     prompt: workerPrompt,
     cwd: effectiveCwd,
     isolation: 'shared',
-    description: args?.title || `Whale Bot worker (${caller.bot.name})`,
+    description: args?.title || `Whale Bot 工作单元（${caller.bot.name}）`,
     client_request_id: dispatchId,
   };
 }
@@ -244,7 +246,7 @@ export async function runAcpWorkerTurn({
   exec,
 }) {
   const parentAgent = buildAcpParentAgent(runtime, caller, effectiveCwd, exec);
-  const subagents = runtime?.ctx?.get?.('subagents') ?? runtime?.subagents;
+  const subagents = readCordisService(runtime?.ctx, 'subagents') ?? runtime?.subagents;
   const delegateArgs = buildAcpDelegateArgs({ target, workerPrompt, effectiveCwd, args, caller, dispatchId });
   const signal = exec?.signal ?? new AbortController().signal;
   const receipt = await target.bridge.delegate(delegateArgs, parentAgent, signal, subagents);

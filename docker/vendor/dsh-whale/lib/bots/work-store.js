@@ -108,9 +108,19 @@ function rehomeWorkerParentRefs(db, bid, fromSid, toSid, now) {
 
 /** @param {import('node:sqlite').DatabaseSync} db */
 function createCoreWorkAccess(db) {
-  // One indexed lookup per remote row inside the existing batched query; no per-chat RPC.
-  const listColumns = `bot_work.*, CASE WHEN machine_kind != 'local' AND closed_at IS NULL THEN
-    (SELECT state FROM bot_executions WHERE dispatch_id = bot_work.dispatch_id) END AS execution_state`;
+  // Single indexed LEFT JOIN on bot_executions.dispatch_id (UNIQUE) inside existing batched queries.
+  const listColumns = `bot_work.*,
+    CASE WHEN bot_work.machine_kind != 'local' AND bot_work.closed_at IS NULL THEN e.state END AS execution_state,
+    e.spec_json AS execution_spec_json,
+    e.created_at AS execution_created_at,
+    e.updated_at AS execution_updated_at,
+    e.settled_at AS execution_settled_at,
+    e.worker_session_id AS execution_worker_session_id,
+    e.cwd AS execution_cwd,
+    e.repo_root AS execution_repo_root,
+    e.worktree_path AS execution_worktree_path,
+    e.branch_name AS execution_branch_name`;
+  const listFrom = 'bot_work LEFT JOIN bot_executions e ON e.dispatch_id = bot_work.dispatch_id';
   const selectCurrentWorkStmt = db.prepare(
     'SELECT * FROM bot_work WHERE bot_id = ? AND source = ? AND external_id = ? AND closed_at IS NULL AND current = 1 LIMIT 1',
   );
@@ -244,11 +254,11 @@ function createCoreWorkAccess(db) {
 
   function listWork({ botId, source, openOnly = false, limit = 100 } = {}) {
     const { whereSql, params } = buildWhere([
-      ['bot_id = ?', botId ? String(botId) : null],
-      ['source = ?', source ? String(source) : null],
-      ['closed_at IS NULL', openOnly ? true : null],
+      ['bot_work.bot_id = ?', botId ? String(botId) : null],
+      ['bot_work.source = ?', source ? String(source) : null],
+      ['bot_work.closed_at IS NULL', openOnly ? true : null],
     ]);
-    return db.prepare(`SELECT ${listColumns} FROM bot_work ${whereSql} ORDER BY created_at DESC LIMIT ?`)
+    return db.prepare(`SELECT ${listColumns} FROM ${listFrom} ${whereSql} ORDER BY bot_work.created_at DESC LIMIT ?`)
       .all(...params, clampLimit(limit, 100)).map(mapWorkRow);
   }
 
@@ -265,16 +275,16 @@ function createCoreWorkAccess(db) {
     if (!botId) return byChat;
     if (Array.isArray(chatIds) && chatIds.length === 0) return byChat;
 
-    const clauses = ['bot_id = ?'];
+    const clauses = ['bot_work.bot_id = ?'];
     const params = [String(botId)];
     if (Array.isArray(chatIds)) {
-      clauses.push('external_id IN (SELECT value FROM json_each(?))');
+      clauses.push('bot_work.external_id IN (SELECT value FROM json_each(?))');
       params.push(JSON.stringify(chatIds.map(String)));
     }
-    if (openOnly) clauses.push('closed_at IS NULL');
+    if (openOnly) clauses.push('bot_work.closed_at IS NULL');
     const safeLimit = Math.min(Math.max(1, Number(limit) || 500), 2000);
     const rows = db.prepare(
-      `SELECT ${listColumns} FROM bot_work WHERE ${clauses.join(' AND ')} ORDER BY created_at DESC LIMIT ?`,
+      `SELECT ${listColumns} FROM ${listFrom} WHERE ${clauses.join(' AND ')} ORDER BY bot_work.created_at DESC LIMIT ?`,
     ).all(...params, safeLimit);
 
     for (const row of rows) {
@@ -302,12 +312,12 @@ function createCoreWorkAccess(db) {
     if (uniqueIds.length === 0) return byBot;
     for (const id of uniqueIds) byBot.set(id, new Map());
 
-    const clauses = ['bot_id IN (SELECT value FROM json_each(?))'];
+    const clauses = ['bot_work.bot_id IN (SELECT value FROM json_each(?))'];
     const params = [JSON.stringify(uniqueIds)];
-    if (openOnly) clauses.push('closed_at IS NULL');
+    if (openOnly) clauses.push('bot_work.closed_at IS NULL');
     const safeLimit = Math.min(Math.max(1, Number(limit) || 2000), 5000);
     const rows = db.prepare(
-      `SELECT ${listColumns} FROM bot_work WHERE ${clauses.join(' AND ')} ORDER BY created_at DESC LIMIT ?`,
+      `SELECT ${listColumns} FROM ${listFrom} WHERE ${clauses.join(' AND ')} ORDER BY bot_work.created_at DESC LIMIT ?`,
     ).all(...params, safeLimit);
 
     for (const row of rows) {

@@ -7,15 +7,38 @@
  * - Live connection-level revocation registry (`ConnectionRevocationRegistry`)
  */
 import crypto from 'node:crypto';
-import { withTransaction } from './db.js';
 import {
   BotLeaseFencingError,
   STALE_LEASE_EPOCH,
   assertBotLeaseActive,
   getBotPlacementFence,
+  withTransaction,
 } from './fencing-guard.js';
 import { sha256Hex } from './fs-home.js';
-import { canonicalJson, sha256EqualHex, tableExists } from './whale-domain-helpers.js';
+
+/** @param {unknown} value @returns {string} */
+function canonicalJson(value) {
+  if (value === null || typeof value !== 'object') return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`;
+  const rec = /** @type {Record<string, unknown>} */ (value);
+  const keys = Object.keys(rec).filter((k) => rec[k] !== undefined).sort();
+  return `{${keys.map((k) => `${JSON.stringify(k)}:${canonicalJson(rec[k])}`).join(',')}}`;
+}
+
+/** @param {string} a @param {string} b */
+function sha256EqualHex(a, b) {
+  const na = String(a || '').trim().toLowerCase();
+  const nb = String(b || '').trim().toLowerCase();
+  if (!/^[0-9a-f]{64}$/.test(na) || !/^[0-9a-f]{64}$/.test(nb)) return false;
+  return crypto.timingSafeEqual(Buffer.from(na, 'hex'), Buffer.from(nb, 'hex'));
+}
+
+/** @param {any} db @param {string} tableName */
+function tableExists(db, tableName) {
+  if (!db) return false;
+  const row = db.prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = ?").get(tableName);
+  return Boolean(row?.ok);
+}
 
 export const APPROVAL_ALREADY_CONSUMED = 'APPROVAL_ALREADY_CONSUMED';
 export const APPROVAL_ACTION_DIGEST_MISMATCH = 'APPROVAL_ACTION_DIGEST_MISMATCH';

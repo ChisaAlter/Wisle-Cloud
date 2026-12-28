@@ -49,7 +49,7 @@ const RedeemCreditsSchema = z.object({
 function parseOptionalInt(raw: string | undefined, label: string): number | undefined {
   if (raw === undefined) return undefined;
   const trimmed = raw.trim();
-  if (!/^\d+$/.test(trimmed)) {
+  if (!/^\d+$/.test(trimmed) || !Number.isSafeInteger(Number(trimmed))) {
     throw new AppError({
       code: 'VALIDATION_ERROR',
       status: 400,
@@ -105,6 +105,7 @@ export function createCreditsRoutes(deps: {
       expectedTenantId,
       limit,
       offset,
+      cursor: c.req.query('cursor'),
       entryKind,
     });
     return okJson(c, ledger);
@@ -131,6 +132,13 @@ export function createCreditsRoutes(deps: {
       expectedTenantId,
     });
     return okJson(c, result, result.replayed ? 200 : 201);
+  });
+
+  router.get('/holds/:holdId', (c) => {
+    const hold = deps.creditsService.readHold(
+      c.get('auth').actorUserId, c.req.param('holdId'), c.req.header('x-wisle-tenant-id')?.trim() || undefined,
+    );
+    return okJson(c, { hold });
   });
 
   router.post('/holds/:holdId/settle', async (c) => {

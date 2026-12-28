@@ -274,19 +274,22 @@ export function parseAddParams(params, now = Date.now()) {
   };
 }
 
-/** @param {any} params @param {string | undefined} status @param {boolean} hasReassign */
-function validateReasonAndAskOnSet(params, status, hasReassign) {
-  const hasReason = params.reason !== undefined && params.reason !== null && String(params.reason).trim() !== '';
-  if (status === 'canceled' && !hasReason) {
+/** @param {any} params @param {string | undefined} status @param {boolean} hasReassign @param {{ isOwner?: boolean }} [options] */
+function validateReasonAndAskOnSet(params, status, hasReassign, options = {}) {
+  const isOwner = options?.isOwner === true;
+  const reason = normalizeOptionalText(params.reason, 'reason', ITEM_LIMITS.note);
+  const hasReason = reason !== null;
+  if (status === 'canceled' && !hasReason && !isOwner) {
     throw new BotItemError('invalid_argument', 'Canceling an item requires a non-empty reason');
   }
-  if (hasReason && status !== 'canceled' && !hasReassign) {
-    throw new BotItemError('invalid_argument', 'reason can only be set when status is canceled or reassigning');
+  const allowForceDoneReason = isOwner && status === 'done' && params.force === true;
+  if (hasReason && status !== 'canceled' && !hasReassign && !allowForceDoneReason) {
+    throw new BotItemError('invalid_argument', 'reason can only be set when status is canceled, force-completing, or reassigning');
   }
   if (params.ask !== undefined && status !== 'needs_you') {
     throw new BotItemError('invalid_argument', 'ask can only be provided when setting status to needs_you');
   }
-  return hasReason ? requireString(params.reason, 'reason', ITEM_LIMITS.note) : null;
+  return reason;
 }
 
 /** @param {any} params @param {boolean} hasStatus @param {string | undefined} status */
@@ -301,12 +304,13 @@ function validateWaitArgsOnSet(params, hasStatus, status) {
   return { waitNote, waitUntil };
 }
 
-/** @param {any} params */
-export function validateSetArgs(params) {
+/** @param {any} params @param {{ isOwner?: boolean }} [options] */
+export function validateSetArgs(params, options = {}) {
+  const isOwner = options?.isOwner === true;
   const hasStatus = params.status !== undefined;
   const status = hasStatus ? validateStatus(params.status) : undefined;
   const hasReassign = params.reassignTo != null && String(params.reassignTo).trim() !== '';
-  const reason = validateReasonAndAskOnSet(params, status, hasReassign);
+  const reason = validateReasonAndAskOnSet(params, status, hasReassign, { isOwner });
   const { waitNote, waitUntil } = validateWaitArgsOnSet(params, hasStatus, status);
   const images = normalizeAttachmentList(params.images, 'images', 20);
   const files = normalizeAttachmentList(params.files, 'files', 10);
@@ -319,6 +323,7 @@ export function validateSetArgs(params) {
   return {
     hasStatus,
     status,
+    force: isOwner && params.force === true,
     waitNote,
     waitUntil,
     ask: params.ask !== undefined ? validateAsk(params.ask) : undefined,
@@ -369,26 +374,49 @@ export function collectFieldEdits(params, next) {
   return edits;
 }
 
+/** @param {any} command @param {any} principal */
+export function resolveOwnerForceReason(command, principal) {
+  const force = Boolean(principal?.isOwner && command?.force === true);
+  const rawReason = normalizeOptionalText(command?.reason, 'reason', ITEM_LIMITS.note);
+  if (rawReason && !force) {
+    throw new BotItemError('invalid_argument', 'reason on done requires force=true');
+  }
+  return { force, forceReason: force ? rawReason : null };
+}
+
+/** @param {any} parsed @param {any} next @param {Record<string, any>} statusData @param {number} now */
+function applyWaitStateOnTransition(parsed, next, statusData, now) {
+  if (parsed.status !== 'waiting') {
+    next.waitNote = null;
+    next.waitUntil = null;
+    next.waitCheckedAt = null;
+    return;
+  }
+  next.waitNote = parsed.waitNote !== undefined ? parsed.waitNote : null;
+  next.waitUntil = parsed.waitUntil !== undefined && parsed.waitUntil !== null
+    ? parsed.waitUntil
+    : (now + ITEM_LIMITS.waitDefaultMs);
+  next.waitCheckedAt = null;
+  if (next.waitNote) statusData.waitNote = next.waitNote;
+  statusData.waitUntil = next.waitUntil;
+}
+
+/** @param {any} parsed */
+function resolveCloseNoteOnTransition(parsed) {
+  return parsed.status === 'canceled'
+    ? (parsed.reason ?? parsed.note ?? null)
+    : (parsed.note ?? parsed.reason ?? null);
+}
+
 /** @param {any} item @param {any} parsed @param {any} next @param {any} tx @param {any} actor @param {string|null} mail @param {number} now */
 function applyStatusTransition(item, parsed, next, tx, actor, mail, now) {
   if (!parsed.hasStatus || parsed.status === item.status) return null;
   /** @type {Record<string, any>} */
   const statusData = { from: item.status, to: parsed.status };
   if (parsed.reason) statusData.reason = parsed.reason;
+  if (parsed.status === 'done' && parsed.force && parsed.reason) statusData.forced = true;
   if (parsed.note) statusData.note = parsed.note;
-  if (parsed.status === 'waiting') {
-    next.waitNote = parsed.waitNote !== undefined ? parsed.waitNote : null;
-    next.waitUntil = parsed.waitUntil !== undefined && parsed.waitUntil !== null
-      ? parsed.waitUntil
-      : (now + ITEM_LIMITS.waitDefaultMs);
-    next.waitCheckedAt = null;
-    if (next.waitNote) statusData.waitNote = next.waitNote;
-    statusData.waitUntil = next.waitUntil;
-  } else {
-    next.waitNote = null;
-    next.waitUntil = null;
-    next.waitCheckedAt = null;
-  }
+  applyWaitStateOnTransition(parsed, next, statusData, now);
   const statusEv = tx.append('status', actor, statusData, mail, now);
   next.status = parsed.status;
   if (shouldRefreshActivity(actor)) next.lastActivityAt = now;
@@ -398,7 +426,7 @@ function applyStatusTransition(item, parsed, next, tx, actor, mail, now) {
   }
   if (isClosedStatus(parsed.status)) {
     next.closedAt = now;
-    next.closeNote = parsed.status === 'canceled' ? parsed.reason : (parsed.note ?? null);
+    next.closeNote = resolveCloseNoteOnTransition(parsed);
     return isClosedStatus(item.status) ? null : statusEv;
   }
   next.closedAt = null;

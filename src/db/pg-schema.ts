@@ -300,6 +300,7 @@ export const pgSpaceSessions = pgTable('space_sessions', {
   leaseEpoch: integer('lease_epoch').notNull().default(1),
   currentRootDigest: text('current_root_digest'),
   targetCwd: text('target_cwd'),
+  isScratch: boolean('is_scratch').notNull().default(false),
   createdAtMs: bigint('created_at_ms', { mode: 'number' }).notNull(),
   updatedAtMs: bigint('updated_at_ms', { mode: 'number' }).notNull(),
 });
@@ -315,6 +316,7 @@ export const pgSpaceSessionEvents = pgTable(
     type: text('type').notNull(),
     dataJson: text('data_json').notNull(),
     surfaceOpJson: text('surface_op_json'),
+    sourceEventSeqsJson: text('source_event_seqs_json'),
     ignorable: boolean('ignorable').notNull().default(false),
     createdAtMs: bigint('created_at_ms', { mode: 'number' }).notNull(),
   },
@@ -814,6 +816,17 @@ export const pgExecutionSwitches = pgTable(
   ],
 );
 
+export const pgSessionTransferFences = pgTable(
+  'session_transfer_fences',
+  {
+    spaceId: text('space_id').notNull().references(() => pgSpaces.id, { onDelete: 'cascade' }),
+    sessionId: text('session_id').notNull(),
+    operationId: text('operation_id').notNull().unique()
+      .references(() => pgExecutionSwitches.operationId, { onDelete: 'cascade' }),
+  },
+  (t) => [primaryKey({ columns: [t.spaceId, t.sessionId] })],
+);
+
 export const pgBotPlacements = pgTable(
   'bot_placements',
   {
@@ -1255,6 +1268,30 @@ export const pgSpaceInvitations = pgTable(
   ],
 );
 
+// Read-only sidebar metadata for native sessions. Placement and visibility
+// are still determined by space_sessions, never by the last observed index.
+export const pgSpaceSessionCatalog = pgTable(
+  'space_session_catalog',
+  {
+    spaceId: text('space_id').notNull().references(() => pgSpaces.id, { onDelete: 'cascade' }),
+    sessionId: text('session_id').notNull(),
+    title: text('title').notNull(),
+    workspaceId: text('workspace_id'),
+    cwd: text('cwd'),
+    blank: boolean('blank').notNull(),
+    isScratch: boolean('is_scratch').notNull(),
+    updatedAtMs: bigint('updated_at_ms', { mode: 'number' }).notNull(),
+  },
+  (t) => [primaryKey({ columns: [t.spaceId, t.sessionId] })],
+);
+
+export const pgSpaceSidebarState = pgTable('space_sidebar_state', {
+  spaceId: text('space_id').primaryKey().references(() => pgSpaces.id, { onDelete: 'cascade' }),
+  pinnedIdsJson: text('pinned_ids_json').notNull().default('[]'),
+  archivedIdsJson: text('archived_ids_json').notNull().default('[]'),
+  scratchCwd: text('scratch_cwd'),
+});
+
 export const pgSpaceWorkspaces = pgTable(
   'space_workspaces',
   {
@@ -1265,6 +1302,7 @@ export const pgSpaceWorkspaces = pgTable(
     title: text('title').notNull(),
     path: text('path').notNull(),
     gitRemoteKey: text('git_remote_key'),
+    sessionIdsJson: text('session_ids_json').notNull().default('[]'),
     createdAtMs: bigint('created_at_ms', { mode: 'number' }).notNull(),
     updatedAtMs: bigint('updated_at_ms', { mode: 'number' }).notNull(),
   },

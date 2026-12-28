@@ -10,7 +10,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { scanBotText } from '../../src/shared/bot-package.js';
 import { BOT_IM_CHANNELS } from '../../src/shared/bot-types.js';
-import { botMetaDir, readImRoutes, sha256Hex } from './fs-home.js';
+import { botMetaDir, imRoutesPath, sha256Hex } from './fs-home.js';
 import { scanPackageForSecrets } from './share-import-service.js';
 
 export const WHALE_DOMAIN_SCHEMA_VERSION = 1;
@@ -253,19 +253,40 @@ function collectBotConnectorsMapConsumers(connectors) {
   return out;
 }
 
+/** A legacy route may omit targetKind. Group membership is checked separately.
+ * @param {any} entry
+ * @returns {string | null}
+ */
+function activeRouteBotId(entry) {
+  if (!entry || typeof entry !== 'object' || Array.isArray(entry)) throw new Error('Invalid route');
+  if (entry.enabled === false) return null;
+  const group = entry.targetKind === 'group' || (!entry.botId && entry.groupId);
+  const id = group ? entry.groupId : entry.botId;
+  if (typeof id !== 'string' || !id.trim()) throw new Error('Missing route target');
+  return group ? null : id.trim();
+}
+
 /** @param {string} botId @param {string} dshHome */
 function collectImRouteConsumers(botId, dshHome) {
   /** @type {string[]} */
   const out = [];
   try {
-    const imDoc = readImRoutes(botMetaDir(dshHome));
-    for (const [routeKey, entry] of Object.entries(imDoc?.routes ?? {})) {
-      if (entry && typeof entry === 'object' && entry.targetKind !== 'group' && entry.botId === botId && entry.enabled !== false) {
-        out.push(`imRoute:${routeKey}`);
-      }
+    // The settings reader tolerates broken files for display. Migration
+    // requires positive evidence that no live consumer will be abandoned.
+    const file = imRoutesPath(botMetaDir(dshHome));
+    const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+    if (!stat) return out;
+    if (!stat.isFile()) throw new Error('Invalid route file');
+    const doc = JSON.parse(fs.readFileSync(file, 'utf8'));
+    const routes = doc?.routes;
+    if ((doc?.version != null && ![1, 2].includes(doc.version)) ||
+        !routes || typeof routes !== 'object' || Array.isArray(routes)) throw new Error('Invalid route document');
+    for (const [routeKey, entry] of Object.entries(routes)) {
+      if (activeRouteBotId(entry) === botId) out.push(`imRoute:${routeKey}`);
     }
   } catch {
-    // Missing or unreadable im-routes file means no direct IM routes configured.
+    throw new WhaleDomainCodecError(WHALE_SWITCH_ERROR_CODES.unsupportedConsumer,
+      'Cannot verify the active message routes for this teammate', { botId });
   }
   return out;
 }
@@ -564,6 +585,42 @@ function insertWorkItemChildrenInTx(db, domain, now) {
   }
 }
 
+// Task numbers and event rowids are host-global. Keep stable UIDs and
+// allocate a fresh ordered range on a collision, including every reference.
+// Called after clearing only this bot and within the hydration transaction.
+/** @param {any} db @param {any} domain */
+function allocateLocalNumbers(db, domain) {
+  const events = Array.isArray(domain.itemEvents) ? domain.itemEvents : [];
+  const items = Array.isArray(domain.workItems) ? domain.workItems : [];
+  /** @param {number[]} ids @param {string} collision @param {string} maximum */
+  function mapping(ids, collision, maximum) {
+    const unique = new Set(ids);
+    if (ids.length !== unique.size || ids.some((id) => !Number.isSafeInteger(id) || id < 1)) {
+      throw new WhaleDomainCodecError(WHALE_SWITCH_ERROR_CODES.closureBroken, 'Invalid work item identifiers');
+    }
+    const exists = db.prepare(collision);
+    if (!ids.some((id) => exists.get(id))) return new Map();
+    const start = Number(db.prepare(maximum).get().highest) + 1;
+    return new Map(ids.sort((a, b) => a - b).map((old, index) => [old, start + index]));
+  }
+  const numbers = mapping(items.map((/** @type {any} */ item) => item.number),
+    'SELECT 1 FROM bot_items WHERE number=?', 'SELECT coalesce(max(number),0) AS highest FROM bot_items');
+  const ids = mapping(events.map((/** @type {any} */ event) => event.id),
+    'SELECT 1 FROM bot_item_events WHERE id=?', 'SELECT coalesce(max(id),0) AS highest FROM bot_item_events');
+  if (!numbers.size && !ids.size) return domain;
+  /** @param {any} id */
+  const event = (id) => ids.get(id) ?? id;
+  return {
+    ...domain,
+    workItems: items.map((/** @type {any} */ row) => ({
+      ...row, number: numbers.get(row.number) ?? row.number, question_event: event(row.question_event),
+      last_event_id: event(row.last_event_id), others_last_event_id: event(row.others_last_event_id),
+    })),
+    itemEvents: events.map((/** @type {any} */ row) => ({ ...row, id: event(row.id) })),
+    itemLinks: (domain.itemLinks ?? []).map((/** @type {any} */ row) => ({ ...row, added_event: event(row.added_event) })),
+  };
+}
+
 /**
  * @param {any} db
  * @param {string} botId
@@ -574,6 +631,7 @@ function insertWorkItemChildrenInTx(db, domain, now) {
  */
 export function restoreWorkItemsClosureInTx(db, botId, domain, targetHomeSessionId, now, chatSessionRemap = null) {
   clearBotWorkItemsInTx(db, botId);
+  domain = allocateLocalNumbers(db, domain);
   const workItems = Array.isArray(domain.workItems) ? domain.workItems : [];
   if (workItems.length === 0) return;
 

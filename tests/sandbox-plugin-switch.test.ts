@@ -42,6 +42,8 @@ interface MountedPluginServer {
   baseUrl: string;
   dshHome: string;
   observedSessionIds: string[];
+  projects: Map<string, { sessionIds: string[] }>;
+  assertWritable: (id: string) => void;
   close: () => Promise<void>;
 }
 
@@ -49,6 +51,8 @@ async function startRealSandboxPluginServer(options: {
   spaceId: string;
   internalToken?: string;
   allowInsecure?: boolean;
+  onReady?: (listener: () => void) => () => void;
+  flush?: () => Promise<void>;
   observeSessionImpl?: (sessionId: string) => Promise<{ dispose?: () => void } | null>;
 }): Promise<MountedPluginServer> {
   const tempRoot = mkdtempSync(join(tmpdir(), 'wisle-sandbox-plugin-e2e-'));
@@ -83,13 +87,28 @@ async function startRealSandboxPluginServer(options: {
   const observedSessionIds: string[] = [];
   const disposeCallbacks: Array<() => void | Promise<void>> = [];
 
+  const projects = new Map<string, { id: string; sessionIds: string[] }>();
   const services = new Map<string, unknown>([
+    ['workspaceRegistry', {
+      resolveByPath(path: string) { return projects.get(path); },
+      create(path: string) {
+        const project = {
+          id: 'native-project-' + (projects.size + 1),
+          sessionIds: [] as string[],
+          attachSession(id: string) { this.sessionIds.push(id); },
+        };
+        projects.set(path, project);
+        return project;
+      },
+    }],
+    ['sessionPersistence', { flush: options.flush ?? (async () => {}) }],
     ['tools', { visible: () => new Map<string, unknown>() }],
     ['credentials', {}],
     ['sessionController', {}],
     ['workspaceController', {}],
     ['credentialsController', {}],
     ['typertGateway', {}],
+    ['appReady', options.onReady ? { onReady: options.onReady } : undefined],
     [
       'sessionQuery',
       {
@@ -133,6 +152,7 @@ async function startRealSandboxPluginServer(options: {
         },
       },
     },
+    provide(key: string, service: unknown) { services.set(key, service); },
     get(key: string) {
       return services.get(key);
     },
@@ -178,7 +198,13 @@ async function startRealSandboxPluginServer(options: {
   return {
     baseUrl: `http://127.0.0.1:${addr.port}`,
     dshHome,
-    observedSessionIds,
+    observedSessionIds, projects,
+    assertWritable(id) {
+      const guard = services.get('entityPlacement') as {
+        assertWritable(request: { entityKind: string; entityId: string }): void;
+      };
+      guard.assertWritable({ entityKind: 'session', entityId: id });
+    },
     async close() {
       for (const cb of disposeCallbacks) {
         await Promise.resolve(cb()).catch(() => {});
@@ -211,6 +237,33 @@ async function postJson(
 }
 
 describe('Real Sandbox Plugin Switch Endpoints, Auth Hardening, Driver & Volume Snapshot', () => {
+  it('keeps the runner unavailable until the launcher has installed the mux upgrade route', async () => {
+    let activate!: () => void;
+    let disposed = false;
+    const sandbox = await startRealSandboxPluginServer({
+      spaceId: 'spc_launch',
+      onReady(callback) {
+        activate = callback;
+        return () => { disposed = true; };
+      },
+    });
+    try {
+      const request = () => fetch(sandbox.baseUrl + '/healthz');
+      const starting = await request();
+      expect(starting.status).toBe(503);
+      expect(await starting.json()).toMatchObject({
+        ready: false, readyServices: { gatewayReady: false, typertGateway: true, sessionController: true },
+      });
+      activate();
+      const ready = await request();
+      expect(ready.status).toBe(200);
+      expect(await ready.json()).toMatchObject({ ready: true, readyServices: { gatewayReady: true } });
+    } finally {
+      await sandbox.close();
+    }
+    expect(disposed).toBe(true);
+  });
+
   it('enforces fail-closed internal token + spaceId auth across all /_wisle/* routes', async () => {
     const spaceId = 'spc_auth_guard_01';
     const validToken = 'a'.repeat(64);
@@ -574,6 +627,66 @@ describe('Real Sandbox Plugin Switch Endpoints, Auth Hardening, Driver & Volume 
       const stillOnDisk = pluginMod.decodeSessionDiskText(readFileSync(activeJsonlPath)).trim().split('\n');
       expect(stillOnDisk.length).toBe(6); // 1 header + 5 events
     } finally {
+      await srv.close();
+    }
+  });
+
+  it('retries activation from identical staging after failed observation and fences writes through abort', async () => {
+    const spaceId = 'spc_recovery';
+    const token = 'c'.repeat(64);
+    const sessionId = 'ses_recovery';
+    const operationId = 'op_recovery';
+    const targetInstanceId = 'sandbox_recovery';
+    const headers = { [SANDBOX_SPACE_ID_HEADER]: spaceId, [SANDBOX_INTERNAL_TOKEN_HEADER]: token };
+    let observations = 0;
+    let resume!: () => void, entered!: () => void;
+    const flushing = new Promise<void>(resolve => { entered = resolve; });
+    const drain = new Promise<void>(resolve => { resume = resolve; });
+    const srv = await startRealSandboxPluginServer({
+      spaceId, internalToken: token, flush: () => { entered(); return drain; },
+      observeSessionImpl: async () => ++observations === 1 ? null : { dispose() {} },
+    });
+    const post = (path: string, body: object) => postJson(srv.baseUrl, '/_wisle/sessions/' + path, body, headers);
+    try {
+      const events = [
+        { seq: 0, type: 'user/message', time: 100, data: { text: 'A' }, surfaceOp: 'append' },
+        { seq: 1, type: 'user/message', time: 101, data: { text: 'B' }, surfaceOp: 'append' },
+        { seq: 2, type: 'developer/message', time: 102, data: { text: 'Summary' },
+          surfaceOp: { op: 'replace', startSeq: 0, endSeq: 1 }, sourceEventSeqs: [0, 1] },
+      ];
+      const stage = { sessionId, operationId, targetInstanceId, staging: true, events, sealedEventCount: 3 };
+      const first = await post('materialize', stage);
+      expect(first.status).toBe(200);
+      const rootDigest = first.json.rootDigest;
+      expect((await post('materialize', { ...stage, rootDigest })).json.idempotentReplay).toBe(true);
+      expect((await post('materialize', {
+        ...stage, rootDigest, events: [{ ...events[0], data: { text: 'changed' } }, ...events.slice(1)],
+      })).status).toBe(409);
+      const commit = { operationId, rootDigest, targetInstanceId, leaseEpoch: 2 };
+      expect((await post('activate', commit)).status).toBeGreaterThanOrEqual(400);
+      expect(existsSync(join(srv.dshHome, '.wisle-staging', operationId, 'manifest.json'))).toBe(true);
+      const retry = await post('activate', commit);
+      expect(retry.status).toBe(200);
+      expect(retry.json.activated).toBe(true);
+      srv.assertWritable(sessionId);
+      const freezeOperationId = 'op_return';
+      const snapshot = post('export-active', { sessionId, freezeOperationId });
+      await flushing;
+      expect(() => srv.assertWritable(sessionId)).toThrow(/frozen/);
+      srv.assertWritable('other_session');
+      resume();
+      const exported = await snapshot;
+      expect(exported.json.events).toEqual(events);
+      expect(() => srv.assertWritable(sessionId)).toThrow(/frozen/);
+      expect((await post('discard', { operationId: 'other', unfreezeSessionId: sessionId })).status).toBe(409);
+      expect(() => srv.assertWritable(sessionId)).toThrow(/frozen/);
+      const discard = await post('discard', { operationId: freezeOperationId, unfreezeSessionId: sessionId });
+      expect(discard.json.unfrozen).toBe(true);
+      srv.assertWritable(sessionId);
+      rmSync(join(srv.dshHome, 'sessions'), { recursive: true });
+      expect((await post('activate', commit)).status).toBeGreaterThanOrEqual(400);
+    } finally {
+      resume();
       await srv.close();
     }
   });
@@ -1012,6 +1125,7 @@ describe('Real Sandbox Plugin Switch Endpoints, Auth Hardening, Driver & Volume 
       expect(actBody.ok).toBe(true);
       expect(actBody.activated).toBe(true);
       expect(actBody.workspaceSynced).toBe(true);
+      expect(actBody.workspaceId).toBe('native-project-1');
       expect(actBody.workspaceDigest).toBe(initialSnap.workspaceDigest);
       expect(actBody.workspaceFileCount).toBe(3);
       expect(readFileSync(join(expectedProjectDir, 'src', 'math.js'), 'utf8')).toBe(
@@ -1428,6 +1542,10 @@ describe('Real Sandbox Plugin Switch Endpoints, Auth Hardening, Driver & Volume 
         );
         expect(committed.status).toBe(200);
         expect(committed.json.data.activation.status).toBe('activated');
+        const sessions = await apiJson(server.baseUrl, `/api/v1/spaces/${spaceId}/sessions`, { token });
+        expect(sessions.json.data.items).toContainEqual(expect.objectContaining({
+          sessionId: cloudSessionId, workspaceId: 'native-project-1',
+        }));
 
         // 5. Edit file inside real sandbox cwd & export-active with includeWorkspace: true
         const sandboxCwd = receipt.cwd as string;
@@ -1600,6 +1718,7 @@ describe('Real Sandbox Plugin Switch Endpoints, Auth Hardening, Driver & Volume 
       expect(activate.status).toBe(200);
       const projectDir = join(plugin.dshHome, 'workspace', 'projects', 'env-ok-12345678');
       expect(existsSync(join(projectDir, '.env.example'))).toBe(true);
+      expect([...plugin.projects.values()].map(project => project.sessionIds)).toEqual([['ses_op_env_ok']]);
 
       // 3. A secret .env created inside the sandbox (e.g. by the cloud agent) is never exported back or deleted by sync.
       writeFileSync(join(projectDir, '.env'), 'CLOUD_SECRET=1\n');

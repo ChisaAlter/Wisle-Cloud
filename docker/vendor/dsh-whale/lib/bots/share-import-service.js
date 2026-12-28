@@ -222,7 +222,7 @@ function inspectBotDirectory(dir, sourceKind, fallbackName) {
     try { meta = JSON.parse(botJsonRaw); } catch { meta = null; }
   }
   const soul = safeReadFile(dir, 'SOUL.md');
-  const memory = safeReadFile(dir, 'MEMORY.md');
+  const memory = safeReadFile(dir, 'NOTES.md') ?? safeReadFile(dir, 'MEMORY.md');
   const skillsDir = path.join(dir, 'skills');
   const hasSkills = fs.existsSync(skillsDir) && fs.lstatSync(skillsDir).isDirectory();
   if (!meta && !soul && !memory && !hasSkills) return null;
@@ -335,10 +335,11 @@ function collectPackageTextsForSecretScan(rawObj, manifest, filesObj) {
  *   botsStore: any,
  *   workStore: any,
  *   botsService: any,
+ *   memoryService?: any,
  * }} deps
  */
 export function createShareImportService(deps) {
-  const { dshHome, botsStore, workStore, botsService } = deps;
+  const { dshHome, botsStore, workStore, botsService, memoryService = null } = deps;
   const userHome = deps.userHomeDir || os.homedir();
 
   function requireBot(botId) {
@@ -478,7 +479,7 @@ export function createShareImportService(deps) {
 
     const { bot, droppedKeys } = parseBotPackage(manifestObj);
     const inventory = Object.keys(filesObj)
-      .filter((p) => p !== 'MEMORY.md')
+      .filter((p) => p !== 'MEMORY.md' && p !== 'NOTES.md')
       .map((p) => ({ path: p, executable: false }));
     const plan = planBotFromPackage(bot, inventory, { agent: 'deepseek-harness', toolIds: bot.tools.map((t) => t.id) });
     const scan = scanPackageContents(bot, filesObj);
@@ -519,6 +520,30 @@ export function createShareImportService(deps) {
     }
   }
 
+  /** @param {string} srcPath @param {string} destHome */
+  function copyImportedMemoryTopics(srcPath, destHome) {
+    const srcMemDir = path.join(srcPath, 'memory');
+    if (!fs.existsSync(srcMemDir) || !fs.lstatSync(srcMemDir).isDirectory()) return 0;
+    let copied = 0;
+    for (const name of fs.readdirSync(srcMemDir)) {
+      if (!name.endsWith('.md') || name === 'archive.md') continue;
+      const topicText = safeReadFile(srcMemDir, name);
+      if (!topicText) continue;
+      writeAtomicFile(path.join(destHome, 'memory', name), redactBotText(topicText).text);
+      copied += 1;
+    }
+    return copied;
+  }
+
+  /** @param {string} botId @param {string} destHome @param {string} content */
+  function writeImportedNotes(botId, destHome, content) {
+    if (typeof memoryService?.writeNotes === 'function') {
+      memoryService.writeNotes({ botId, homeDir: destHome, content });
+      return;
+    }
+    writeAtomicFile(path.join(destHome, 'NOTES.md'), content);
+  }
+
   /** @param {any} rawObj @param {any} reviewed @param {any} params */
   function preparePackageImportInputs(rawObj, reviewed, params) {
     const filesObjRaw = rawObj?.files && typeof rawObj.files === 'object' ? rawObj.files : {};
@@ -531,8 +556,11 @@ export function createShareImportService(deps) {
     }
     const filesObj = { ...filesObjRaw };
     let manifest = reviewed.manifest;
-    if (Array.isArray(params.memoryIndices)) {
-      const idxSet = new Set(params.memoryIndices.map(Number));
+    const topicIndices = Array.isArray(params.memoryFileIndices)
+      ? params.memoryFileIndices
+      : (Array.isArray(params.memoryIndices) ? params.memoryIndices : null);
+    if (topicIndices) {
+      const idxSet = new Set(topicIndices.map(Number));
       const keptTopics = (manifest.memory ?? []).filter((/** @type {any} */ _m, /** @type {number} */ i) => idxSet.has(i));
       const keptTopicNames = new Set(keptTopics.map((/** @type {any} */ m) => `memory/${m.topic}.md`));
       for (const key of Object.keys(filesObj)) {
@@ -540,30 +568,58 @@ export function createShareImportService(deps) {
       }
       manifest = { ...manifest, memory: keptTopics };
     }
-    const memoryFileRaw = typeof filesObj['MEMORY.md'] === 'string' ? filesObj['MEMORY.md'] : null;
+    const memoryFileRaw = typeof filesObj['NOTES.md'] === 'string'
+      ? filesObj['NOTES.md']
+      : (typeof filesObj['MEMORY.md'] === 'string' ? filesObj['MEMORY.md'] : null);
+    delete filesObj['NOTES.md'];
     delete filesObj['MEMORY.md'];
-    return { manifest, filesObj, memoryFileRaw };
+    const hasTopicFiles = Object.keys(filesObj).some((key) => key.startsWith('memory/'));
+    return { manifest, filesObj, memoryFileRaw, hasTopicFiles };
   }
 
   /** @param {any} params */
   async function importFromPackage(params) {
     const rawObj = typeof params.packageJson === 'string' ? JSON.parse(params.packageJson) : (params.packageJson ?? params);
     const reviewed = reviewPackage(rawObj);
-    const { manifest, filesObj, memoryFileRaw } = preparePackageImportInputs(rawObj, reviewed, params);
+    const { manifest, filesObj, memoryFileRaw, hasTopicFiles } = preparePackageImportInputs(rawObj, reviewed, params);
 
     const created = await botsService.createBot({
       name: params.name || manifest.name,
       fromPackage: { manifest, files: filesObj, toolIds: params.selectedToolIds },
       skipKickoff: params.skipKickoff,
     });
+    const destHome = path.join(botsRootDir(dshHome), created.bot.folder);
     if (memoryFileRaw !== null) {
-      const destHome = path.join(botsRootDir(dshHome), created.bot.folder);
-      const selectedMem = Array.isArray(params.memoryIndices) ? filterMemoryByIndices(memoryFileRaw, params.memoryIndices) : memoryFileRaw;
-      writeAtomicFile(path.join(destHome, 'MEMORY.md'), redactBotText(selectedMem).text);
+      const noteIndices = Array.isArray(params.noteLineIndices)
+        ? params.noteLineIndices
+        : (Array.isArray(params.memoryIndices) ? params.memoryIndices : null);
+      const selectedMem = noteIndices ? filterMemoryByIndices(memoryFileRaw, noteIndices) : memoryFileRaw;
+      writeImportedNotes(created.bot.id, destHome, redactBotText(selectedMem).text);
+    }
+    if (hasTopicFiles && typeof memoryService?.indexBotMemory === 'function') {
+      memoryService.indexBotMemory({ botId: created.bot.id, homeDir: destHome });
     }
     importExtraAutomationsDisabled(created.bot.id, rawObj?.automations);
     disableAllBotAutomations(created.bot.id);
     return { ok: true, bot: created.bot, sourceKind: 'package', scan: reviewed.scan };
+  }
+
+  /** @param {string} srcPath @param {string} botId @param {string} destHome @param {string | null} memoryRaw @param {Record<string, any>} params */
+  function applyImportedDirectoryMemory(srcPath, botId, destHome, memoryRaw, params) {
+    if (params.includeMemory === false) return;
+    if (memoryRaw) {
+      const noteIndices = Array.isArray(params.noteLineIndices)
+        ? params.noteLineIndices
+        : (Array.isArray(params.memoryIndices) ? params.memoryIndices : null);
+      const memoryBody = noteIndices
+        ? filterMemoryByIndices(memoryRaw, noteIndices)
+        : memoryRaw;
+      writeImportedNotes(botId, destHome, redactBotText(memoryBody).text);
+    }
+    const copiedTopics = copyImportedMemoryTopics(srcPath, destHome);
+    if (copiedTopics > 0 && typeof memoryService?.indexBotMemory === 'function') {
+      memoryService.indexBotMemory({ botId, homeDir: destHome });
+    }
   }
 
   /** @param {Record<string, any>} [params] */
@@ -577,13 +633,22 @@ export function createShareImportService(deps) {
       throw Object.assign(new Error('Import source not found or not allowed'), { code: 'not_found' });
     }
     const soulRaw = safeReadFile(matched.path, 'SOUL.md');
-    const memoryRaw = safeReadFile(matched.path, 'MEMORY.md');
+    const notesRaw = safeReadFile(matched.path, 'NOTES.md');
+    const legacyMemoryRaw = notesRaw === null ? safeReadFile(matched.path, 'MEMORY.md') : null;
+    const memoryRaw = notesRaw ?? legacyMemoryRaw;
+    const memoryFileName = notesRaw !== null ? 'NOTES.md' : 'MEMORY.md';
     const scanFiles = {
       ...(soulRaw ? { 'SOUL.md': soulRaw } : {}),
-      ...(memoryRaw ? { 'MEMORY.md': memoryRaw } : {}),
+      ...(memoryRaw ? { [memoryFileName]: memoryRaw } : {}),
       ...collectDirectorySkillTexts(matched.path),
     };
     const scan = scanPackageContents({ name: params.name || matched.name }, scanFiles);
+    if (params.allowSecrets !== true) {
+      assertNoPlaintextSecrets(scanFiles, [], 'Bot directory import');
+      if (scan?.blocked) {
+        throw Object.assign(new Error('Import blocked: secret or unsafe payload detected in bot directory'), { code: 'secret_detected', scan });
+      }
+    }
     const created = await botsService.createBot({
       name: params.name || matched.name,
       avatar: matched.avatar || undefined,
@@ -592,12 +657,7 @@ export function createShareImportService(deps) {
       skipKickoff: params.skipKickoff,
     });
     const destHome = path.join(botsRootDir(dshHome), created.bot.folder);
-    if (memoryRaw && params.includeMemory !== false) {
-      const memoryBody = Array.isArray(params.memoryIndices)
-        ? filterMemoryByIndices(memoryRaw, params.memoryIndices)
-        : memoryRaw;
-      writeAtomicFile(path.join(destHome, 'MEMORY.md'), redactBotText(memoryBody).text);
-    }
+    applyImportedDirectoryMemory(matched.path, created.bot.id, destHome, memoryRaw, params);
     copyImportedSkills(matched.path, destHome);
     importExtraAutomationsDisabled(created.bot.id, params.automations);
     disableAllBotAutomations(created.bot.id);

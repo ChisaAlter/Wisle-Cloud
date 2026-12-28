@@ -6,21 +6,15 @@
  * without cycles.
  */
 
+import { readCordisService } from './bots/cordis-service.js';
+
 export function trimTo(value, max) {
   const text = String(value ?? '');
   return text.length > max ? text.slice(0, max) : text;
 }
 
 export function controllerFrom(ctx) {
-  try {
-    return ctx.get?.('sessionController') ?? ctx.sessionController;
-  } catch {
-    try {
-      return ctx.sessionController;
-    } catch {
-      return undefined;
-    }
-  }
+  return readCordisService(ctx, 'sessionController') ?? undefined;
 }
 
 export function sessionRowsFrom(value) {

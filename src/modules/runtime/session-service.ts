@@ -1,8 +1,11 @@
+import { SessionCatalog } from './session-catalog.js';
+import { eventLinks } from './event-links.js';
 import { EventEmitter } from 'node:events';
-import { and, asc, desc, eq, gt, ne } from 'drizzle-orm';
+import { and, asc, desc, eq } from 'drizzle-orm';
+import { readSessionHistory, type HistoryPage, type HistoryWindow } from './session-history.js';
 import type { WisleCloudConfig } from '../../config.js';
 import type { SqliteDb } from '../../db/index.js';
-import { spaceSessionEvents, spaceSessions, spaceWorkspaces } from '../../db/schema.js';
+import { spaceSessionEvents, spaceSessions, spaceWorkspaces, spaceSidebarState, sessionTransferFences } from '../../db/schema.js';
 import { AppError } from '../../shared/errors.js';
 import type { BillingService } from '../billing/service.js';
 import type { SubscriptionService } from '../billing/subscription-service.js';
@@ -34,6 +37,7 @@ export interface SpaceSessionView {
   currentRootDigest?: string | null;
   rootDigest?: string | null;
   targetCwd?: string | null;
+  isScratch?: boolean;
   targetMode?: CloudTargetMode;
   executionTarget?: CloudExecutionTarget;
   targetDeviceId?: string;
@@ -62,12 +66,24 @@ export interface SpaceSessionEventView {
   type: string;
   data: unknown;
   surfaceOp?: unknown;
+  sourceEventSeqs?: number[];
   ignorable: boolean;
   createdAtMs: number;
 }
 
+function uniqueSessionIds(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  return [...new Set(raw.filter((id): id is string => typeof id === 'string' && id.length > 0))];
+}
+
+function readMembership(encoded: string): string[] {
+  try { return uniqueSessionIds(JSON.parse(encoded)); }
+  catch { return []; } // A corrupt cache must never prevent cloud startup.
+}
+
 export interface SpaceWorkspaceCacheView {
   workspaceId: string;
+  sessionIds: string[];
   spaceId: string;
   title: string;
   path: string;
@@ -85,7 +101,12 @@ export interface MuxPushEnvelope {
   };
 }
 
+function visibleInCloud(row: Pick<typeof spaceSessions.$inferSelect, 'visibilityState' | 'activeHostKind'>) {
+  return row.visibilityState === 'active' && row.activeHostKind !== 'local';
+}
+
 export class SpaceSessionService {
+  readonly catalog: SessionCatalog;
   private readonly muxEmitter = new EventEmitter();
   private muxSeq = 0;
 
@@ -98,6 +119,7 @@ export class SpaceSessionService {
     private readonly billing?: BillingService,
     options: { config?: WisleCloudConfig; subscriptionService?: SubscriptionService } = {},
   ) {
+    this.catalog = new SessionCatalog(db);
     this.muxEmitter.setMaxListeners(100);
     this.config = options.config;
     this.subscriptionService = options.subscriptionService;
@@ -153,6 +175,7 @@ export class SpaceSessionService {
       currentRootDigest,
       rootDigest: currentRootDigest,
       targetCwd: row.targetCwd ?? null,
+      ...(row.isScratch && !row.workspaceId ? { isScratch: true } : {}),
       ...(presentation ? { presentation } : {}),
       projections: {
         values: {
@@ -163,6 +186,28 @@ export class SpaceSessionService {
       },
       createdAtMs: row.createdAtMs,
       updatedAtMs: row.updatedAtMs,
+    };
+  }
+
+  // Store only the registry's native order. Filter it against the current
+  // session directory on every read, including after a placement change.
+  rememberSidebar(spaceId: string, frame: Record<string, unknown>) {
+    const values: Partial<typeof spaceSidebarState.$inferInsert> = {};
+    const encode = (list: unknown) => JSON.stringify(uniqueSessionIds(list).filter(id => !id.startsWith('peer~')));
+    if (Array.isArray(frame.pinnedSessionIds)) values.pinnedIdsJson = encode(frame.pinnedSessionIds);
+    if (Array.isArray(frame.archivedSessionIds)) values.archivedIdsJson = encode(frame.archivedSessionIds);
+    if (typeof frame.scratchCwd === 'string' && frame.scratchCwd) values.scratchCwd = frame.scratchCwd;
+    if (!Object.keys(values).length) return;
+    this.db.insert(spaceSidebarState).values({ spaceId, ...values })
+      .onConflictDoUpdate({ target: spaceSidebarState.spaceId, set: values }).run();
+  }
+
+  sidebarState(spaceId: string) {
+    const row = this.db.select().from(spaceSidebarState).where(eq(spaceSidebarState.spaceId, spaceId)).get();
+    return {
+      archivedSessionIds: row ? readMembership(row.archivedIdsJson) : [],
+      pinnedSessionIds: row ? readMembership(row.pinnedIdsJson) : [],
+      scratchCwd: row?.scratchCwd ?? null,
     };
   }
 
@@ -192,6 +237,10 @@ export class SpaceSessionService {
         }
         return fallback;
       };
+      // Cache the full owner membership. Access and retirement filters apply
+      // on every read, including while the runtime is asleep.
+      const membership = Array.isArray(item.sessionIds)
+        ? { sessionIdsJson: JSON.stringify(uniqueSessionIds(item.sessionIds)) } : {};
       const createdAtMs = parseTs(item.createdAtMs, item.createdAt, now);
       const updatedAtMs = parseTs(item.updatedAtMs, item.updatedAt, createdAtMs);
       this.db
@@ -199,6 +248,7 @@ export class SpaceSessionService {
         .values({
           spaceId,
           workspaceId,
+          ...membership,
           title,
           path: rawPath,
           gitRemoteKey,
@@ -209,6 +259,7 @@ export class SpaceSessionService {
           target: [spaceWorkspaces.spaceId, spaceWorkspaces.workspaceId],
           set: {
             title,
+            ...membership,
             path: rawPath,
             ...(gitRemoteKey !== null ? { gitRemoteKey } : {}),
             updatedAtMs,
@@ -230,6 +281,7 @@ export class SpaceSessionService {
       .filter((r) => !r.workspaceId.startsWith('ws_space_') && !r.workspaceId.startsWith('peer~'))
       .map((r) => ({
         workspaceId: r.workspaceId,
+        sessionIds: readMembership(r.sessionIdsJson),
         spaceId: r.spaceId,
         title: r.title,
         path: r.path,
@@ -249,11 +301,11 @@ export class SpaceSessionService {
 
   getHiddenSessionIds(spaceId: string): Set<string> {
     const rows = this.db
-      .select({ id: spaceSessions.id })
+      .select({ id: spaceSessions.id, visibilityState: spaceSessions.visibilityState, activeHostKind: spaceSessions.activeHostKind })
       .from(spaceSessions)
-      .where(and(eq(spaceSessions.spaceId, spaceId), ne(spaceSessions.visibilityState, 'active')))
+      .where(eq(spaceSessions.spaceId, spaceId))
       .all();
-    return new Set(rows.map((r) => r.id));
+    return new Set(rows.filter(row => !visibleInCloud(row)).map(row => row.id));
   }
 
   getManagedBotSessionIds(spaceId: string): Set<string> {
@@ -288,11 +340,19 @@ export class SpaceSessionService {
     return Boolean(row && this.isManagedBotRow(row));
   }
 
+  isTransferFenced(spaceId: string, sessionId: string): boolean {
+    return Boolean(this.db.select({ id: sessionTransferFences.operationId })
+      .from(sessionTransferFences)
+      .where(and(eq(sessionTransferFences.spaceId, spaceId), eq(sessionTransferFences.sessionId, sessionId)))
+      .get());
+  }
+
   getSessionAclState(
     spaceId: string,
     sessionId: string,
   ): {
     exists: boolean;
+    hidden: boolean;
     visibilityState: SessionVisibilityState | null;
     isManagedBot: boolean;
     botId: string | null;
@@ -301,6 +361,7 @@ export class SpaceSessionService {
     if (!spaceId || !sessionId) {
       return {
         exists: false,
+        hidden: false,
         visibilityState: null,
         isManagedBot: false,
         botId: null,
@@ -310,6 +371,7 @@ export class SpaceSessionService {
     const row = this.db
       .select({
         visibilityState: spaceSessions.visibilityState,
+        activeHostKind: spaceSessions.activeHostKind,
         botId: spaceSessions.botId,
         ownerTag: spaceSessions.ownerTag,
       })
@@ -319,6 +381,7 @@ export class SpaceSessionService {
     if (!row) {
       return {
         exists: false,
+        hidden: false,
         visibilityState: null,
         isManagedBot: false,
         botId: null,
@@ -327,6 +390,7 @@ export class SpaceSessionService {
     }
     return {
       exists: true,
+      hidden: !visibleInCloud(row),
       visibilityState: (row.visibilityState as SessionVisibilityState) ?? 'active',
       isManagedBot: this.isManagedBotRow(row),
       botId: row.botId ?? null,
@@ -345,13 +409,7 @@ export class SpaceSessionService {
   }
 
   isSessionHidden(spaceId: string, sessionId: string): boolean {
-    if (!spaceId || !sessionId) return false;
-    const row = this.db
-      .select({ visibilityState: spaceSessions.visibilityState })
-      .from(spaceSessions)
-      .where(and(eq(spaceSessions.id, sessionId), eq(spaceSessions.spaceId, spaceId)))
-      .get();
-    return Boolean(row && row.visibilityState !== 'active');
+    return this.getSessionAclState(spaceId, sessionId).hidden;
   }
 
   getActiveSessionView(
@@ -371,7 +429,7 @@ export class SpaceSessionService {
         ),
       )
       .get();
-    return row ? this.toSessionView(row) : null;
+    return row && visibleInCloud(row) ? this.toSessionView(row) : null;
   }
 
   createSession(
@@ -431,9 +489,7 @@ export class SpaceSessionService {
       .from(spaceSessions)
       .where(and(eq(spaceSessions.spaceId, spaceId), eq(spaceSessions.visibilityState, 'active')))
       .all();
-    const filtered = options.includeManagedBots
-      ? rows
-      : rows.filter((r) => !this.isManagedBotRow(r));
+    const filtered = rows.filter(row => visibleInCloud(row) && (options.includeManagedBots || !this.isManagedBotRow(row)));
     return filtered.map((r) => this.toSessionView(r));
   }
 
@@ -445,6 +501,7 @@ export class SpaceSessionService {
       type: string;
       data: unknown;
       surfaceOp?: unknown;
+      sourceEventSeqs?: number[];
       ignorable?: boolean;
     },
     options: { includeManagedBots?: boolean } = {},
@@ -461,7 +518,7 @@ export class SpaceSessionService {
 
     if (
       !sessionRow ||
-      sessionRow.visibilityState === 'staging' ||
+      !visibleInCloud(sessionRow) ||
       (!options.includeManagedBots && this.isManagedBotRow(sessionRow))
     ) {
       throw new AppError({
@@ -471,15 +528,25 @@ export class SpaceSessionService {
       });
     }
 
-    const existingEvents = this.db
+    if (sessionRow.activeHostKind || sessionRow.targetInstanceId) {
+      throw new AppError({
+        code: 'SWITCH_INVALID_STATE', status: 409, message: 'Append through the session owner runtime',
+      });
+    }
+    if (this.isTransferFenced(spaceId, sessionId)) {
+      throw new AppError({ code: 'SWITCH_INVALID_STATE', status: 409, message: 'Session is being transferred' });
+    }
+    const latest = this.db
       .select({ seq: spaceSessionEvents.seq })
       .from(spaceSessionEvents)
       .where(eq(spaceSessionEvents.sessionId, sessionId))
-      .orderBy(asc(spaceSessionEvents.seq))
-      .all();
-    const nextSeq = existingEvents.length === 0 ? 0 : existingEvents[existingEvents.length - 1]!.seq + 1;
+      .orderBy(desc(spaceSessionEvents.seq))
+      .limit(1)
+      .get();
+    const nextSeq = (latest?.seq ?? -1) + 1;
 
     const now = Date.now();
+    const links = eventLinks({ ...input, seq: nextSeq });
     const id = newId('evt');
     this.db
       .insert(spaceSessionEvents)
@@ -489,7 +556,8 @@ export class SpaceSessionService {
         seq: nextSeq,
         type: input.type,
         dataJson: JSON.stringify(input.data ?? {}),
-        surfaceOpJson: input.surfaceOp !== undefined ? JSON.stringify(input.surfaceOp) : null,
+        surfaceOpJson: links.surfaceOp !== undefined ? JSON.stringify(links.surfaceOp) : null,
+        sourceEventSeqsJson: links.sourceEventSeqs ? JSON.stringify(links.sourceEventSeqs) : null,
         ignorable: input.ignorable ?? false,
         createdAtMs: now,
       })
@@ -501,7 +569,7 @@ export class SpaceSessionService {
       seq: nextSeq,
       type: input.type,
       data: input.data ?? {},
-      ...(input.surfaceOp !== undefined ? { surfaceOp: input.surfaceOp } : {}),
+      ...links,
       ignorable: input.ignorable ?? false,
       createdAtMs: now,
     };
@@ -525,6 +593,16 @@ export class SpaceSessionService {
     afterSeq?: number,
     options: { includeManagedBots?: boolean } = {},
   ): SpaceSessionEventView[] {
+    return this.getHistoryPage(actorUserId, spaceId, sessionId, { afterSeq }, options).events;
+  }
+
+  getHistoryPage(
+    actorUserId: string,
+    spaceId: string,
+    sessionId: string,
+    request: HistoryWindow,
+    options: { includeManagedBots?: boolean } = {},
+  ): HistoryPage {
     this.identity.resolveExecutionContext(actorUserId, spaceId);
     const sessionRow = this.db
       .select()
@@ -534,7 +612,7 @@ export class SpaceSessionService {
 
     if (
       !sessionRow ||
-      sessionRow.visibilityState === 'staging' ||
+      !visibleInCloud(sessionRow) ||
       (!options.includeManagedBots && this.isManagedBotRow(sessionRow))
     ) {
       throw new AppError({
@@ -544,38 +622,7 @@ export class SpaceSessionService {
       });
     }
 
-    const rows =
-      afterSeq !== undefined
-        ? this.db
-            .select()
-            .from(spaceSessionEvents)
-            .where(
-              and(
-                eq(spaceSessionEvents.sessionId, sessionId),
-                gt(spaceSessionEvents.seq, afterSeq),
-              ),
-            )
-            .orderBy(asc(spaceSessionEvents.seq))
-            .all()
-        : this.db
-            .select()
-            .from(spaceSessionEvents)
-            .where(eq(spaceSessionEvents.sessionId, sessionId))
-            .orderBy(asc(spaceSessionEvents.seq))
-            .all();
-
-    return rows
-      .filter((r) => r.type !== 'assistant/chunk')
-      .map((r) => ({
-        id: r.id,
-        sessionId: r.sessionId,
-        seq: r.seq,
-        type: r.type,
-        data: JSON.parse(r.dataJson) as unknown,
-        ...(r.surfaceOpJson ? { surfaceOp: JSON.parse(r.surfaceOpJson) as unknown } : {}),
-        ignorable: r.ignorable,
-        createdAtMs: r.createdAtMs,
-      }));
+    return readSessionHistory(this.db, sessionId, request);
   }
 
   emitMuxPayload(spaceId: string, payload: Record<string, unknown>): void {

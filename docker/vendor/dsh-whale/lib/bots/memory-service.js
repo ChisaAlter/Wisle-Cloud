@@ -56,28 +56,48 @@ import {
   formatJournalItemLine,
   journalOutboxMarker,
 } from './memory-journal.js';
+import {
+  FORGOTTEN_REL_PATH,
+  NOTES_ARCHIVE_REL_PATH,
+  NOTES_SOFT_LIMIT_CHARS,
+  diffRemovedNoteFacts,
+  extractByteLockedSections,
+  isForgottenFact,
+  readForgottenEntries,
+  recordForgottenFacts,
+  slimNotesIfNeeded,
+  unforgetFact as unforgetFactEntry,
+  verifyByteLockedIntegrity,
+} from './memory-hygiene.js';
 
 export {
   BotMemoryError,
+  FORGOTTEN_REL_PATH,
   LEGACY_MEMORY_ARCHIVE_REL_PATH,
   MEMORY_MIGRATION_REL_PATH,
   MEMORY_SOURCE_SEPARATOR,
+  NOTES_ARCHIVE_REL_PATH,
   NOTES_LOCK_REL_PATH,
+  NOTES_SOFT_LIMIT_CHARS,
   appendJournalEntry,
   collectBotIndexableFiles,
   drainPendingJournalEvents,
+  extractByteLockedSections,
   formatFactLine,
   formatJournalItemLine,
+  isForgottenFact,
   journalOutboxMarker,
   mergeLegacyMemoryIntoNotes,
   migrateLegacyMemoryToNotes,
   normalizeFactKey,
   parseMemoryLine,
+  readForgottenEntries,
   readMemoryMigrationReceipt,
   readNotesRaw,
   redactSecrets,
   sanitizeFactBody,
   sanitizeSourceLabel,
+  verifyByteLockedIntegrity,
   withNotesLock,
   writeNotesRaw,
 };
@@ -275,13 +295,28 @@ export function createMemoryService({ metaRoot, db = null, ctx = null, now = () 
 
   /**
    * Atomically write `<homeDir>/NOTES.md` and incrementally update FTS5.
-   * @param {{ botId?: string | null, homeDir: string, content: string, at?: number }} params
+   * When `recordForgotten !== false`, removed fact lines are tombstoned in `memory/forgotten.md`.
+   * @param {{ botId?: string | null, homeDir: string, content: string, at?: number, recordForgotten?: boolean, _lockHeld?: boolean }} params
    */
-  function writeNotes({ botId = null, homeDir, content, at = now() }) {
+  function writeNotes({ botId = null, homeDir, content, at = now(), recordForgotten = true, _lockHeld = false }) {
     if (typeof content !== 'string') {
       throw new BotMemoryError('invalid_argument', 'NOTES.md content must be a string');
     }
-    writeNotesRaw(homeDir, content);
+    let forgottenAdded = 0;
+    if (recordForgotten !== false) {
+      const prevText = readNotesRaw(homeDir);
+      const removed = diffRemovedNoteFacts(prevText, content);
+      if (removed.length > 0) {
+        forgottenAdded = recordForgottenFacts(homeDir, removed, { at }).addedCount;
+      }
+    }
+    if (_lockHeld) {
+      assertNotWhaleV1Path(homeDir);
+      fs.mkdirSync(homeDir, { recursive: true });
+      writeAtomicFile(path.join(homeDir, 'NOTES.md'), content, { fsync: true });
+    } else {
+      writeNotesRaw(homeDir, content);
+    }
     if (db && botId) {
       syncDocumentToFts(db, {
         scope: 'bot', scopeId: String(botId), botId: String(botId), sourceFile: 'NOTES.md', content, at,
@@ -291,22 +326,34 @@ export function createMemoryService({ metaRoot, db = null, ctx = null, now = () 
       path: path.join(homeDir, 'NOTES.md'),
       signature: sha256Hex(content),
       bytes: Buffer.byteLength(content, 'utf8'),
+      forgottenAdded,
     };
   }
 
   /**
    * Append a durable note line into `NOTES.md` and update FTS5.
-   * @param {{ botId: string, homeDir: string, text: string, date?: string | null, sourceLabel?: string | null, at?: number }} params
+   * Respects `memory/forgotten.md` unless `allowForgotten` is true.
+   * @param {{ botId: string, homeDir: string, text: string, date?: string | null, sourceLabel?: string | null, allowForgotten?: boolean, at?: number }} params
    */
-  function addFact({ botId, homeDir, text, date = null, sourceLabel = null, at = now() }) {
+  function addFact({ botId, homeDir, text, date = null, sourceLabel = null, allowForgotten = false, at = now() }) {
     const body = sanitizeFactBody(text);
     if (!body) throw new BotMemoryError('invalid_argument', 'Note text cannot be empty');
     const redacted = redactSecrets(body).text;
+    if (allowForgotten !== true && isForgottenFact(homeDir, redacted)) {
+      return {
+        added: false,
+        deduplicated: false,
+        skipped: true,
+        reason: 'forgotten',
+        path: path.join(homeDir, 'NOTES.md'),
+        text: redacted,
+      };
+    }
     const lines = splitLines(readNotesRaw(homeDir));
     const line = formatFactLine({ bullet: '- ', date: date ?? isoDate(at), body: redacted, source: sourceLabel });
     lines.push(line);
-    writeNotes({ botId, homeDir, content: joinLines(lines), at });
-    return { line };
+    writeNotes({ botId, homeDir, content: joinLines(lines), at, recordForgotten: false });
+    return { added: true, line };
   }
 
   /**
@@ -447,7 +494,7 @@ export function createMemoryService({ metaRoot, db = null, ctx = null, now = () 
     for (const raw of candidates) {
       const cleaned = redactSecrets(sanitizeFactBody(raw)).text;
       const key = normalizeFactKey(cleaned);
-      if (!key || existingKeys.has(key)) continue;
+      if (!key || existingKeys.has(key) || isForgottenFact(homeDir, cleaned)) continue;
       existingKeys.add(key);
       const line = formatFactLine({ bullet: '- ', date: dateStr, body: cleaned, source: sourceLabel });
       const res = appendDailyMemory(homeDir, line, { date: dateStr, botId });
@@ -481,11 +528,29 @@ export function createMemoryService({ metaRoot, db = null, ctx = null, now = () 
     return { groupId: String(groupId), path: res.path, bytes: res.bytes, indexed };
   }
 
+  /** @param {{ homeDir: string }} params */
+  function readForgotten({ homeDir }) {
+    return readForgottenEntries(homeDir);
+  }
+
+  /** @param {{ homeDir: string, match: string }} params */
+  function unforgetFact({ homeDir, match }) {
+    return unforgetFactEntry(homeDir, match);
+  }
+
+  /** @param {{ botId?: string | null, homeDir: string, softLimitChars?: number, at?: number }} params */
+  function slimNotes({ botId = null, homeDir, softLimitChars = NOTES_SOFT_LIMIT_CHARS, at = now() }) {
+    return slimNotesIfNeeded({ botId, homeDir, softLimitChars, at, writeNotesFn: writeNotes });
+  }
+
   return {
     readNotes,
     writeNotes,
     addFact,
     editFact,
+    readForgotten,
+    unforgetFact,
+    slimNotes,
     migrateLegacyMemory,
     recordCompaction,
     getCompactionReadObligation,

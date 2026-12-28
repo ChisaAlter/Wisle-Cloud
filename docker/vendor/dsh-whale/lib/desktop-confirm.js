@@ -22,7 +22,9 @@ import {
   controlConfig,
   createCloudConfirmationProvider,
   createDesktopConfirmationProvider,
+  createHarnessApprovalConfirmationProvider,
   getConfirmationProvider,
+  installHarnessApprovalConfirmationProvider,
   normalizeConfirmationRequest,
   raceWithAbort,
   setConfirmationProvider,
@@ -45,10 +47,24 @@ export {
   controlConfig,
   createCloudConfirmationProvider,
   createDesktopConfirmationProvider,
+  createHarnessApprovalConfirmationProvider,
   getConfirmationProvider,
+  installHarnessApprovalConfirmationProvider,
   setConfirmationProvider,
   withConfirmationProvider,
 };
+
+/** @param {any} request */
+function buildProviderConfirmRequest(request) {
+  const normalized = normalizeConfirmationRequest(request);
+  return {
+    ...normalized,
+    ...(request?.allowAlways === true ? { allowAlways: true } : {}),
+    ...(typeof request?.grantMode === 'string' && request.grantMode ? { grantMode: request.grantMode } : {}),
+    ...(typeof request?.cwd === 'string' && request.cwd ? { cwd: request.cwd } : {}),
+    ...(Array.isArray(request?.fields) ? { fields: request.fields } : {}),
+  };
+}
 
 /**
  * Ask the active confirmation provider to authorize a model-initiated action.
@@ -67,9 +83,8 @@ export async function confirmModelAction(request, signal, exec) {
   const origin = classifyCallOrigin(exec);
   const unattended = origin.kind === 'pulse' || isUnattendedPulseTurn(exec);
   const provider = getConfirmationProvider();
-  const normalized = normalizeConfirmationRequest(request);
   const decision = await raceWithAbort(
-    provider.confirm(normalized, {
+    provider.confirm(buildProviderConfirmRequest(request), {
       signal: effectiveSignal,
       exec,
       origin,

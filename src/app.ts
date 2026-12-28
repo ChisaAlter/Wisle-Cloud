@@ -1,3 +1,4 @@
+import { cloudFeatures } from './modules/runtime/capabilities.js';
 import { existsSync } from 'node:fs';
 import type { Server as HttpServer, IncomingMessage } from 'node:http';
 import { dirname, join } from 'node:path';
@@ -475,9 +476,18 @@ export function createWisleCloudApp(options: CreateAppOptions = {}): WisleCloudA
   });
 
   let stopWakeLoop: (() => void) | null = null;
+  let creditExpiryTimer: NodeJS.Timeout | null = null;
   let authGcTimer: NodeJS.Timeout | null = null;
   if (dbHandle.dialect === 'sqlite') {
     stopWakeLoop = botWakeScheduler.startBackgroundLoop(config.wakeSchedulerIntervalMs);
+    creditExpiryTimer = setInterval(() => {
+      try {
+        credits.sweepExpiredHolds(options.now?.() ?? Date.now());
+      } catch (error) {
+        console.error('Credit hold expiry sweep failed', error);
+      }
+    }, 30_000);
+    creditExpiryTimer.unref();
     if (config.authGcIntervalMs > 0) {
       authGcTimer = setInterval(() => {
         try {
@@ -485,7 +495,6 @@ export function createWisleCloudApp(options: CreateAppOptions = {}): WisleCloudA
           auth.pruneExpiredRecords(nowMs);
           identity.pruneExpiredInvitations(nowMs);
           dataPlaneTokens.pruneExpiredJtis(nowMs);
-          credits.sweepExpiredHolds(nowMs);
         } catch {
           // Isolate periodic GC errors so background timer never crashes the process
         }
@@ -562,16 +571,7 @@ export function createWisleCloudApp(options: CreateAppOptions = {}): WisleCloudA
 
   const v1 = new Hono<AppEnv>();
   v1.get('/capabilities', (c) => {
-    const supportedFeatures = [
-      'stagedRead',
-      'readOpen',
-      'bots',
-      'worktrees',
-      'coldSnapshotExport',
-      'creditHold',
-      'scopedDataPlaneToken',
-      'tenantIsolation',
-    ] as const;
+    const features = cloudFeatures();
     return okJson(c, {
       protocolVersion: '2.0',
       serverId: config.serverId,
@@ -579,17 +579,9 @@ export function createWisleCloudApp(options: CreateAppOptions = {}): WisleCloudA
       minClientVersion: config.minClientVersion,
       isolationClass:
         config.defaultExecutionMode === 'cloud_sandbox' ? 'docker' : 'process',
-      features: {
-        stagedRead: true,
-        readOpen: true,
-        bots: true,
-        worktrees: true,
-        coldSnapshotExport: true,
-        creditHold: true,
-        scopedDataPlaneToken: true,
-        tenantIsolation: true,
-      },
-      supportedFeatures,
+      features,
+      supportedFeatures: Object.entries(features).filter(([, on]) => on).map(([key]) => key),
+      sessionReadMode: 'legacyFollow',
       defaultModels: config.defaultModels,
     });
   });
@@ -689,6 +681,7 @@ export function createWisleCloudApp(options: CreateAppOptions = {}): WisleCloudA
   v1.route(
     '/spaces',
     createRuntimeRoutes({
+      switchService: switches,
       runtimeService: runtime,
       handoffService: handoff,
       confirmationService: confirmation,
@@ -919,6 +912,7 @@ export function createWisleCloudApp(options: CreateAppOptions = {}): WisleCloudA
         stopWakeLoop();
         stopWakeLoop = null;
       }
+      if (creditExpiryTimer) clearInterval(creditExpiryTimer);
       if (authGcTimer) {
         clearInterval(authGcTimer);
         authGcTimer = null;

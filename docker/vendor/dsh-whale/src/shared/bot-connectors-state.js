@@ -69,7 +69,7 @@ export function shouldClearRevealedSecret(current, event) {
 
 /**
  * Reconcile `Promise.allSettled([connectors.list, connectors.webhooks.list])`
- * into explicit data, routes, webhooks, scoped error states, and error toasts.
+ * into explicit data, routes, webhooks, and scoped errors. Each section owns its retry action.
  *
  * @param {PromiseSettledResult<any>} connRes
  * @param {PromiseSettledResult<any>} hookRes
@@ -81,7 +81,6 @@ export function shouldClearRevealedSecret(current, event) {
  *   webhooks: Array<Record<string, any>> | null,
  *   loadError: string | null,
  *   webhooksError: string | null,
- *   toastMessages: string[],
  * }}
  */
 export function reconcileConnectorsLoad(connRes, hookRes, botId) {
@@ -96,8 +95,6 @@ export function reconcileConnectorsLoad(connRes, hookRes, botId) {
   let loadError = null;
   /** @type {string | null} */
   let webhooksError = null;
-  /** @type {string[]} */
-  const toastMessages = [];
 
   if (connRes.status === 'fulfilled') {
     if (connRes.value && typeof connRes.value === 'object') {
@@ -124,11 +121,9 @@ export function reconcileConnectorsLoad(connRes, hookRes, botId) {
       }
     } else {
       loadError = 'Invalid connectors response';
-      toastMessages.push(loadError);
     }
   } else {
     loadError = formatConnectorError(connRes.reason, 'Failed to load connectors');
-    toastMessages.push(loadError);
   }
 
   if (hookRes.status === 'fulfilled') {
@@ -141,9 +136,6 @@ export function reconcileConnectorsLoad(connRes, hookRes, botId) {
     }
   } else {
     webhooksError = formatConnectorError(hookRes.reason, 'Failed to load webhooks');
-    if (!toastMessages.includes(webhooksError)) {
-      toastMessages.push(webhooksError);
-    }
   }
 
   return {
@@ -153,7 +145,6 @@ export function reconcileConnectorsLoad(connRes, hookRes, botId) {
     webhooks,
     loadError,
     webhooksError,
-    toastMessages,
   };
 }
 

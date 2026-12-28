@@ -1,5 +1,9 @@
+import type { ExecutionSwitchService } from '../switches/service.js';
+import { browseStopped } from './offline-reader.js';
+import { cloudFeatures, probeCatalog } from './capabilities.js';
 import { createHash } from 'node:crypto';
-import { and, desc, eq } from 'drizzle-orm';
+import { and, asc, desc, eq, inArray } from 'drizzle-orm';
+import { projectModel } from '../../../docker/wisle-sandbox-plugin/session-projection.mjs';
 import { Hono, type Context, type MiddlewareHandler } from 'hono';
 import { z } from 'zod';
 import type { WisleCloudConfig } from '../../config.js';
@@ -67,6 +71,7 @@ const AppendEventSchema = z.object({
   type: z.string().min(1),
   data: z.unknown(),
   surfaceOp: z.unknown().optional(),
+  sourceEventSeqs: z.array(z.number().int().nonnegative()).min(1).optional(),
   ignorable: z.boolean().optional(),
 });
 
@@ -155,6 +160,7 @@ const ExportSessionBundleSchema = z.object({
 });
 
 const ExportActiveSessionSchema = ExportSessionBundleSchema.extend({
+  switchOperationId: z.string().min(1).max(128).optional(),
   upToSeq: z.number().int().min(0).optional(),
   freezeOperationId: z.string().min(1).max(128).optional(),
   includeWorkspace: z.boolean().optional(),
@@ -372,6 +378,7 @@ function assertWriteAccessToSpace(
 }
 
 export function createRuntimeRoutes(deps: {
+  switchService?: ExecutionSwitchService;
   runtimeService: SpaceRuntimeService;
   handoffService: HandoffService;
   confirmationService: ConfirmationService;
@@ -451,6 +458,17 @@ export function createRuntimeRoutes(deps: {
     return okJson(c, descriptor);
   });
 
+  router.get('/:spaceId/runtime/offline', async (c) => {
+    const spaceId = c.req.param('spaceId');
+    const sessionId = z.string().min(1).max(128).optional().parse(c.req.query('sessionId'));
+    const context = deps.identityService?.resolveExecutionContext(c.get('auth').actorUserId, spaceId, {
+      expectedTenantId: c.req.header('x-wisle-tenant-id')?.trim() || undefined,
+    });
+    if (!context) throw new AppError({ code: 'RUNTIME_UNAVAILABLE', status: 503, message: 'Directory unavailable' });
+    c.header('Cache-Control', 'no-store');
+    return okJson(c, await browseStopped(deps, context, spaceId, sessionId));
+  });
+
   // OpenCode-style runtime readiness probe (Cloud v2)
   router.get('/:spaceId/runtime/probe', async (c) => {
     const auth = c.get('auth');
@@ -463,12 +481,14 @@ export function createRuntimeRoutes(deps: {
 
     let probeState: 'ready' | 'waiting' | 'failed';
     let reasonCode: string | null = null;
-    let modelCatalogReady = false;
-    let defaultModelId: string | null =
-      deps.config?.defaultModels?.[0]
-        ? `${deps.config.defaultModels[0].provider}/${deps.config.defaultModels[0].model}`
-        : null;
-
+    const catalog = descriptor.state === 'running' && descriptor.upstreamBaseUrl
+      ? await probeCatalog(`${descriptor.upstreamBaseUrl.replace(/\/+$/, '')}/api/models/catalog`, {
+          [SANDBOX_SPACE_ID_HEADER]: spaceId,
+          ...(deps.config
+            ? { [SANDBOX_INTERNAL_TOKEN_HEADER]: deriveSandboxInternalToken(deps.config, spaceId) }
+            : {}),
+        }, deps.fetchImpl ?? fetch)
+      : null;
     if (descriptor.state === 'error') {
       probeState = 'failed';
       reasonCode = 'RUNTIME_ERROR';
@@ -476,50 +496,8 @@ export function createRuntimeRoutes(deps: {
       probeState = 'waiting';
       reasonCode = 'RUNTIME_NOT_RUNNING';
     } else {
-      modelCatalogReady = (deps.config?.defaultModels?.length ?? 0) > 0;
-      if (descriptor.upstreamBaseUrl) {
-        const fetchImpl = deps.fetchImpl ?? fetch;
-        const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), 2_000);
-        try {
-          const catalogUrl = `${descriptor.upstreamBaseUrl.replace(/\/+$/, '')}/api/models/catalog`;
-          const res = await fetchImpl(catalogUrl, {
-            method: 'GET',
-            headers: {
-              [SANDBOX_SPACE_ID_HEADER]: spaceId,
-              ...(deps.config
-                ? { [SANDBOX_INTERNAL_TOKEN_HEADER]: deriveSandboxInternalToken(deps.config, spaceId) }
-                : {}),
-            },
-            signal: controller.signal,
-          });
-          if (res.ok) {
-            const payload = (await res.json().catch(() => null)) as Record<string, unknown> | null;
-            const models =
-              (Array.isArray(payload?.models) ? payload.models : null) ??
-              (Array.isArray((payload?.data as Record<string, unknown> | undefined)?.models)
-                ? ((payload?.data as Record<string, unknown>).models as unknown[])
-                : null);
-            if (models && models.length > 0) {
-              modelCatalogReady = true;
-              const first = models[0] as Record<string, unknown> | undefined;
-              if (typeof first?.id === 'string' && first.id) {
-                defaultModelId = first.id;
-              } else if (typeof first?.provider === 'string' && typeof first?.model === 'string') {
-                defaultModelId = `${first.provider}/${first.model}`;
-              }
-            }
-          }
-        } catch {
-          // Upstream may be a mock or not expose /api/models/catalog; keep server default catalog readiness
-        } finally {
-          clearTimeout(timer);
-        }
-      }
-      probeState = modelCatalogReady ? 'ready' : 'waiting';
-      if (!modelCatalogReady) {
-        reasonCode = 'MODEL_CATALOG_NOT_READY';
-      }
+      probeState = catalog ? 'ready' : 'waiting';
+      if (!catalog) reasonCode = 'MODEL_CATALOG_NOT_READY';
     }
 
     const isolationClass =
@@ -533,18 +511,12 @@ export function createRuntimeRoutes(deps: {
       protocolVersion: '2.0',
       compatible: true,
       capabilities: {
-        sessionReadMode: 'readOpen',
-        stagedRead: true,
-        readOpen: true,
-        bots: true,
-        worktrees: true,
-        coldSnapshotExport: true,
-        creditHold: true,
-        scopedDataPlaneToken: true,
-        tenantIsolation: true,
+        ...cloudFeatures(catalog?.readOpen),
+        sessionReadMode: catalog?.readOpen ? 'readOpen' : 'legacyFollow',
       },
-      modelCatalogReady,
-      defaultModelId,
+      modelCatalogReady: Boolean(catalog),
+      defaultModelId: catalog?.defaultModelId ?? null,
+      modelIds: catalog?.modelIds ?? [],
       isolationClass,
       reasonCode,
     });
@@ -867,6 +839,19 @@ export function createRuntimeRoutes(deps: {
     };
   };
 
+  const exportForTransfer = (
+    actorUserId: string, spaceId: string, sessionId: string,
+    body: z.infer<typeof ExportActiveSessionSchema>, cold: boolean, expectedTenantId?: string,
+  ) => {
+    if (!deps.switchService || !body.switchOperationId || body.switchOperationId !== body.freezeOperationId ||
+        body.upToSeq !== undefined || body.includeWorkspace !== true) {
+      throw new AppError({ code: 'VALIDATION_ERROR', status: 400, message: 'A complete switch export is required' });
+    }
+    return deps.switchService.exportSource(actorUserId, spaceId, body.switchOperationId, sessionId, {
+      cold, expectedTenantId: expectedTenantId?.trim() || undefined,
+    });
+  };
+
   // Portable Session Bundle v1 export / export-active / import / manage & CAS attachment blobs
   const exportSessionHandler = async (
     c: Context<AppEnv, '/:spaceId/sessions/:sessionId/export'>,
@@ -887,6 +872,12 @@ export function createRuntimeRoutes(deps: {
       if (rawText.trim()) {
         body = ExportActiveSessionSchema.parse(JSON.parse(rawText));
       }
+    }
+
+    if (body.switchOperationId) {
+      const bundle = await exportForTransfer(auth.actorUserId, spaceId, sessionId, body, false,
+        c.req.header('x-wisle-tenant-id'));
+      return okJson(c, bundle);
     }
 
     // P0-1 fix: prefer exporting live turns + attachments directly from the running upstream sandbox
@@ -965,46 +956,29 @@ export function createRuntimeRoutes(deps: {
       });
     }
 
-    const latestEvents = deps.db
-      .select()
-      .from(spaceSessionEvents)
-      .where(eq(spaceSessionEvents.sessionId, sessionId))
-      .orderBy(desc(spaceSessionEvents.seq))
-      .all();
-    const appliedSeq = latestEvents[0]?.seq ?? -1;
-
-    // Resolve non-null modelSelection strictly from the session's OWN latest model/selection projection.
-    // Never fabricate a ready selection from config.defaultModels or fall back past a null latest event.
-    let modelSelection: { provider: string; model: string; reasoning?: boolean } | null = null;
-    const latestModelEvt = latestEvents.find((evt) => evt.type === 'model/selection');
-    if (latestModelEvt) {
-      try {
-        const parsed = JSON.parse(latestModelEvt.dataJson) as Record<string, unknown>;
-        const candidate =
-          (parsed.next && typeof parsed.next === 'object'
-            ? (parsed.next as Record<string, unknown>)
-            : null) ??
-          (parsed.lastUsed && typeof parsed.lastUsed === 'object'
-            ? (parsed.lastUsed as Record<string, unknown>)
-            : null) ??
-          (parsed.next === undefined && parsed.lastUsed === undefined ? parsed : null);
-        if (
-          candidate &&
-          typeof candidate.provider === 'string' &&
-          candidate.provider.trim() &&
-          typeof candidate.model === 'string' &&
-          candidate.model.trim()
-        ) {
-          modelSelection = {
-            provider: candidate.provider.trim(),
-            model: candidate.model.trim(),
-            ...(typeof candidate.reasoning === 'boolean' ? { reasoning: candidate.reasoning } : {}),
-          };
-        }
-      } catch {
-        modelSelection = null;
-      }
-    }
+    const { db } = deps;
+    const tail = db.select({ seq: spaceSessionEvents.seq }).from(spaceSessionEvents)
+      .where(eq(spaceSessionEvents.sessionId, sessionId)).orderBy(desc(spaceSessionEvents.seq)).get();
+    const appliedSeq = tail?.seq ?? -1;
+    const operation = operationId ? db.select().from(executionSwitches).where(and(
+      eq(executionSwitches.spaceId, spaceId), eq(executionSwitches.operationId, operationId),
+    )).get() : undefined;
+    const target = operation?.verifiedReceiptJson ? JSON.parse(operation.verifiedReceiptJson) : null;
+    const operationMatches = !operationId || Boolean(operation &&
+      operation.actorUserId === auth.actorUserId && operation.rootDigest === sessionRow.currentRootDigest &&
+      target?.verified === true && target.rawSessionId === sessionId && target.operationId === operationId &&
+      target.rootDigest === operation.rootDigest && target.eventCount === appliedSeq + 1 &&
+      (stagedReadRequested
+        ? operation.state === 'PREPARED' && target.staged === true && sessionRow.visibilityState === 'staging'
+        : operation.state === 'COMMITTED' && operation.activationStatus === 'activated' &&
+          sessionRow.leaseEpoch === operation.sourceEpoch + 1));
+    const selections = db.select({ type: spaceSessionEvents.type, dataJson: spaceSessionEvents.dataJson })
+      .from(spaceSessionEvents).where(and(eq(spaceSessionEvents.sessionId, sessionId),
+        inArray(spaceSessionEvents.type, ['request/header', 'model/selection'])))
+      .orderBy(asc(spaceSessionEvents.seq)).all();
+    const { next: modelSelection } = projectModel(selections.map(({ type, dataJson }) => ({
+      type, data: JSON.parse(dataJson) as unknown,
+    })));
 
     const modelCatalogReady =
       Boolean(modelSelection) || (deps.config?.defaultModels?.length ?? 0) > 0;
@@ -1019,16 +993,7 @@ export function createRuntimeRoutes(deps: {
         botStateReady = false;
       }
       const relevantSwitch = operationId
-        ? deps.db
-            .select()
-            .from(executionSwitches)
-            .where(
-              and(
-                eq(executionSwitches.operationId, operationId),
-                eq(executionSwitches.spaceId, spaceId),
-              ),
-            )
-            .get()
+        ? operation
         : deps.db
             .select()
             .from(executionSwitches)
@@ -1054,7 +1019,8 @@ export function createRuntimeRoutes(deps: {
 
     const isStaging = sessionRow.visibilityState === 'staging';
     const isRetired = sessionRow.visibilityState === 'retired';
-    const stagedReadVerified = stagedReadRequested && (isStaging || sessionRow.visibilityState === 'active');
+    const stagedReadVerified = stagedReadRequested && operationMatches &&
+      (isStaging || sessionRow.visibilityState === 'active');
 
     let ready = false;
     let state: 'ready' | 'waiting' | 'failed' = 'waiting';
@@ -1064,6 +1030,8 @@ export function createRuntimeRoutes(deps: {
       ready = false;
       state = 'failed';
       reasonCode = 'SESSION_RETIRED';
+    } else if (!operationMatches || deps.sessionService.isTransferFenced(spaceId, sessionId)) {
+      reasonCode = operationMatches ? 'SESSION_FROZEN' : 'SWITCH_TARGET_MISMATCH';
     } else if (isStaging && !stagedReadRequested) {
       ready = false;
       state = 'waiting';
@@ -1140,7 +1108,13 @@ export function createRuntimeRoutes(deps: {
     coldExportHitsByTenant.set(rateLimitTenantKey, recentHits);
 
     const rawText = await c.req.text();
-    const body = rawText.trim() ? ExportSessionBundleSchema.parse(JSON.parse(rawText)) : {};
+    const body = rawText.trim() ? ExportActiveSessionSchema.parse(JSON.parse(rawText)) : {};
+    if (body.switchOperationId) {
+      const bundle = await exportForTransfer(auth.actorUserId, spaceId, sessionId, body, true, headerTenantId);
+      return okJson(c, {
+        bundle, tenantId: rateLimitTenantKey, coldSnapshot: true, wakeAvoided: true, billedMilliCredits: 0,
+      });
+    }
 
     const exported = deps.bundleService.exportColdSessionSnapshot(
       auth.actorUserId,
