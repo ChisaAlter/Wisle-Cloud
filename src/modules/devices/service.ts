@@ -361,6 +361,7 @@ export interface DevicesServiceOptions {
 }
 
 export class DevicesService {
+  modelRelay?: import('../models/relay.js').ModelRelay;
   readonly registry: DeviceTunnelRegistry;
   readonly accountRemote: AccountRemoteService;
   private readonly now: () => number;
@@ -1763,6 +1764,11 @@ export class DevicesService {
         return;
       }
 
+      if (typeof parsed === 'object' && parsed && 'type' in parsed &&
+        typeof parsed.type === 'string' && parsed.type.startsWith('modelRelay')) {
+        this.modelRelay?.handle(authenticatedDeviceId, socket, parsed, rawByteLength);
+        return;
+      }
       const frameRes = TunnelFrameSchema.safeParse(parsed);
       if (!frameRes.success) return;
       const frame = frameRes.data;
@@ -2045,6 +2051,7 @@ export class DevicesService {
     });
 
     socket.on('close', (code) => {
+      this.modelRelay?.disconnect(socket);
       handleDisconnect(code);
     });
   }
