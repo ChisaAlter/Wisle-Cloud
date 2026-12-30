@@ -53,6 +53,22 @@ export {
 } from './pg-migrations.js';
 
 const SQLITE_BOOTSTRAP_SQL = `
+CREATE TABLE IF NOT EXISTS model_sharing (
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  space_id TEXT NOT NULL REFERENCES spaces(id) ON DELETE CASCADE,
+  enabled INTEGER NOT NULL,
+  PRIMARY KEY(user_id, space_id)
+);
+CREATE TABLE IF NOT EXISTS space_models (
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  space_id TEXT NOT NULL REFERENCES spaces(id) ON DELETE CASCADE,
+  id TEXT NOT NULL,
+  version INTEGER NOT NULL,
+  metadata TEXT,
+  credential TEXT,
+  PRIMARY KEY(user_id, space_id, id),
+  UNIQUE(user_id, space_id, version)
+);
 CREATE TABLE IF NOT EXISTS users (
   id TEXT PRIMARY KEY NOT NULL,
   username TEXT NOT NULL,
