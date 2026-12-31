@@ -63,7 +63,6 @@ export class ModelRelay {
 
   constructor(
     private registry: DeviceTunnelRegistry,
-    private enabled: (user: string, space: string) => boolean,
     private limits: Pick<WisleCloudConfig, 'maxInFlightRpcsPerDevice' | 'maxGlobalInFlightRpcs'>,
     private now = Date.now,
   ) {}
@@ -109,15 +108,6 @@ export class ModelRelay {
     }
   }
 
-  disable(user: string, space: string) {
-    for (const device of this.catalogs.keys()) {
-      if (device.ownerUserId === user && device.spaceId === space) this.catalogs.delete(device);
-    }
-    for (const [id, { source }] of this.pending) {
-      if (source.ownerUserId === user && source.spaceId === space) this.finish(id, offline);
-    }
-  }
-
   private catalog(device: Device) {
     const catalog = this.catalogs.get(device);
     if (catalog && this.active(device) && this.now() - catalog.seen < 180_000) return catalog;
@@ -146,13 +136,12 @@ export class ModelRelay {
     }
     const msg = parsed.data;
     const { ownerUserId: user, spaceId } = device;
-    const allowed = this.enabled(user, spaceId);
     switch (msg.type) {
       case 'modelRelayList':
-        this.send(device, { ...msg, models: allowed ? this.list(user, spaceId) : [] });
+        this.send(device, { ...msg, models: this.list(user, spaceId) });
         return;
       case 'modelRelayRegister': {
-        if (!allowed || msg.models.some(m => m.sourceDeviceId !== deviceId ||
+        if (msg.models.some(m => m.sourceDeviceId !== deviceId ||
           m.relayKey !== `${deviceId}:${m.providerKind}:${m.modelId}`)) return;
         if (msg.models.length) this.catalogs.set(device, { seen: this.now(), models: msg.models });
         else this.catalogs.delete(device);
@@ -165,7 +154,7 @@ export class ModelRelay {
       }
       case 'modelRelayRequest': {
         const source = this.registry.getConnection(msg.targetDeviceId);
-        if (!allowed || !source || source.ownerUserId !== user || source.spaceId !== spaceId ||
+        if (!source || source.ownerUserId !== user || source.spaceId !== spaceId ||
           !this.catalog(source)?.models.some(m => m.relayKey === msg.relayKey && m.modelId === msg.modelId)) {
           return this.fail(device, msg.requestId, offline);
         }
@@ -193,7 +182,6 @@ export class ModelRelay {
       case 'modelRelayResponse': {
         const entry = this.pending.get(msg.requestId);
         if (entry?.source !== device) return;
-        if (!allowed) return this.finish(msg.requestId, offline);
         const sent = this.send(entry.caller, { ...msg, requestId: entry.requestId, done: msg.done || !!msg.error });
         if (!sent || msg.done || msg.error) this.finish(msg.requestId);
       }

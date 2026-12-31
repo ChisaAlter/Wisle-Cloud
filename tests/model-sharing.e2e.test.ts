@@ -179,10 +179,14 @@ describe('account space model sharing', () => {
         publish();
         expect(await source.list()).toHaveLength(1);
         await api('/settings', 'PUT', { enabled: false });
+        expect(await caller.list()).toHaveLength(1);
         await api('/settings', 'PUT', { enabled: true });
+        expect(await caller.list()).toHaveLength(1);
+        source.send({ type: 'modelRelayRegister', models: [] });
+        expect(await source.list()).toEqual([]);
         expect(await caller.list()).toEqual([]);
         publish();
-        await source.list();
+        expect(await source.list()).toHaveLength(1);
         const started = source.next('modelRelayRequest');
         const offline = caller.next();
         caller.send(request);
@@ -191,6 +195,57 @@ describe('account space model sharing', () => {
         expect((await offline).error).toBe('MODEL_SOURCE_OFFLINE');
       } finally {
         for (const peer of [source, caller, outsider, other]) peer.socket.close();
+      }
+    });
+  });
+
+  it('unregisters one device relay without clearing or blocking peer device relays', async () => {
+    await withTempCloudServer({}, async ({ server }) => {
+      const alice = await register(server, 'alice');
+      const space = alice.space;
+      const a = client(server, alice.token, space);
+      const sourceA = await tunnel(server, alice.token, space);
+      const sourceB = await tunnel(server, alice.token, space);
+      const caller = await tunnel(server, alice.token, space);
+      const modelFor = (deviceId: string, id: string) => ({
+        relayKey: `${deviceId}:magpie:${id}`, sourceDeviceId: deviceId,
+        providerKind: 'magpie', label: id, modelId: id, capabilities: { stream: true },
+      });
+      const modelA = modelFor(sourceA.deviceId, 'model-a');
+      const modelB = modelFor(sourceB.deviceId, 'model-b');
+      try {
+        sourceA.send({ type: 'modelRelayRegister', models: [modelA] });
+        sourceB.send({ type: 'modelRelayRegister', models: [modelB] });
+        expect(await sourceB.list()).toHaveLength(2);
+
+        sourceA.send({ type: 'modelRelayRegister', models: [] });
+        const aView = await sourceA.list() as Array<{ sourceDeviceId: string }>;
+        expect(aView.map(m => m.sourceDeviceId)).toEqual([sourceB.deviceId]);
+        const remaining = await caller.list() as Array<{ sourceDeviceId: string }>;
+        expect(remaining).toHaveLength(1);
+        expect(remaining[0]?.sourceDeviceId).toBe(sourceB.deviceId);
+
+        const offlineA = caller.next();
+        caller.send({
+          type: 'modelRelayRequest', requestId: 'to-a', targetDeviceId: sourceA.deviceId,
+          relayKey: modelA.relayKey, modelId: 'model-a', payload: { messages: [{ role: 'user', content: 'ping' }] },
+        });
+        expect(await offlineA).toMatchObject({ requestId: 'to-a', done: true, error: 'MODEL_SOURCE_OFFLINE' });
+
+        await a('/settings', 'PUT', { enabled: false });
+        const incomingB = sourceB.next('modelRelayRequest');
+        const replyB = caller.next();
+        caller.send({
+          type: 'modelRelayRequest', requestId: 'to-b', targetDeviceId: sourceB.deviceId,
+          relayKey: modelB.relayKey, modelId: 'model-b', payload: { messages: [{ role: 'user', content: 'ping' }] },
+        });
+        const forwarded = await incomingB;
+        expect(forwarded.requestId).not.toBe('to-b');
+        sourceB.send({ type: 'modelRelayResponse', requestId: forwarded.requestId, done: true, delta: { ok: true } });
+        expect(await replyB).toMatchObject({ requestId: 'to-b', done: true, delta: { ok: true } });
+        expect((await caller.list())).toHaveLength(1);
+      } finally {
+        for (const peer of [sourceA, sourceB, caller]) peer.socket.close();
       }
     });
   });
