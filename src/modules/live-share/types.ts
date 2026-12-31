@@ -244,6 +244,7 @@ export interface PeerRpcRequestOptions {
   method: string;
   params?: Record<string, unknown>;
   timeoutMs?: number;
+  signal?: AbortSignal;
 }
 
 export interface PeerBotRpcRequestOptions {

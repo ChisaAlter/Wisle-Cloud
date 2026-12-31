@@ -64,6 +64,10 @@ describe('account space model sharing', () => {
       };
       const logs = (['error', 'warn', 'info', 'log', 'debug'] as const).map(method => vi.spyOn(console, method));
       try {
+        expect((await a('/settings')).json.data).toEqual({ enabled: true });
+        expect((await b('/settings')).json.data).toEqual({ enabled: true });
+        await a('/settings', 'PUT', { enabled: false });
+        expect((await b('/settings')).json.data).toEqual({ enabled: true });
         expect((await a('/settings')).json.data).toEqual({ enabled: false });
         expect((await a('/one', 'PUT', { ...config, apiKey: key })).status).toBe(403);
         for (const call of [a, b, other]) {
@@ -188,6 +192,35 @@ describe('account space model sharing', () => {
       } finally {
         for (const peer of [source, caller, outsider, other]) peer.socket.close();
       }
+    });
+  });
+
+  it('defaults model sharing ON only when never explicitly set and respects persisted opt-out across sessions', async () => {
+    await withTempCloudServer({}, async ({ server }) => {
+      const alice = await register(server, 'carol');
+      const bob = await register(server, 'dave');
+      const a = client(server, alice.token, alice.space);
+      const secondLogin = await apiJson(server.baseUrl, '/api/v1/auth/login', {
+        method: 'POST', body: { usernameOrEmail: 'carol', password: 'password123' },
+      });
+      const a2 = client(server, String(secondLogin.json.data.accessToken), alice.space);
+      const db = server.ctx.dbHandle;
+      if (db.dialect !== 'sqlite') throw new Error('Expected SQLite');
+
+      expect((await a('/settings')).json.data).toEqual({ enabled: true });
+      const rowCountBefore = db.rawSqlite.prepare('SELECT COUNT(*) AS n FROM model_sharing WHERE user_id = ?').get(alice.user) as { n: number };
+      expect(rowCountBefore.n).toBe(0);
+
+      expect((await a('/settings', 'PUT', { enabled: false })).status).toBe(200);
+      expect((await a2('/settings')).json.data).toEqual({ enabled: false });
+      const stored = db.rawSqlite.prepare('SELECT enabled FROM model_sharing WHERE user_id = ? AND space_id = ?').get(alice.user, alice.space) as { enabled: number };
+      expect(stored.enabled).toBe(0);
+
+      expect((await a('/settings', 'PUT', { enabled: true })).status).toBe(200);
+      expect((await a2('/settings')).json.data).toEqual({ enabled: true });
+
+      expect((await client(server, bob.token, alice.space)('/settings')).status).toBe(403);
+      expect((await client(server, bob.token, bob.space)('/settings')).json.data).toEqual({ enabled: true });
     });
   });
 });
