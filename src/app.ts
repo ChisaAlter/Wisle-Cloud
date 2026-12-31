@@ -43,6 +43,8 @@ import {
 } from './modules/credentials/mcp-oauth.js';
 import { createCredentialRoutes } from './modules/credentials/routes.js';
 import { createRunnerCredentialRoutes } from './modules/credentials/runner-routes.js';
+import { createDeviceAgentRunnerRoutes } from './modules/devices/device-agent-routes.js';
+import { DeviceAgentService } from './modules/devices/device-agent-service.js';
 import {
   CredentialsService,
   type UpstreamCredentialRevoker,
@@ -159,6 +161,7 @@ export interface WisleCloudAppContext {
     adminQueries: AdminQueryService;
     federation: FederationService;
     rateLimiter: FixedWindowRateLimiter;
+    deviceAgent: DeviceAgentService;
   };
   attachWebSockets(server: HttpServer): { close(): Promise<void> };
   close(): Promise<void>;
@@ -243,6 +246,7 @@ export function createWisleCloudApp(options: CreateAppOptions = {}): WisleCloudA
     now: options.now,
   });
   devices.setLiveShare(liveShare);
+  const deviceAgent = new DeviceAgentService({ devicesService: devices, liveShare, now: options.now });
   const resolveVerifiedAccountHubSpaceId = (uid: string) =>
     identity.resolveVerifiedAccountHubSpaceId(uid);
   const accountProfileSync = new AccountProfileSyncService(serviceDb, {
@@ -658,6 +662,7 @@ export function createWisleCloudApp(options: CreateAppOptions = {}): WisleCloudA
   v1.route('/credentials', credentialsRouter);
   v1.route('/model-routes', modelRoutesRouter);
   v1.route('/runner', createRunnerCredentialRoutes(credentials, requireRunnerAuth));
+  v1.route('/runner', createDeviceAgentRunnerRoutes({ deviceAgent, requireAuth: requireRunnerAuth }));
   v1.route('/mcp-oauth', createMcpOAuthRoutes(mcpOAuth, requireAuth, config));
   v1.route('/devices', createDeviceRoutes(devices, requireAuth));
   v1.route('/linked-servers', createLinkedServersRoutes(federation, requireAuth, config));
@@ -891,6 +896,7 @@ export function createWisleCloudApp(options: CreateAppOptions = {}): WisleCloudA
       mcpOAuth,
       devices,
       liveShare,
+      deviceAgent,
       accountProfileSync,
       spaceDrive,
       accountE2eeVault,

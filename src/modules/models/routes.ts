@@ -52,8 +52,13 @@ interface Row {
 const scope = 'user_id = ? AND space_id = ?';
 
 export function sharingEnabled(db: Database.Database, userId: string, spaceId: string) {
-  return Boolean(db.prepare(`SELECT 1 FROM model_sharing JOIN space_members USING (user_id, space_id)
-    WHERE ${scope} AND enabled = 1`).get(userId, spaceId));
+  const row = db.prepare(`SELECT ms.enabled AS enabled
+    FROM space_members sm
+    LEFT JOIN model_sharing ms ON ms.user_id = sm.user_id AND ms.space_id = sm.space_id
+    WHERE sm.user_id = ? AND sm.space_id = ?`).get(userId, spaceId) as { enabled: number | null } | undefined;
+  if (!row) return false;
+  if (row.enabled === null || row.enabled === undefined) return true;
+  return Boolean(row.enabled);
 }
 
 export function createModelRoutes(
