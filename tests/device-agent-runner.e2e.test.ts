@@ -9,6 +9,7 @@ import { pathToFileURL } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 import WebSocket from 'ws';
 import { apiJson, nextWsJson, waitForWsOpen, withTempCloudServer, type TestHarness } from './helpers.js';
+import { DeviceAgentService } from '../src/modules/devices/device-agent-service.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -177,6 +178,11 @@ class SimulatedSourceDevice {
     const method = String(frame.method);
     this.rpcMethods.push(method);
     expect(frame.spaceId).toBeTruthy();
+
+    if (method === 'host.session.rename') {
+      this.sendRpcResult(rpcId, { ok: true });
+      return;
+    }
 
     if (method === 'host.session.catalog') {
       this.sendRpcResult(rpcId, {
@@ -645,5 +651,88 @@ describe('runner device-agent tools and bridge end-to-end', () => {
       });
       expect(spoofBody.status).toBe(400);
     });
+  });
+
+  it('pairs follow-up completion by turn number/start and supports bare model lookup beyond 30 models', async () => {
+    const machineId = 'mch_' + 'a'.repeat(32);
+    const device = {
+      id: 'dev_unit_1', deviceId: 'dev_unit_1', machineId, spaceId: 'sp_unit', ownerUserId: 'u_unit',
+      name: 'Unit-Win', hostname: 'Unit-Win', alias: null, platform: 'win32', arch: 'x64',
+      status: 'online_idle', online: true, cloudShareEnabled: true, revoked: false,
+    };
+    let inspectMode = 'old-turn-only';
+    let pageCalls = 0;
+    const selectedModels: any[] = [];
+
+    const pageResult = () => {
+      pageCalls += 1;
+      if (inspectMode === 'old-turn-only') {
+        // Only the previous busy turn's tail after baselineSeq (its turn/start was seq 10 before baseline 25).
+        return {
+          cursor: 40,
+          records: [
+            { type: 'event', event: { seq: 38, type: 'assistant/message', time: 1, data: { message: { content: [{ type: 'text', text: 'OLD_TURN_1_TEXT' }] } } } },
+            { type: 'event', event: { seq: 40, type: 'turn/end', time: 2, data: { turn: 1, reason: { kind: 'completed' } } } },
+          ],
+        };
+      }
+      return {
+        cursor: 45,
+        records: [
+          { type: 'event', event: { seq: 38, type: 'assistant/message', time: 1, data: { message: { content: [{ type: 'text', text: 'OLD_TURN_1_TEXT' }] } } } },
+          { type: 'event', event: { seq: 40, type: 'turn/end', time: 2, data: { turn: 1, reason: { kind: 'completed' } } } },
+          { type: 'event', event: { seq: 41, type: 'turn/start', time: 3, data: { turn: 2 } } },
+          { type: 'event', event: { seq: 42, type: 'assistant/message', time: 4, data: { message: { content: [{ type: 'text', text: 'OUR_TURN_2_TEXT' }] } } } },
+          { type: 'event', event: { seq: 43, type: 'turn/end', time: 5, data: { turn: 2, reason: { kind: 'completed' } } } },
+          { type: 'event', event: { seq: 44, type: 'turn/start', time: 6, data: { turn: 3 } } },
+        ],
+      };
+    };
+
+    const liveShareStub: any = {
+      listAggregatedWorkspaces: () => [],
+      routePeerRpc: async (req: any) => {
+        if (req.method === 'host.session.catalog') {
+          return {
+            ok: true,
+            value: {
+              models: {
+                groups: [{ id: 'prov35', name: 'P35', models: Array.from({ length: 35 }, (_, i) => ({ id: `m${i}`, name: `m${i}` })) }],
+              },
+            },
+          };
+        }
+        if (req.method === 'host.session.selectModel') {
+          selectedModels.push(req.params.request);
+          return { ok: true, value: { selected: req.params.request } };
+        }
+        if (req.method === 'host.session.page') {
+          if (Number(req.params.maxMessages) === 1) return { ok: true, value: { cursor: 25, records: [], hasMore: false } };
+          return { ok: true, value: pageResult() };
+        }
+        if (req.method === 'host.session.prompt') return { ok: true, value: { accepted: true } };
+        return { ok: false, error: { code: 'VALIDATION_ERROR', message: `unexpected ${req.method}` } };
+      },
+    };
+    const devicesStub: any = { listDevices: () => [device] };
+    const svc = new DeviceAgentService({ devicesService: devicesStub, liveShare: liveShareStub });
+    const ctx = { actorUserId: 'u_unit', spaceId: 'sp_unit' };
+
+    const d = await svc.dispatch(ctx, { deviceId: device.deviceId, sessionId: 'sess_busy', task: '追加编译任务', model: 'm34' });
+    expect(selectedModels[0]).toMatchObject({ provider: 'prov35', model: 'm34' });
+    expect(d.status).toBe('running');
+    expect(d.phase).toBe('queued');
+    expect(d.resultText).toBe('');
+
+    inspectMode = 'our-turn-done';
+    const done = await svc.status(ctx, { taskId: String(d.taskId) });
+    expect(done.status).toBe('completed');
+    expect(done.resultText).toBe('OUR_TURN_2_TEXT');
+    expect(done.resultText).not.toContain('OLD_TURN_1_TEXT');
+
+    // Conflicting deviceId + machineId selectors must not silently OR-match.
+    await expect(svc.dispatch(ctx, { deviceId: device.deviceId, machineId: 'mch_' + 'b'.repeat(32), task: 'x' }))
+      .rejects.toMatchObject({ code: 'DEVICE_NOT_FOUND' });
+    expect(pageCalls).toBeGreaterThan(0);
   });
 });

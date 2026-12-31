@@ -182,7 +182,6 @@ export class DeviceAgentService {
   private readonly liveShare: LiveShareService;
   private readonly now: () => number;
   private readonly tasks = new Map<string, TaskRecord>();
-  private readonly taskBySessionKey = new Map<string, string>();
 
   constructor(deps: DeviceAgentDeps) {
     this.devicesService = deps.devicesService;
@@ -190,37 +189,20 @@ export class DeviceAgentService {
     this.now = deps.now ?? (() => Date.now());
   }
 
-  private sessionKey(actorUserId: string, spaceId: string, deviceId: string, sessionId: string): string {
-    return `${actorUserId}:${spaceId}:${deviceId}:${sessionId}`;
-  }
-
   private pruneTasks(): void {
     const cutoff = this.now() - TASK_TTL_MS;
     for (const [taskId, record] of this.tasks.entries()) {
-      if (record.updatedAtMs < cutoff) {
-        this.tasks.delete(taskId);
-        const key = this.sessionKey(record.actorUserId, record.spaceId, record.deviceId, record.sessionId);
-        if (this.taskBySessionKey.get(key) === taskId) this.taskBySessionKey.delete(key);
-      }
+      if (record.updatedAtMs < cutoff) this.tasks.delete(taskId);
     }
     while (this.tasks.size > MAX_TASK_RECORDS) {
       const oldestKey = this.tasks.keys().next().value as string | undefined;
       if (!oldestKey) break;
-      const oldest = this.tasks.get(oldestKey);
       this.tasks.delete(oldestKey);
-      if (oldest) {
-        const key = this.sessionKey(oldest.actorUserId, oldest.spaceId, oldest.deviceId, oldest.sessionId);
-        if (this.taskBySessionKey.get(key) === oldestKey) this.taskBySessionKey.delete(key);
-      }
     }
   }
 
   private rememberTask(record: TaskRecord): void {
     this.tasks.set(record.taskId, record);
-    this.taskBySessionKey.set(
-      this.sessionKey(record.actorUserId, record.spaceId, record.deviceId, record.sessionId),
-      record.taskId,
-    );
     this.pruneTasks();
   }
 
@@ -236,7 +218,9 @@ export class DeviceAgentService {
     const devices = this.listOwnedDevices(ctx);
     return (
       devices.find(
-        (d) => (deviceId && (d.deviceId === deviceId || d.id === deviceId)) || (machineId && d.machineId === machineId),
+        (d) =>
+          (!deviceId || d.deviceId === deviceId || d.id === deviceId) &&
+          (!machineId || d.machineId === machineId),
       ) ?? null
     );
   }
@@ -265,8 +249,14 @@ export class DeviceAgentService {
     if (rawCode === 'DEVICE_TRUST_DENIED' || rawCode === 'CLOUD_SHARE_ACTOR_MISMATCH') {
       return { ok: false, code: 'DEVICE_TRUST_DENIED', status: 403, retryable: false, message: `${where}拒绝了本次远程子代理调用（${rawMessage || '权限受限'}）` };
     }
-    if (rawCode === 'EXCLUDED_LOCAL_ONLY' || rawCode === 'SENSITIVE_PATH_BLOCKED' || rawMessage.includes('workspace-authority')) {
-      return { ok: false, code: 'VALIDATION_ERROR', status: 400, retryable: false, message: `目标目录不在${where}已授权的工作区内或被本机排除规则保护` };
+    if (rawCode === 'EXCLUDED_LOCAL_ONLY') {
+      return { ok: false, code: 'EXCLUDED_LOCAL_ONLY', status: 403, retryable: false, message: `${where}上目标会话或目录已被本机排除规则设为仅本地` };
+    }
+    if (rawCode === 'SENSITIVE_PATH_BLOCKED' || rawMessage.includes('workspace-authority')) {
+      return { ok: false, code: 'VALIDATION_ERROR', status: 400, retryable: false, message: `目标目录不在${where}已授权的工作区内` };
+    }
+    if (rawCode === 'DEVICE_RPC_CANCELLED') {
+      return { ok: false, code: 'DEVICE_RPC_CANCELLED', status: 409, retryable: false, message: `${where}的子代理请求已取消` };
     }
     if (rawCode === 'SESSION_NOT_FOUND' || rawCode === 'session/not-found' || rawCode === 'gateway/not-found') {
       return { ok: false, code: 'SESSION_NOT_FOUND', status: 404, retryable: false, message: `${where}上未找到对应的子代理会话` };
@@ -299,6 +289,7 @@ export class DeviceAgentService {
     method: string,
     params: Record<string, unknown>,
     timeoutMs: number,
+    signal?: AbortSignal,
   ): Promise<PeerSuccess | PeerFailure> {
     let res: PeerRpcResult;
     try {
@@ -309,6 +300,7 @@ export class DeviceAgentService {
         method,
         params,
         timeoutMs,
+        signal,
       });
     } catch (err) {
       return this.mapPeerFailure(target, {
@@ -368,11 +360,7 @@ export class DeviceAgentService {
       rawDefault && cleanStr(rawDefault.provider) && cleanStr(rawDefault.model)
         ? { provider: cleanStr(rawDefault.provider), model: cleanStr(rawDefault.model) }
         : null;
-    return {
-      models: models.slice(0, 30),
-      modelCount: models.length,
-      defaultModel,
-    };
+    return { models, modelCount: models.length, defaultModel };
   }
 
   async listDevices(
@@ -421,7 +409,7 @@ export class DeviceAgentService {
           const catalog = await this.callPeer(ctx, target, 'host.session.catalog', {}, 8_000);
           if (catalog.ok) {
             const extracted = this.extractCatalogModels(catalog.value);
-            base.models = extracted.models;
+            base.models = extracted.models.slice(0, 30);
             base.modelCount = extracted.modelCount;
             base.defaultModel = extracted.defaultModel;
           }
@@ -505,14 +493,11 @@ export class DeviceAgentService {
     const cwd = cleanStr(input.cwd);
     const workspaceId = cleanStr(input.workspaceId);
     const followUpSessionId = localIdFromPeer(input.sessionId, target.machineId);
-    if (!followUpSessionId && !cwd && !workspaceId) {
-      // Allowed: Harness session/create falls back to the device's default scratch workspace.
-    }
-
     let sessionId = followUpSessionId;
+    let createdNewSession = false;
     if (!sessionId) {
-      const title = `device-agent: ${truncateUtf8(taskText.replace(/\s+/g, ' '), 72).text}`;
-      const createReq: Record<string, unknown> = { title };
+      createdNewSession = true;
+      const createReq: Record<string, unknown> = {};
       if (cwd) createReq.cwd = cwd;
       if (workspaceId) createReq.workspaceId = workspaceId;
       const created = await this.callPeer(ctx, target, 'host.session.create', { request: createReq }, 20_000);
@@ -535,10 +520,15 @@ export class DeviceAgentService {
       }
     }
 
-    const beforePage = await this.callPeer(ctx, target, 'host.session.page', { sessionId, maxMessages: 1 }, 10_000);
+    if (createdNewSession) {
+      const title = `device-agent: ${truncateUtf8(taskText.replace(/\s+/g, ' '), 72).text}`;
+      await this.callPeer(ctx, target, 'host.session.rename', { request: { sessionId, title } }, 8_000);
+    }
+
+    const beforePage = await this.callPeer(ctx, target, 'host.session.page', { sessionId, maxMessages: 1 }, 10_000, opts.signal);
     if (!beforePage.ok) {
       throw new AppError({
-        code: beforePage.code === 'DEVICE_RPC_FAILED' ? 'SESSION_NOT_FOUND' : beforePage.code,
+        code: beforePage.code,
         status: beforePage.status,
         retryable: beforePage.retryable,
         message: beforePage.message,
@@ -752,12 +742,12 @@ export class DeviceAgentService {
       ? Math.min(MAX_WAIT_TIMEOUT_MS, Math.max(0, Math.trunc(options.waitTimeoutMs as number)))
       : 0;
     const deadline = Date.now() + waitBudget;
-    let snapshot = await this.inspectTask(record, options.includeLogs !== false);
-    while (snapshot.status === 'running' && waitBudget > 0 && Date.now() < deadline) {
+    let snapshot = await this.inspectTask(record, options.includeLogs !== false, signal);
+    while (!signal?.aborted && snapshot.status === 'running' && waitBudget > 0 && Date.now() < deadline) {
       const remaining = deadline - Date.now();
       const continued = await delay(Math.min(2_000, remaining), signal);
       if (!continued) break;
-      snapshot = await this.inspectTask(record, options.includeLogs !== false);
+      snapshot = await this.inspectTask(record, options.includeLogs !== false, signal);
     }
     record.updatedAtMs = this.now();
     const timedOutWaiting = snapshot.status === 'running' && waitBudget > 0 && Date.now() >= deadline;
@@ -770,7 +760,7 @@ export class DeviceAgentService {
     };
   }
 
-  private async inspectTask(record: TaskRecord, includeLogs: boolean): Promise<Record<string, unknown>> {
+  private async inspectTask(record: TaskRecord, includeLogs: boolean, signal?: AbortSignal): Promise<Record<string, unknown>> {
     const target: ResolvedTarget = {
       deviceId: record.deviceId,
       machineId: record.machineId,
@@ -802,6 +792,7 @@ export class DeviceAgentService {
       'host.session.page',
       { sessionId: record.sessionId, maxMessages: DEFAULT_PAGE_LIMIT },
       10_000,
+      signal,
     );
     if (!page.ok) {
       const transientOffline = page.code === 'DEVICE_OFFLINE' || page.code === 'CLOUD_SHARE_DISABLED';
@@ -831,18 +822,34 @@ export class DeviceAgentService {
     events.sort((a, b) => a.seq - b.seq);
     const fresh = events.filter((e) => e.seq > record.baselineSeq);
 
-    let lastTurnStartSeq = -1;
-    let lastEnd: { seq: number; data: Record<string, unknown> } | null = null;
+    // Pair our turn by its own turn/start after baselineSeq and matching turn/end (by turn number),
+    // so a prior busy turn's turn/end or a later turn cannot mis-settle this task.
+    let ourTurnStart: { seq: number; data: Record<string, unknown> } | null = null;
+    for (const ev of fresh) {
+      if (ev.type === 'turn/start') { ourTurnStart = ev; break; }
+    }
+    let ourTurnEnd: { seq: number; data: Record<string, unknown> } | null = null;
+    if (ourTurnStart) {
+      const startSeq = ourTurnStart.seq;
+      const turnNum = ourTurnStart.data.turn;
+      for (const ev of fresh) {
+        if (ev.seq <= startSeq) continue;
+        if (ev.type !== 'turn/end') continue;
+        if (typeof turnNum === 'number' && typeof ev.data.turn === 'number' && ev.data.turn !== turnNum) continue;
+        ourTurnEnd = ev;
+        break;
+      }
+    }
+    const turnWindow = ourTurnStart
+      ? fresh.filter((e) => e.seq > ourTurnStart.seq && (!ourTurnEnd || e.seq <= ourTurnEnd.seq))
+      : [];
+
     let lastAssistantRaw = '';
     let lastEventTimeMs = 0;
     const logs: string[] = [];
-    for (const ev of fresh) {
+    for (const ev of turnWindow) {
       if (ev.time) lastEventTimeMs = Math.max(lastEventTimeMs, ev.time);
-      if (ev.type === 'turn/start') {
-        lastTurnStartSeq = ev.seq;
-      } else if (ev.type === 'turn/end') {
-        lastEnd = { seq: ev.seq, data: ev.data };
-      } else if (ev.type === 'assistant/message') {
+      if (ev.type === 'assistant/message') {
         const msg = isRecord(ev.data.message) ? ev.data.message : ev.data;
         const text = extractMessageContentText(msg.content);
         if (text) lastAssistantRaw = text;
@@ -856,8 +863,8 @@ export class DeviceAgentService {
       }
     }
 
-    const settled = Boolean(lastEnd && lastEnd.seq > Math.max(record.baselineSeq, lastTurnStartSeq));
-    const reason = lastEnd && isRecord(lastEnd.data.reason) ? lastEnd.data.reason : {};
+    const settled = Boolean(ourTurnEnd);
+    const reason = ourTurnEnd && isRecord(ourTurnEnd.data.reason) ? ourTurnEnd.data.reason : {};
     const reasonKind = cleanStr(reason.kind).toLowerCase();
     const cappedAssistant = truncateUtf8(lastAssistantRaw, MAX_ASSISTANT_TEXT_BYTES);
     const cappedLogs = logs.slice(-MAX_LOG_ENTRIES);
@@ -898,7 +905,7 @@ export class DeviceAgentService {
       ...base,
       ok,
       status,
-      phase: status === 'running' ? (lastTurnStartSeq >= 0 || lastAssistantRaw || cappedLogs.length > 0 ? 'running' : 'queued') : status,
+      phase: status === 'running' ? (ourTurnStart ? 'running' : 'queued') : status,
       code,
       message,
       summary: summaryText,
