@@ -87,7 +87,6 @@ export function createModelRoutes(
     db.prepare(`INSERT INTO model_sharing VALUES (?, ?, ?)
       ON CONFLICT(user_id, space_id) DO UPDATE SET enabled = excluded.enabled`)
       .run(actorUserId, activeSpaceId, Number(enabled));
-    if (!enabled) relay.disable(actorUserId, activeSpaceId);
     return okJson(c, { enabled });
   });
   function check(userId: string, spaceId: string) {

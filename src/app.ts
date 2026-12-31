@@ -49,7 +49,7 @@ import {
   type UpstreamOAuthRefresher,
 } from './modules/credentials/service.js';
 import type { DeviceTunnelRegistryOptions } from './modules/devices/registry.js';
-import { createModelRoutes, sharingEnabled } from './modules/models/routes.js';
+import { createModelRoutes } from './modules/models/routes.js';
 import { ModelRelay } from './modules/models/relay.js';
 import { createDeviceRoutes } from './modules/devices/routes.js';
 import { DevicesService } from './modules/devices/service.js';
@@ -634,7 +634,7 @@ export function createWisleCloudApp(options: CreateAppOptions = {}): WisleCloudA
   );
   if (dbHandle.dialect === 'sqlite') {
     const db = dbHandle.rawSqlite;
-    devices.modelRelay = new ModelRelay(devices.registry, (user, space) => sharingEnabled(db, user, space), config, options.now);
+    devices.modelRelay = new ModelRelay(devices.registry, config, options.now);
     v1.route('/spaces', createModelRoutes(db, config.credentialsMasterKey, identity, requireAuth, devices.modelRelay));
   }
   v1.route('/spaces', createIdentityRoutes(identity, requireAuth, subscription));
