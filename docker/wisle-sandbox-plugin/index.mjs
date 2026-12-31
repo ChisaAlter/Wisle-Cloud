@@ -3801,21 +3801,24 @@ export async function apply(ctx, applyOptions = {}) {
 
   installSessionGuard(ctx, dshHome);
   const prepareStop = trackPromptPublication(ctx);
-  const [credMod, toolsMod, secretMod] = await Promise.all([
+  const [credMod, toolsMod, agentToolsMod, secretMod] = await Promise.all([
     import(readVendorModule(vendorDir, 'dsh-cloud/lib/cloud-credential-decorator.js')),
     import(readVendorModule(vendorDir, 'dsh-cloud/lib/remote-device-tools.js')),
+    import(readVendorModule(vendorDir, 'dsh-cloud/lib/device-agent-tools.js')),
     import(readVendorModule(vendorDir, 'dsh-shared/lib/internal-secret.mjs')),
   ]);
 
-  let resolvedDefineTool = null;
-  try {
-    const req = createRequire(import.meta.url);
-    const dshToolsMod = req('@deepseek-ai/dsh-tools');
-    if (typeof dshToolsMod?.defineTool === 'function') {
-      resolvedDefineTool = dshToolsMod.defineTool;
+  let resolvedDefineTool = typeof applyOptions?.defineTool === 'function' ? applyOptions.defineTool : null;
+  if (!resolvedDefineTool) {
+    try {
+      const req = createRequire(import.meta.url);
+      const dshToolsMod = req('@deepseek-ai/dsh-tools');
+      if (typeof dshToolsMod?.defineTool === 'function') {
+        resolvedDefineTool = dshToolsMod.defineTool;
+      }
+    } catch {
+      // Fallback to remote-device-tools resolver
     }
-  } catch {
-    // Fallback to remote-device-tools resolver
   }
 
   let ResolvedLlmError = null;
@@ -3851,6 +3854,7 @@ export async function apply(ctx, applyOptions = {}) {
 
   let credHandle = null;
   let toolsHandle = null;
+  let agentToolsHandle = null;
 
   const ownerPeer = ctx.connection.createPeer({ principal: { kind: 'owner' } });
   const unregisterAuth = ctx.connection.authentication.register({
@@ -4002,8 +4006,10 @@ export async function apply(ctx, applyOptions = {}) {
 
       credHandle?.dispose?.();
       toolsHandle?.dispose?.();
+      agentToolsHandle?.dispose?.();
       credHandle = null;
       toolsHandle = null;
+      agentToolsHandle = null;
 
       secretMod.storeInternalSecrets([
         ['DSH_DESKTOP_INSTALL_TOKEN', controlToken],
@@ -4028,24 +4034,38 @@ export async function apply(ctx, applyOptions = {}) {
         ...(onMiss ? { onMiss } : {}),
       });
 
+      const sharedToolEnv = {
+        ...process.env,
+        WISLE_RUNNER_ISOLATED: '1',
+        WISLE_CLOUD_CONTROL_URL: controlUrl,
+        WISLE_SPACE_ID: targetSpaceId,
+        DSH_HARNESS_ROOT: process.env.DSH_HARNESS_ROOT || '/opt/wisle/harness',
+        NODE_PATH: process.env.NODE_PATH || '/opt/wisle/harness/node_modules',
+      };
       toolsHandle = toolsMod.registerRemoteDeviceTools(ctx, {
         token: controlToken,
-        env: {
-          ...process.env,
-          WISLE_RUNNER_ISOLATED: '1',
-          WISLE_CLOUD_CONTROL_URL: controlUrl,
-          WISLE_SPACE_ID: targetSpaceId,
-          DSH_HARNESS_ROOT: process.env.DSH_HARNESS_ROOT || '/opt/wisle/harness',
-          NODE_PATH: process.env.NODE_PATH || '/opt/wisle/harness/node_modules',
-        },
+        env: sharedToolEnv,
+        ...(resolvedDefineTool ? { defineTool: resolvedDefineTool } : {}),
+      });
+      agentToolsHandle = agentToolsMod.registerDeviceAgentTools(ctx, {
+        token: controlToken,
+        env: sharedToolEnv,
         ...(resolvedDefineTool ? { defineTool: resolvedDefineTool } : {}),
       });
 
-      const toolsReady = await Promise.race([
-        toolsHandle.ready.catch(() => false),
-        new Promise((resolveTimeout) => {
-          setTimeout(() => resolveTimeout(false), 5000).unref();
-        }),
+      const [toolsReady, agentToolsReady] = await Promise.all([
+        Promise.race([
+          toolsHandle.ready.catch(() => false),
+          new Promise((resolveTimeout) => {
+            setTimeout(() => resolveTimeout(false), 5000).unref();
+          }),
+        ]),
+        Promise.race([
+          agentToolsHandle.ready.catch(() => false),
+          new Promise((resolveTimeout) => {
+            setTimeout(() => resolveTimeout(false), 5000).unref();
+          }),
+        ]),
       ]);
       const liveToolNames = readLiveWisleToolNames();
 
@@ -4053,7 +4073,7 @@ export async function apply(ctx, applyOptions = {}) {
       bootstrapState.controlUrl = controlUrl;
       bootstrapState.spaceId = targetSpaceId;
       bootstrapState.credActive = Boolean(credHandle?.active);
-      bootstrapState.toolsActive = Boolean(toolsReady && toolsHandle?.active);
+      bootstrapState.toolsActive = Boolean(toolsReady && toolsHandle?.active && agentToolsReady && agentToolsHandle?.active);
       bootstrapState.toolNames = liveToolNames;
 
       sendJson(res, 200, {
@@ -4408,8 +4428,10 @@ export async function apply(ctx, applyOptions = {}) {
     cancelReady?.();
     credHandle?.dispose?.();
     toolsHandle?.dispose?.();
+    agentToolsHandle?.dispose?.();
     credHandle = null;
     toolsHandle = null;
+    agentToolsHandle = null;
     secretMod.storeInternalSecrets([]);
     await Promise.allSettled([
       Promise.resolve(unregisterWorkspaceList()),
