@@ -1,0 +1,100 @@
+{
+  "revision": 1,
+  "required": {
+    "settings": [
+      "models/catalog"
+    ],
+    "session": [
+      "session/list",
+      "session/create",
+      "session/follow",
+      "session/control",
+      "session/events",
+      "session/prompt",
+      "session/cancel",
+      "session/rename",
+      "session/attachment",
+      "session/selectModel",
+      "session/page"
+    ],
+    "workspace": [
+      "workspace/follow",
+      "workspace/create"
+    ]
+  },
+  "optional": {
+    "session/ensureBlank": {
+      "feature": "ensureBlank",
+      "fallback": "session/create"
+    },
+    "session/readOpen": {
+      "feature": "readOpen",
+      "fallback": "session/follow"
+    },
+    "session/readPage": {
+      "feature": "readOpen",
+      "fallback": "session/page"
+    }
+  },
+  "wire": {
+    "models/catalog": [
+      "4406486cff220adc27ee442b"
+    ],
+    "session/list": [
+      "8d8dcc55be7b70d8ddd8ff09"
+    ],
+    "session/create": [
+      "9ec2fd4dbb7aa3296856422c",
+      "e1f0e831feca323352b1fe65"
+    ],
+    "session/follow": [
+      "4add7291c7bb5ecec98b23ea",
+      "9106e1e6eb7701bbf7ff644f"
+    ],
+    "session/control": [
+      "64eaa61704d576f69d2051fd"
+    ],
+    "session/events": [
+      "5423392a8f283de2264f251f",
+      "d6c8157fd4c1b49e707583cf"
+    ],
+    "session/prompt": [
+      "604765e65cbc822e20c66f94",
+      "0c03c456860ce558745cb3fb"
+    ],
+    "session/cancel": [
+      "0546d20fa074e5ffe35c5065"
+    ],
+    "session/rename": [
+      "7871d9a3d516aceacf6babd6"
+    ],
+    "session/attachment": [
+      "9d573361d1e4002680e42822"
+    ],
+    "session/selectModel": [
+      "433d90d0f414d5031630f4d0",
+      "ab91fddf09a635ab449205e0"
+    ],
+    "session/page": [
+      "5423392a8f283de2264f251f",
+      "d6c8157fd4c1b49e707583cf"
+    ],
+    "session/ensureBlank": [
+      "4474db49815c5d813744d7f4"
+    ],
+    "session/readOpen": [
+      "40a4f83b7553b12219a14ecc"
+    ],
+    "session/readPage": [
+      "a4c5672fd3850bed861a72e3"
+    ],
+    "workspace/follow": [
+      "feea3f68a47c788a1be26054",
+      "a105feb1a0e5db672e954ce6"
+    ],
+    "workspace/create": [
+      "988d336f11fbecbff01d6c32",
+      "65ec87f7eb674e4f2500a30d"
+    ]
+  }
+}
