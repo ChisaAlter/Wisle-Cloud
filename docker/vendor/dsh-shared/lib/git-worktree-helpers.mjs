@@ -208,11 +208,23 @@ export async function gitRepositoryRoot(runGit, dir) {
 }
 
 /** @param {ReturnType<typeof createHardenedGitRunner>} runGit @param {string} dir */
-export async function gitMainRepositoryRoot(runGit, dir) {
+export async function listGitWorktreePaths(runGit, dir) {
   const res = await runGit(dir, ['worktree', 'list', '--porcelain'], { allowFailure: true });
-  if (!res.ok) return null;
-  const first = String(res.stdout || '').split(/\r?\n/).find((/** @type {string} */ line) => line.startsWith('worktree '));
-  return first ? stripSafeLocalExtendedPrefix(resolve(first.slice('worktree '.length).trim())) : null;
+  if (!res.ok) return [];
+  /** @type {string[]} */
+  const paths = [];
+  for (const line of String(res.stdout || '').split(/\r?\n/)) {
+    if (!line.startsWith('worktree ')) continue;
+    const raw = line.slice('worktree '.length).trim();
+    if (raw) paths.push(stripSafeLocalExtendedPrefix(resolve(raw)));
+  }
+  return paths;
+}
+
+/** @param {ReturnType<typeof createHardenedGitRunner>} runGit @param {string} dir */
+export async function gitMainRepositoryRoot(runGit, dir) {
+  const paths = await listGitWorktreePaths(runGit, dir);
+  return paths[0] ?? null;
 }
 
 /** @param {string} numstatOut @param {string} nameStatusOut */

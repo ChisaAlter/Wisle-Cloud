@@ -15,6 +15,14 @@ import {
 } from '../src/shared/outbound-http.js';
 import { apiJson, withTempCloudServer } from './helpers.js';
 
+// A random UUID can legitimately contain the digits 400 or 500. Check its
+// exact format independently, then inspect every other field for leaked data.
+function publicErrorFields(response: Awaited<ReturnType<typeof apiJson>>['json']) {
+  const { requestId, ...fields } = response.error;
+  expect(requestId).toMatch(/^req_[0-9a-f]{12}4[0-9a-f]{3}[89ab][0-9a-f]{15}$/);
+  return JSON.stringify({ ...response, error: fields });
+}
+
 async function startLocalHttpServer(
   handler: (req: IncomingMessage, res: ServerResponse) => void,
 ): Promise<{ baseUrl: string; port: number; close(): Promise<void> }> {
@@ -576,7 +584,7 @@ describe('Unified Secure Outbound HTTP Client & SSRF / DNS Pinning Protections',
             { method: 'POST', token },
           );
           expect(mint500.status).toBe(503);
-          const raw500 = JSON.stringify(mint500.json);
+          const raw500 = publicErrorFields(mint500.json);
           expect(raw500).not.toContain('500');
           expect(raw500).not.toContain('internal_db_crash_secret');
           expect(raw500).not.toContain('postgresql://');
@@ -590,7 +598,7 @@ describe('Unified Secure Outbound HTTP Client & SSRF / DNS Pinning Protections',
           );
           expect(mint400.status).toBe(409);
           expect(mint400.json.error.code).toBe('CREDENTIAL_REAUTH_REQUIRED');
-          const raw400 = JSON.stringify(mint400.json);
+          const raw400 = publicErrorFields(mint400.json);
           expect(raw400).not.toContain('400');
           expect(raw400).not.toContain('invalid_grant');
           expect(raw400).not.toContain('internal_token_store_failure_detail');
@@ -616,7 +624,7 @@ describe('Unified Secure Outbound HTTP Client & SSRF / DNS Pinning Protections',
           );
           expect(mcpCb.status).toBe(400);
           expect(mcpCb.json.error.code).toBe('AUTH_PKCE_INVALID');
-          const rawMcp = JSON.stringify(mcpCb.json);
+          const rawMcp = publicErrorFields(mcpCb.json);
           expect(rawMcp).not.toContain('500');
           expect(rawMcp).not.toContain('internal_db_crash_secret');
           expect(rawMcp).not.toContain('postgresql://');

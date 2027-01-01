@@ -8,6 +8,7 @@ import crypto from 'node:crypto';
 import { createExecutionAdmission } from './execution-admission.js';
 import { createRemoteRecovery } from './remote-recovery.js';
 import { formatVerifyCommand, verificationDecision, verificationEvidence } from './verification.js';
+import { formatDeliverableChecksSummary, runDeliverableChecks } from './deliverable-checks.js';
 import path from 'node:path';
 import { BOT_WORKER_MAX_CONCURRENCY } from '../../src/shared/bot-types.js';
 import { BOT_WORKER_PRESET_ID } from '../preset.js';
@@ -125,16 +126,17 @@ function workerStatus(turn) {
   return turn?.ok === false || turn?.needsYou ? 'failed' : 'succeeded';
 }
 
-/** @param {any} turn @param {any} verify @param {any} spec */
-function evaluateTurnOutcome(turn, verify, spec) {
+/** @param {any} turn @param {any} verify @param {any} spec @param {any} [deliverableChecks] */
+function evaluateTurnOutcome(turn, verify, spec, deliverableChecks = null) {
   const proof = verificationEvidence(spec, verify);
   const turnOk = workerStatus(turn) === 'succeeded';
-  const passed = turnOk && ['not_requested', 'passed'].includes(proof.verifyStatus);
+  const checksOk = !deliverableChecks || deliverableChecks.status === 'passed';
+  const passed = turnOk && ['not_requested', 'passed'].includes(proof.verifyStatus) && checksOk;
   const exitCode = proof.verifyExitCode ?? (passed ? 0 : 1);
   const terminalState = turn?.stopped ? 'stopped' : (passed ? 'succeeded' : 'failed');
   const error = passed
     ? null
-    : (turnOk ? `verify_${proof.verifyStatus}(exit=${proof.verifyExitCode})` : (turn?.error || 'worker_turn_failed'));
+    : (!turnOk ? (turn?.error || 'worker_turn_failed') : (!checksOk ? formatDeliverableChecksSummary(deliverableChecks) : `verify_${proof.verifyStatus}(exit=${proof.verifyExitCode})`));
   return { passed, exitCode, terminalState, error };
 }
 
@@ -147,6 +149,26 @@ function buildOrphanWorktreeSummary(row, tracked, inspection, shouldRetain, reas
     branch: info.branch ?? row.branchName ?? null, headSha: info.headSha ?? null,
     treeOid: info.treeOid ?? null, candidateOid: info.candidateOid ?? null, summary: info.summary ?? reason,
   };
+}
+
+/** @param {any} worktree @param {any} deliverableChecks */
+function collectSettlementArtifacts(worktree, deliverableChecks) {
+  const list = [];
+  if (worktree?.worktreePath) list.push(worktree.worktreePath);
+  if (Array.isArray(deliverableChecks?.artifacts)) list.push(...deliverableChecks.artifacts);
+  return list.length > 0 ? list : undefined;
+}
+
+/** @param {any} params @param {number} settledAt @param {string} treeDigest @param {string} summary */
+function buildSettlementReceipt(params, settledAt, treeDigest, summary) {
+  const { spec, executionId, attemptEpoch, terminalState, passed, exitCode, turn, verify, deliverableChecks = null, worktree, error } = params;
+  return Object.freeze({
+    version: 1, executionId, dispatchId: spec.dispatchId, attempt: attemptEpoch,
+    specDigest: params.specDigest, treeDigest, state: terminalState, passed, exitCode,
+    ...verificationEvidence(spec, verify), ...(deliverableChecks ? { deliverableChecks } : {}), workerStatus: workerStatus(turn),
+    ...(params.remoteSessionId ? { workerSessionId: params.remoteSessionId, machineRef: spec.machineRef, usage: params.usage ?? null } : {}),
+    worktree, summary, error: error ?? null, settledAt,
+  });
 }
 
 /** @param {any} exec @param {string} parentSessionId */
@@ -226,22 +248,16 @@ export function createExecutionEngine(deps) {
 
   /** @param {any} params */
   function settleExecution(params) {
-    const { bot, spec, executionId, attemptEpoch, expectedState, terminalState, passed, exitCode, turn, verify, worktree, error } = params;
+    const { bot, spec, executionId, attemptEpoch, expectedState, terminalState, passed, exitCode, turn, verify, deliverableChecks = null, worktree, error } = params;
     const settledAt = Date.now();
     const treeDigest = computeTreeDigest(worktree, turn);
     const summary = String(turn?.reply ?? '').trim();
-    const receipt = Object.freeze({
-      version: 1, executionId, dispatchId: spec.dispatchId, attempt: attemptEpoch,
-      specDigest: params.specDigest, treeDigest, state: terminalState, passed, exitCode,
-      ...verificationEvidence(spec, verify), workerStatus: workerStatus(turn),
-      ...(params.remoteSessionId ? { workerSessionId: params.remoteSessionId, machineRef: spec.machineRef, usage: params.usage ?? null } : {}),
-      worktree, summary, error: error ?? null, settledAt,
-    });
+    const receipt = buildSettlementReceipt(params, settledAt, treeDigest, summary);
     const targetItemUid = maybeCreateTrackingItem(runtime, bot, spec);
-    const statusText = formatWorkerOutcomeComment({
+    const statusText = [formatWorkerOutcomeComment({
       passed, verify, verifyCmd: formatVerifyCommand(spec.verifyArgv), turn, dispatchId: spec.dispatchId, worktree,
       verifyStatus: receipt.verifyStatus,
-    });
+    }), formatDeliverableChecksSummary(deliverableChecks)].filter(Boolean).join('\n');
     const text = [statusText, summary].filter(Boolean).join('\n');
     const comment = text.slice(0, ITEM_LIMITS.text);
     const settled = runtime.workStore.settleExecutionConditional({
@@ -264,7 +280,7 @@ export function createExecutionEngine(deps) {
       status: passed ? undefined : 'needs_you', text: comment, receipt,
     });
     runtime.eventBus?.emit?.({ botIds: [bot.id], kinds: ['workers', 'items', 'chats'] });
-    ingestExecutionBrief(runtime, { bot, spec, executionId, attemptEpoch, seq: 4, state: 'final', outcome: passed ? 'succeeded' : terminalState, disposition: passed ? 'completed' : 'needs_you', summary: comment, artifacts: worktree?.worktreePath ? [worktree.worktreePath] : undefined });
+    ingestExecutionBrief(runtime, { bot, spec, executionId, attemptEpoch, seq: 4, state: 'final', outcome: passed ? 'succeeded' : terminalState, disposition: passed ? 'completed' : 'needs_you', summary: comment, artifacts: collectSettlementArtifacts(worktree, deliverableChecks) });
     delivery.onSettled(settled.wakeEntry);
     return { ...settled, receipt, treeDigest, decisionEntry, itemUid: targetItemUid };
   }
@@ -295,14 +311,16 @@ export function createExecutionEngine(deps) {
       let verify = null;
       if (workerStatus(turn) === 'succeeded' && spec.verifyArgv) {
         runtime.workStore.transitionExecutionState({ dispatchId: spec.dispatchId, attemptEpoch, expectedState: 'running', nextState: 'verifying' });
-        ingestExecutionBrief(runtime, { bot, spec, executionId, attemptEpoch, seq: 2, state: 'working', summary: `Verifying worker ${spec.dispatchId} (${formatVerifyCommand(spec.verifyArgv)})` });
+        ingestExecutionBrief(runtime, { bot, spec, executionId, attemptEpoch, seq: 2, state: 'working', summary: `正在验证工作单元 ${spec.dispatchId}（${formatVerifyCommand(spec.verifyArgv)}）` });
         verify = await worktreeRunner.verifyWorkerResult(spec.verifyArgv, { cwd: prepared.cwd });
       }
-      const evalRes = evaluateTurnOutcome(turn, verify, spec);
+      const deliverableChecks = (workerStatus(turn) === 'succeeded' && spec.deliverableChecks?.length > 0)
+        ? runDeliverableChecks(spec.deliverableChecks, { cwd: prepared.cwd, botHome: resolveBotHomeDir(bot) }) : null;
+      const evalRes = evaluateTurnOutcome(turn, verify, spec, deliverableChecks);
       const settledWt = await settleWtOnce();
       const settledRes = settleExecution({
         bot, spec, specDigest, executionId, attemptEpoch, expectedState: ['running', 'verifying'],
-        ...evalRes, turn, verify, worktree: settledWt,
+        ...evalRes, turn, verify, deliverableChecks, worktree: settledWt,
       });
       await settleDualGateBudget({
         budgetService: runtime.budgetService, controlBridge, spec, executionId, attemptEpoch,
@@ -359,7 +377,7 @@ export function createExecutionEngine(deps) {
             return;
           }
           safeLinkStartedWorker(spec, bot);
-          ingestExecutionBrief(runtime, { bot, spec, executionId, attemptEpoch, seq: 1, state: 'working', summary: `Remote worker ${spec.dispatchId} accepted by ${spec.machineRef}` });
+          ingestExecutionBrief(runtime, { bot, spec, executionId, attemptEpoch, seq: 1, state: 'working', summary: `远程工作单元 ${spec.dispatchId} 已被 ${spec.machineRef} 接受` });
           runtime.eventBus?.emit?.({ botIds: [bot.id], kinds: ['workers', 'items', 'chats'] });
           params.accepted?.(sessionId);
         },
@@ -368,7 +386,7 @@ export function createExecutionEngine(deps) {
           runtime.workStore.transitionExecutionState({
             dispatchId: spec.dispatchId, attemptEpoch, expectedState: ['preparing', 'running'], nextState: 'verifying',
           });
-          ingestExecutionBrief(runtime, { bot, spec, executionId, attemptEpoch, seq: 2, state: 'working', summary: `Verifying remote worker ${spec.dispatchId}` });
+          ingestExecutionBrief(runtime, { bot, spec, executionId, attemptEpoch, seq: 2, state: 'working', summary: `正在验证远程工作单元 ${spec.dispatchId}` });
         },
       });
       if (signal.aborted) return { detached: true };
@@ -382,7 +400,7 @@ export function createExecutionEngine(deps) {
         if (!parked.parked) return { detached: true };
         remote.schedule(spec.dispatchId);
         const description = isConfirmedPause(parked.execution) ? 'paused' : 'awaiting status';
-        ingestExecutionBrief(runtime, { bot, spec, executionId, attemptEpoch, seq: 3, state: 'needs_you', decisionId: `parked:${spec.dispatchId}:${attemptEpoch}`, disposition: 'parked', summary: `Remote execution ${spec.dispatchId} ${description} (${remoteRes.parkedReason || 'node_offline'})` });
+        ingestExecutionBrief(runtime, { bot, spec, executionId, attemptEpoch, seq: 3, state: 'needs_you', decisionId: `parked:${spec.dispatchId}:${attemptEpoch}`, disposition: 'parked', summary: `远程执行 ${spec.dispatchId} ${description}（${remoteRes.parkedReason || '节点离线'}）` });
         return {
           ok: true, parked: true, state: 'parked', exitCode: null,
           parkedReason: remoteRes.parkedReason || 'node_offline', deadline: parked.deadline,
@@ -530,7 +548,7 @@ export function createExecutionEngine(deps) {
   async function dispatchRemoteExecution(params) {
     const { bot, spec, specDigest, executionId, attemptEpoch, work, safeCwd, admissionTaskId, awaitCompletion } = params;
     const admissionHandle = safeRegisterAdmissionTask(runtime.ctx, admissionTaskId, {
-      kind: 'bot-worker', label: spec.title || `Remote Worker · ${spec.machineKind}`,
+      kind: 'bot-worker', label: spec.title || `远程工作单元 · ${spec.machineKind}`,
       detail: `${bot.name} (${spec.machineRef || spec.machineKind})`, owner: bot.id,
     });
     if (!params.initial) runtime.workStore.transitionExecutionState({
@@ -583,7 +601,7 @@ export function createExecutionEngine(deps) {
       },
     });
     safeLinkStartedWorker(spec, bot);
-    ingestExecutionBrief(runtime, { bot, spec, executionId, attemptEpoch, seq: 1, state: 'working', summary: `Worker ${spec.dispatchId} running in ${prepared.cwd}` });
+    ingestExecutionBrief(runtime, { bot, spec, executionId, attemptEpoch, seq: 1, state: 'working', summary: `工作单元 ${spec.dispatchId} 正在 ${prepared.cwd} 中运行` });
     runtime.eventBus?.emit?.({ botIds: [bot.id], kinds: ['workers', 'items', 'chats'] });
 
     const lifecycle = runLocalWorkerLifecycle({
@@ -665,7 +683,7 @@ export function createExecutionEngine(deps) {
     if (runtime.groupsStore?.getWorkerOperation?.(row.dispatchId)) return null;
     return {
       kind: 'worker_settled', executionId: row.executionId, dispatchId: row.dispatchId, attempt: row.attemptEpoch,
-      state: 'failed', passed: false, recovered: true, reason, summary: `Worker ${row.dispatchId} interrupted (${reason}).`, receipt,
+      state: 'failed', passed: false, recovered: true, reason, summary: `工作单元 ${row.dispatchId} 已中断，请查看详情或重试。`, receipt,
     };
   }
 
@@ -713,7 +731,7 @@ export function createExecutionEngine(deps) {
         runtime.budgetService?.releaseDispatchBudget?.({ dispatchId: row.dispatchId, at: now });
         recordSettledItem(runtime.itemsStore, row.itemUid, {
           dispatchId: row.dispatchId, executionId: row.executionId, attemptEpoch: row.attemptEpoch, deliverySessionId: row.parentSessionId,
-          status: 'needs_you', text: `Worker \`${row.dispatchId}\` interrupted (${reason}).`, receipt,
+          status: 'needs_you', text: `工作单元 \`${row.dispatchId}\` 已中断，请查看详情或重试。`, receipt,
         });
       }
     }

@@ -16,7 +16,7 @@
  */
 import { lstat, mkdir, rm, unlink } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
-import { samePath, stripSafeLocalExtendedPrefix } from './path-guard.mjs';
+import { canonicalIfExists, samePath, stripSafeLocalExtendedPrefix, withinPath } from './path-guard.mjs';
 import {
   DEFAULT_BRANCH_PREFIX,
   GIT_HARDENED_ARGS,
@@ -30,6 +30,7 @@ import {
   gitMainRepositoryRoot,
   gitRepositoryRoot,
   isDirectory,
+  listGitWorktreePaths,
   messageOf,
   pathExists,
   safeBranchOrRefName,
@@ -131,6 +132,83 @@ async function resolveReclaimMainRoot(runGit, repoInput, worktreePath) {
     return gitMainRepositoryRoot(runGit, worktreePath);
   }
   return null;
+}
+
+/** @param {string} targetPath */
+async function lstatOrNull(targetPath) {
+  try {
+    return await lstat(targetPath);
+  } catch (error) {
+    if (/** @type {any} */ (error)?.code === 'ENOENT') return null;
+    throw error;
+  }
+}
+
+/** @param {any} runGit @param {string | null} mainRoot @param {string} realTarget */
+async function isRegisteredGitWorktree(runGit, mainRoot, realTarget) {
+  if (!mainRoot) return false;
+  const worktrees = await listGitWorktreePaths(runGit, mainRoot);
+  for (const wt of worktrees.slice(1)) {
+    const realWt = canonicalIfExists(wt) || wt;
+    if (samePath(realWt, realTarget)) return true;
+  }
+  return false;
+}
+
+/** @param {string[]} managedRoots @param {string} realTarget */
+function isStrictlyInsideAnyRoot(managedRoots, realTarget) {
+  for (const root of managedRoots) {
+    const realRoot = canonicalIfExists(root);
+    if (!realRoot) continue;
+    if (withinPath(realRoot, realTarget) && !samePath(realRoot, realTarget)) return true;
+  }
+  return false;
+}
+
+/**
+ * Authorize an existing target path for reclaim before any Git or filesystem deletion:
+ * 1. Reject symlinks.
+ * 2. Reject canonical match to the main repository.
+ * 3. Reject if the target belongs to a different Git repository than `mainRoot`.
+ * 4. Allow if registered as a non-main Git worktree of `mainRoot`.
+ * 5. Allow if canonically strictly inside one of `managedRoots`.
+ * 6. Reject everything else.
+ * @param {any} runGit
+ * @param {string | null} mainRoot
+ * @param {string} worktreePath
+ * @param {string[]} managedRoots
+ */
+async function authorizeReclaimTarget(runGit, mainRoot, worktreePath, managedRoots) {
+  const info = await lstatOrNull(worktreePath);
+  if (!info) return { allowed: true, exists: false };
+  if (info.isSymbolicLink()) {
+    return { allowed: false, exists: true, error: `Refusing to reclaim symbolic link target: "${worktreePath}".` };
+  }
+  const realTarget = canonicalIfExists(worktreePath);
+  if (!realTarget) {
+    return { allowed: false, exists: true, error: `Refusing to reclaim unresolvable target: "${worktreePath}".` };
+  }
+  const realMainRoot = mainRoot ? (canonicalIfExists(mainRoot) || mainRoot) : null;
+  if (realMainRoot && samePath(realMainRoot, realTarget)) {
+    return { allowed: false, exists: true, error: 'Refusing to reclaim the main repository worktree.' };
+  }
+  if (await isRegisteredGitWorktree(runGit, mainRoot, realTarget)) {
+    return { allowed: true, exists: true };
+  }
+  if (realMainRoot) {
+    const targetTop = await gitRepositoryRoot(runGit, realTarget);
+    const targetMainRoot = targetTop && isStrictlyInsideAnyRoot(managedRoots, canonicalIfExists(targetTop) || targetTop)
+      ? await gitMainRepositoryRoot(runGit, realTarget)
+      : null;
+    const realTargetMain = targetMainRoot ? (canonicalIfExists(targetMainRoot) || targetMainRoot) : null;
+    if (realTargetMain && !samePath(realMainRoot, realTargetMain)) {
+      return { allowed: false, exists: true, error: `Refusing to reclaim worktree belonging to another repository: "${worktreePath}".` };
+    }
+  }
+  if (isStrictlyInsideAnyRoot(managedRoots, realTarget)) {
+    return { allowed: true, exists: true };
+  }
+  return { allowed: false, exists: true, error: `Refusing to reclaim unmanaged path: "${worktreePath}".` };
 }
 
 /**
@@ -298,10 +376,11 @@ export function createGitWorktreeManager(options = {}) {
     return true;
   }
 
-  /** @param {string | null} mainRoot @param {string | null} branchName @param {boolean} force */
-  async function deleteBranchTarget(mainRoot, branchName, force) {
+  /** @param {string | null} mainRoot @param {string | null} branchName @param {boolean} force @param {string} repoInput */
+  async function deleteBranchTarget(mainRoot, branchName, force, repoInput) {
     if (!branchName) return false;
     if (!mainRoot) {
+      if (repoInput && !(await pathExists(repoInput))) return false;
       throw new Error(`Cannot delete branch "${branchName}": Git repository not found.`);
     }
     const exists = await runGit(mainRoot, ['show-ref', '--verify', '--quiet', `refs/heads/${branchName}`], { allowFailure: true });
@@ -315,14 +394,18 @@ export function createGitWorktreeManager(options = {}) {
 
   /**
    * Reclaim a worktree directory and/or branch. Never silently swallows cleanup failures:
-   * returns `{ ok: false, retryable: true, error, worktreePath, branchName }` for durable retry.
-   * @param {{ repoPath?: string, worktreePath?: string, branchName?: string, force?: boolean }} params
+   * returns `{ ok: false, retryable: true, error, worktreePath, branchName }` for durable retry,
+   * and rejects unmanaged targets with `code: 'WORKTREE_NOT_MANAGED'`, `retryable: false`.
+   * @param {{ repoPath?: string, worktreePath?: string, branchName?: string, managedRoots?: string[], force?: boolean }} params
    */
   async function reclaim(params) {
     const wtRaw = typeof params?.worktreePath === 'string' ? params.worktreePath.trim() : '';
     const branch = typeof params?.branchName === 'string' ? params.branchName.trim() : '';
     const repoInput = typeof params?.repoPath === 'string' ? params.repoPath.trim() : '';
     const force = params?.force !== false;
+    const managedRoots = Array.isArray(params?.managedRoots)
+      ? params.managedRoots.filter((r) => typeof r === 'string' && r.trim())
+      : [];
     const worktreePath = wtRaw ? stripSafeLocalExtendedPrefix(resolve(wtRaw)) : null;
     const branchName = branch || null;
 
@@ -332,18 +415,22 @@ export function createGitWorktreeManager(options = {}) {
 
     try {
       const mainRoot = await resolveReclaimMainRoot(runGit, repoInput, worktreePath);
-      if (mainRoot && worktreePath && samePath(mainRoot, worktreePath)) {
-        return {
-          ok: false,
-          retryable: false,
-          error: 'Refusing to reclaim the main repository worktree.',
-          worktreePath,
-          branchName,
-        };
+      if (worktreePath) {
+        const auth = await authorizeReclaimTarget(runGit, mainRoot, worktreePath, managedRoots);
+        if (!auth.allowed) {
+          return {
+            ok: false,
+            retryable: false,
+            code: 'WORKTREE_NOT_MANAGED',
+            error: auth.error || `Refusing to reclaim unmanaged path: "${worktreePath}".`,
+            worktreePath,
+            branchName,
+          };
+        }
       }
       const removed = await removeWorktreeTarget(mainRoot, worktreePath, force);
       if (mainRoot) await runGit(mainRoot, ['worktree', 'prune'], { allowFailure: true });
-      const branchDeleted = await deleteBranchTarget(mainRoot, branchName, force);
+      const branchDeleted = await deleteBranchTarget(mainRoot, branchName, force, repoInput);
       return { ok: true, removed, branchDeleted, worktreePath, branchName };
     } catch (error) {
       return { ok: false, retryable: true, error: messageOf(error), worktreePath, branchName };

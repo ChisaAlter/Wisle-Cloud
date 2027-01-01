@@ -24,6 +24,7 @@ import {
   validateSetArgs,
 } from './items-helpers.js';
 import { addDependencyInTx } from './items-reviews.js';
+import { claimReviewVerdictInTx, recordReviewVerdictInTx } from './review-verdict-gate.js';
 import {
   BotItemError,
   ITEM_LIMITS,
@@ -53,7 +54,7 @@ const DEFAULT_LEASE_MS = 30 * 60_000;
  *   persistItemMeta: (item: any, fields: any, tx: any, now: number) => void,
  *   insertItemLinks: (uid: string, links: any[], eventId: number) => any[],
  *   lookupDispatchOwner: (dispatchRef: string) => string | null,
- *   assertNoOpenBlocking: (item: any, now: number) => void,
+ *   assertNoOpenBlocking: (item: any, now: number, opts?: { force?: boolean, reason?: string | null }) => void,
  *   notifyItemClosed: (item: any, event: any) => void,
  *   reviewOps: any,
  *   stmts: Record<string, any>,
@@ -88,8 +89,8 @@ export function createItemCommandProcessor(deps) {
       return rowData?.answers === formatEventId(parsed.expectedQuestionId);
     }
     if (parsed.plain) return Boolean(rowData?.plain);
-    if (item.status === 'needs_you' && item.questionEvent) {
-      return rowData?.answers === formatEventId(item.questionEvent);
+    if (item.status === 'needs_you') {
+      return item.questionEvent ? rowData?.answers === formatEventId(item.questionEvent) : false;
     }
     return true;
   }
@@ -123,7 +124,7 @@ export function createItemCommandProcessor(deps) {
 
   /** @param {any} item @param {{ plain: boolean, expectedQuestionId: number | null }} parsed */
   function resolveOwnerAnswerRef(item, parsed) {
-    if (parsed.plain) return null;
+    if (parsed.plain) return { answersRef: null, resolvesNeedsYou: false };
     if (parsed.expectedQuestionId !== null) {
       if (item.status !== 'needs_you' || item.questionEvent !== parsed.expectedQuestionId) {
         throw new BotItemError(
@@ -137,16 +138,17 @@ export function createItemCommandProcessor(deps) {
           },
         );
       }
-      return formatEventId(item.questionEvent);
+      return { answersRef: formatEventId(item.questionEvent), resolvesNeedsYou: true };
     }
-    if (item.status === 'needs_you' && item.questionEvent) {
+    if (item.status === 'needs_you') {
+      if (!item.questionEvent) return { answersRef: null, resolvesNeedsYou: true };
       const qRow = stmts.selectEventById.get(item.questionEvent);
       const qActorKind = qRow ? JSON.parse(String(qRow.actor))?.kind : null;
       if (qActorKind && qActorKind !== 'owner') {
-        return formatEventId(item.questionEvent);
+        return { answersRef: formatEventId(item.questionEvent), resolvesNeedsYou: true };
       }
     }
-    return null;
+    return { answersRef: null, resolvesNeedsYou: false };
   }
 
   /** @param {any} item @param {any} actor */
@@ -217,9 +219,28 @@ export function createItemCommandProcessor(deps) {
     return { item: requireItem(p.uid), events: tx.events, closeEvents: [] };
   }
 
+  /** @param {any} item @param {any} parsed @param {number} now */
+  function releaseActiveReviewOnStatusLeaveInTx(item, parsed, now) {
+    if (!parsed.hasStatus || item.status !== 'review' || parsed.status === 'review') return null;
+    const activeReview = reviewOps.getActiveReview(item.uid);
+    if (!activeReview) return null;
+    if (activeReview.phase === 'publishing') {
+      throw new BotItemError(
+        'publish_conflict',
+        `Item ${item.uid} has an active publishing review (${activeReview.reviewUid})`,
+      );
+    }
+    db.prepare(`
+      UPDATE bot_item_reviews
+      SET phase = 'rejected', updated_at = ?
+      WHERE review_uid = ? AND phase IN ('pending', 'verifying', 'approved')
+    `).run(now, activeReview.reviewUid);
+    return activeReview;
+  }
+
   /** @param {string} uid @param {any} command @param {any} principal @param {number} now */
   function execUpdateInTx(uid, command, principal, now) {
-    const parsed = validateSetArgs(command ?? {});
+    const parsed = validateSetArgs(command ?? {}, { isOwner: principal.isOwner });
     const item = requireItem(uid);
     assertCanBotWrite(principal.actor, item);
     if (isClosedStatus(item.status)) {
@@ -239,11 +260,12 @@ export function createItemCommandProcessor(deps) {
           'Leaf tasks require a settled review (settle_publish or owner_accept) before entering done.',
         );
       }
-      assertNoOpenBlocking(item, now);
+      assertNoOpenBlocking(item, now, parsed.force ? { force: true, reason: parsed.reason } : {});
     }
     if (parsed.hasStatus && parsed.status === 'review') {
       throw new BotItemError('invalid_argument', 'Use submit_for_review to move an item into review');
     }
+    const releasedReview = releaseActiveReviewOnStatusLeaveInTx(item, parsed, now);
 
     const mail = shouldQueueMail(item, principal.actor) ? 'owed' : null;
     const tx = createTxContext(db, item.uid);
@@ -270,6 +292,7 @@ export function createItemCommandProcessor(deps) {
       item: updatedItem,
       events: tx.events,
       closeEvents: closeEvent ? [{ item: updatedItem, event: closeEvent }] : [],
+      ...(releasedReview ? { _releasedReviews: [releasedReview] } : {}),
     };
   }
 
@@ -332,7 +355,7 @@ export function createItemCommandProcessor(deps) {
     if (dupEvent) {
       return { item, event: dupEvent, events: [dupEvent], deduplicated: true, closeEvents: [] };
     }
-    const answersRef = resolveOwnerAnswerRef(item, parsed);
+    const { answersRef, resolvesNeedsYou } = resolveOwnerAnswerRef(item, parsed);
     const mail = isClosedStatus(item.status) ? null : 'owed';
     const tx = createTxContext(db, item.uid);
     const commentData = {
@@ -349,7 +372,7 @@ export function createItemCommandProcessor(deps) {
       ...itemMutableState(item),
       ...(shouldRefreshActivity(principal.actor) ? { lastActivityAt: now } : {}),
     };
-    if (answersRef) {
+    if (resolvesNeedsYou) {
       next.status = 'planned';
       next.questionEvent = null;
       endSnooze(next, tx, principal.actor, now, 'answer');
@@ -369,9 +392,11 @@ export function createItemCommandProcessor(deps) {
     const uids = Array.isArray(command.uids) ? command.uids : (command.uid ? [command.uid] : []);
     if (uids.length === 0) throw new BotItemError('invalid_argument', 'At least one item uid is required');
     const status = validateStatus(command.status);
+    const force = command.force === true;
     const updated = [];
     const skipped = [];
     const closeEvents = [];
+    const releasedReviews = [];
     for (const uid of uids) {
       const current = requireItem(uid);
       if (current.status === status) {
@@ -379,13 +404,29 @@ export function createItemCommandProcessor(deps) {
         continue;
       }
       const res = status === 'done' && current.nodeKind === 'task'
-        ? reviewOps.ownerAcceptInTx({ uid: current.uid, note: command.note }, principal, now)
-        : execUpdateInTx(current.uid, { status, reason: command.reason, note: command.note }, principal, now);
+        ? reviewOps.ownerAcceptInTx({
+          uid: current.uid,
+          note: command.note,
+          ...(force ? { force: true } : {}),
+          ...(command.reason !== undefined ? { reason: command.reason } : {}),
+        }, principal, now)
+        : execUpdateInTx(current.uid, {
+          status,
+          reason: command.reason,
+          note: command.note,
+          ...(force ? { force: true } : {}),
+        }, principal, now);
       updated.push(res.item);
       if (res.closeEvent) closeEvents.push({ item: res.item, event: res.closeEvent });
       if (Array.isArray(res.closeEvents)) closeEvents.push(...res.closeEvents);
+      if (Array.isArray(res._releasedReviews)) releasedReviews.push(...res._releasedReviews);
     }
-    return { updated, skipped, closeEvents };
+    return {
+      updated,
+      skipped,
+      closeEvents,
+      ...(releasedReviews.length ? { _releasedReviews: releasedReviews } : {}),
+    };
   }
 
   /** @param {any} target @param {number | null} until @param {any} principal @param {number} now */
@@ -660,6 +701,8 @@ export function createItemCommandProcessor(deps) {
     reject_review: (c, p, n) => ({ ...reviewOps.rejectReviewInTx(c, p, n), closeEvents: [] }),
     settle_publish: (c, p, n) => wrapCloseEvent(reviewOps.settlePublishInTx(c, p, n)),
     owner_accept: (c, p, n) => wrapCloseEvent(reviewOps.ownerAcceptInTx(c, p, n)),
+    record_review_verdict: (c, p, n) => recordReviewVerdictInTx(db, { requireItem, getReview: reviewOps.getReview, getActiveReview: reviewOps.getActiveReview, persistItemMeta }, c, p, n),
+    claim_review_verdict: (c, p, n) => claimReviewVerdictInTx(db, { requireItem, getReview: reviewOps.getReview, getActiveReview: reviewOps.getActiveReview, persistItemMeta }, c, p, n),
   };
 
   /** @param {any} command @param {any} principal @param {number} now @param {any} options */
@@ -725,7 +768,7 @@ export function createItemCommandProcessor(deps) {
 
       const previous = command.type === 'submit_for_review' ? reviewOps.getActiveReview(command.uid ?? command.id) : null;
       const raw = dispatchCommandInTx(command, validPrincipal, now, options);
-      const { closeEvents = [], closeEvent: _ce, ...publicResult } = raw;
+      const { closeEvents = [], closeEvent: _ce, _releasedReviews = [], ...publicResult } = raw;
       if (cleanReqId && argsDigest) {
         stmts.insertReceiptStmt.run(
           validPrincipal.principalKey,
@@ -736,11 +779,13 @@ export function createItemCommandProcessor(deps) {
         );
       }
       if (command.type === 'submit_for_review' && !options?._skipSyncHold) holdCandidate(raw.review, true);
+      const releasedList = [..._releasedReviews];
       const released = previous || (['rejected', 'settled'].includes(raw.review?.phase) ? raw.review : null);
-      return { publicResult, closeEvents, released };
+      if (released) releasedList.push(released);
+      return { publicResult, closeEvents, releasedList };
     }, { readOnlyCode: 'items_read_only' });
 
-    releaseSupersededReview(txOutcome.released, options);
+    for (const rel of txOutcome.releasedList ?? []) releaseSupersededReview(rel, options);
     for (const entry of txOutcome.closeEvents) {
       notifyItemClosed(entry.item, entry.event);
     }

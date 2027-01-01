@@ -9,6 +9,7 @@ import {
 } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { inspectLocalImageId, runSandboxImageProbe } from './sandbox-image-probe.mjs';
 
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(SCRIPT_DIR, '..');
@@ -259,6 +260,64 @@ export function validateSandboxDockerfile(repoRoot = REPO_ROOT) {
   const content = readFileSync(dockerfilePath, 'utf8');
   const patchContent = readFileSync(patchPath, 'utf8');
   const pluginContent = readFileSync(pluginPath, 'utf8');
+  const pluginDir = join(repoRoot, 'docker', 'wisle-sandbox-plugin');
+  const contractPath = join(pluginDir, 'rpc-contract.json');
+  const signaturePath = join(pluginDir, 'rpc-signature.mjs');
+  const verifyRuntimePath = join(pluginDir, 'verify-runtime.mjs');
+  const manifestModulePath = join(pluginDir, 'rpc-manifest.mjs');
+  const imageProbePath = join(pluginDir, 'image-probe.mjs');
+
+  let contractJson = null;
+  if (existsSync(contractPath)) {
+    try {
+      contractJson = JSON.parse(readFileSync(contractPath, 'utf8'));
+    } catch {
+      contractJson = null;
+    }
+  }
+  const requiredList = contractJson && contractJson.required
+    ? Object.values(contractJson.required).flat()
+    : [];
+  const requiredSet = new Set(requiredList);
+  const optionalEntries = contractJson && contractJson.optional ? Object.entries(contractJson.optional) : [];
+  const contractPolicyConsistent = Boolean(
+    contractJson &&
+    Number.isInteger(contractJson.revision) &&
+    Array.isArray(contractJson.required?.session) &&
+    contractJson.wire &&
+    typeof contractJson.wire === 'object' &&
+    requiredList.length > 0 &&
+    new Set(requiredList).size === requiredList.length &&
+    requiredList.every((name) => Array.isArray(contractJson.wire[name]) &&
+      contractJson.wire[name].length > 0 &&
+      contractJson.wire[name].every((hash) => /^[0-9a-f]{24}$/.test(hash))) &&
+    optionalEntries.every(([name, entry]) =>
+      typeof entry?.feature === 'string' && entry.feature.length > 0 &&
+      typeof entry?.fallback === 'string' && requiredSet.has(entry.fallback) && Boolean(contractJson.wire[name]))
+  );
+  const verifyRuntimeContent = existsSync(verifyRuntimePath) ? readFileSync(verifyRuntimePath, 'utf8') : '';
+  const signatureContent = existsSync(signaturePath) ? readFileSync(signaturePath, 'utf8') : '';
+
+  const contractChecks = {
+    contractPolicyConsistent,
+    sessionPageRequired: contractJson?.required?.session?.includes('session/page') === true &&
+      requiredList.length === 14,
+    runtimeVerifierUsesContractAndSignature:
+      /rpc-contract\.json/.test(verifyRuntimeContent) &&
+      /rpc-signature\.mjs/.test(verifyRuntimeContent) &&
+      /signature\(/.test(verifyRuntimeContent) &&
+      /export function signature\(/.test(signatureContent),
+    manifestGeneratedAtBuild:
+      existsSync(manifestModulePath) &&
+      /writeRpcManifest/.test(content) &&
+      content.includes('/opt/wisle/harness/rpc-manifest.json'),
+    healthzAdvertisesSessionRpc:
+      /readRpcHealthInfoSync/.test(pluginContent) &&
+      /sessionRpc/.test(pluginContent),
+    buildSelfCheckRunsInImage:
+      existsSync(imageProbePath) &&
+      /image-probe\.mjs --self-check/.test(content),
+  };
 
   const patchIds = Array.from(patchContent.matchAll(/^\s*-\s*id:\s*([A-Za-z0-9._-]+)\s*$/gm)).map(
     (m) => m[1],
@@ -272,6 +331,8 @@ export function validateSandboxDockerfile(repoRoot = REPO_ROOT) {
     nodeRuntime: /^FROM\s+node:(2[4-9]|[3-9]\d)/m.test(content),
     gitInstalled: /\bgit\b/.test(content),
     harnessInstalled: /@deepseek-ai\/dsh/.test(content),
+    runtimeMethodsVerified: /wisle-sandbox-plugin\/verify-runtime\.mjs/.test(content) &&
+      /await verifySandboxRuntime\(\)/.test(content),
     sandboxPluginPresent: /wisle-sandbox-plugin/.test(content),
     nonRootUser: /^USER\s+wisle\b/m.test(content),
     isolatedHomeEnv: /DSH_CLOUD_ISOLATED_HOME=1/.test(content),
@@ -334,6 +395,11 @@ export function validateSandboxDockerfile(repoRoot = REPO_ROOT) {
       throw new Error(`Dockerfile.sandbox failed validation check: ${name}${detail}`);
     }
   }
+  for (const [name, passed] of Object.entries(contractChecks)) {
+    if (!passed) {
+      throw new Error(`Dockerfile.sandbox failed contract/manifest validation check: ${name}`);
+    }
+  }
   return {
     dockerfilePath,
     entrypointPath,
@@ -342,6 +408,7 @@ export function validateSandboxDockerfile(repoRoot = REPO_ROOT) {
     snapshotHelperPath,
     checks,
     securityChecks,
+    contractChecks,
   };
 }
 
@@ -368,14 +435,15 @@ export function buildDockerImagePlan(argv, repoRoot = REPO_ROOT) {
   for (const pair of opts.buildArgs) {
     dockerArgs.push('--build-arg', pair);
   }
-  if (opts.push) {
-    dockerArgs.push('--push');
-  }
   dockerArgs.push('.');
 
+  const pushArgs = opts.push ? ['push', opts.tag] : null;
   return {
     dryRun: opts.dryRun,
     dockerBin: opts.dockerBin,
+    tag: opts.tag,
+    push: opts.push,
+    pushArgs,
     args: dockerArgs,
     command: `${opts.dockerBin} ${dockerArgs.join(' ')}`,
     contextDir: repoRoot,
@@ -383,23 +451,114 @@ export function buildDockerImagePlan(argv, repoRoot = REPO_ROOT) {
     entrypoint: validation.entrypointPath,
     checks: validation.checks,
     securityChecks: validation.securityChecks,
+    contractChecks: validation.contractChecks,
   };
 }
 
-export function runBuildSandboxImage(argv = process.argv.slice(2), repoRoot = REPO_ROOT) {
+export function runBuildSandboxImage(
+  argv = process.argv.slice(2),
+  repoRoot = REPO_ROOT,
+  deps = {},
+) {
   const plan = buildDockerImagePlan(argv, repoRoot);
   if (plan.dryRun) {
-    return { status: 0, plan };
+    return { status: 0, plan, pushed: false };
   }
 
-  const result = spawnSync(plan.dockerBin, plan.args, {
+  const spawnSyncImpl = deps.spawnSyncImpl || spawnSync;
+  const result = spawnSyncImpl(plan.dockerBin, plan.args, {
     cwd: repoRoot,
     stdio: 'inherit',
   });
   if (result.error) {
     throw result.error;
   }
-  return { status: result.status ?? 1, plan };
+  if ((result.status ?? 1) !== 0) {
+    return { status: result.status ?? 1, plan, pushed: false };
+  }
+
+  // Default local builds never push anything to a registry.
+  if (!plan.push) {
+    return { status: 0, plan, pushed: false };
+  }
+
+  // --push safety contract: build locally, verify the exact local image ID in a
+  // container probe, re-verify the tag still resolves to that same image ID, and
+  // only then push the tag. Never pass --push to `docker build`.
+  let imageId;
+  try {
+    imageId = inspectLocalImageId(plan.tag, {
+      dockerBin: plan.dockerBin,
+      cwd: repoRoot,
+      spawnSyncImpl,
+    });
+  } catch (err) {
+    return {
+      status: 1,
+      plan,
+      pushed: false,
+      stage: 'image-inspect',
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+
+  const probe = (deps.runImageProbeImpl || runSandboxImageProbe)(
+    { imageId, tag: plan.tag, dockerBin: plan.dockerBin, cwd: repoRoot },
+    { spawnSyncImpl, dockerBin: plan.dockerBin, cwd: repoRoot },
+  );
+  if (!probe || probe.ok !== true) {
+    return {
+      status: 1,
+      plan,
+      pushed: false,
+      imageId,
+      stage: probe?.stage || 'in-image-probe',
+      error: probe?.message || 'Sandbox image acceptance probe failed; refusing to push',
+    };
+  }
+
+  let currentTagId;
+  try {
+    currentTagId = inspectLocalImageId(plan.tag, {
+      dockerBin: plan.dockerBin,
+      cwd: repoRoot,
+      spawnSyncImpl,
+    });
+  } catch (err) {
+    return {
+      status: 1,
+      plan,
+      pushed: false,
+      imageId,
+      stage: 'tag-recheck',
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+  if (currentTagId !== imageId || probe.imageId !== imageId) {
+    return {
+      status: 1,
+      plan,
+      pushed: false,
+      imageId,
+      currentTagId,
+      stage: 'tag-image-id-mismatch',
+      error: `Tag ${plan.tag} changed during verification (${imageId} -> ${currentTagId}); refusing to push`,
+    };
+  }
+
+  const pushResult = spawnSyncImpl(plan.dockerBin, plan.pushArgs, {
+    cwd: repoRoot,
+    stdio: 'inherit',
+  });
+  if (pushResult.error) {
+    throw pushResult.error;
+  }
+  return {
+    status: pushResult.status ?? 1,
+    plan,
+    pushed: (pushResult.status ?? 1) === 0,
+    imageId,
+  };
 }
 
 const isEntrypoint =

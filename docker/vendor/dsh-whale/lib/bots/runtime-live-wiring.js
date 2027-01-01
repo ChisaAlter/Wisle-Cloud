@@ -9,6 +9,7 @@ import { controllerFrom } from '../shared.js';
 import { validateNonGitWritableDir } from './writable-dir.js';
 import { buildInternalUserMessage, resolveLiveAgent } from './session-work.js';
 import { isBotPlacementWritable } from './fencing-guard.js';
+import { readCordisService } from './cordis-service.js';
 
 const END_TURN_TOOL_NAME = 'end_turn';
 const MAX_WRITABLE_DIRS = 32;
@@ -106,7 +107,7 @@ function createCompatEndTurnTool(defineToolFn) {
  * @returns {() => void}
  */
 export function ensureBuiltinEndTurnTool(ctx, options = {}) {
-  const tools = ctx?.tools;
+  const tools = readCordisService(ctx, 'tools');
   if (!tools || typeof tools !== 'object') return () => {};
   const trackKey = typeof ctx === 'object' && ctx !== null ? ctx : tools;
   if (registeredEndTurnTargets.has(trackKey) || registeredEndTurnTargets.has(tools)) return () => {};
@@ -383,7 +384,7 @@ async function deliverCaptainBriefWake(runtime, controller, { sessionId, text, s
       if (ack !== true && ack?.accepted !== true && !await confirmClaimedBrief(runtime.ctx, agent, requestId)) return false;
     }
     // An inbox insert precedes database acknowledgement. If flushing fails, retry the same rpcId.
-    const sessions = runtime.ctx?.get?.('sessions');
+    const sessions = readCordisService(runtime?.ctx, 'sessions');
     if (agent.session && sessions?.flush) return await sessions.flush(agent.session);
     return true;
   }

@@ -1,9 +1,12 @@
+import { eventLinks, validateReplacements } from '../runtime/event-links.js';
 import { createHash } from 'node:crypto';
-import { and, desc, eq, notInArray } from 'drizzle-orm';
+import { readFrozenSource, stoppedProcess } from './source-reader.js';
+import { and, desc, eq, notInArray, sql } from 'drizzle-orm';
 import type { WisleCloudConfig } from '../../config.js';
 import type { SqliteDb } from '../../db/index.js';
 import {
   executionSwitches,
+  sessionTransferFences,
   spaceSessionEvents,
   spaceSessions,
 } from '../../db/schema.js';
@@ -43,6 +46,11 @@ import {
   type WorkspaceSnapshotV1,
 } from './contract.js';
 
+import {
+  canonicalJsonStringify, sha256Hex, portable, freezeEvidence, assertTransfer,
+  sealedWatermarks, verifyPreparation, verifyReceipt, type FrozenExport,
+} from './portable.js';
+
 const SAFE_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
 
 function assertSafeId(value: string, label: string): string {
@@ -55,25 +63,6 @@ function assertSafeId(value: string, label: string): string {
     });
   }
   return trimmed;
-}
-
-function canonicalJsonStringify(value: unknown): string {
-  if (value === null || typeof value !== 'object') {
-    return JSON.stringify(value);
-  }
-  if (Array.isArray(value)) {
-    return `[${value.map((item) => canonicalJsonStringify(item)).join(',')}]`;
-  }
-  const entries = Object.entries(value as Record<string, unknown>)
-    .filter(([, v]) => v !== undefined)
-    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
-  return `{${entries
-    .map(([k, v]) => `${JSON.stringify(k)}:${canonicalJsonStringify(v)}`)
-    .join(',')}}`;
-}
-
-function sha256Hex(raw: string): string {
-  return createHash('sha256').update(raw, 'utf8').digest('hex');
 }
 
 function extractWhaleDomainFiles(
@@ -150,6 +139,10 @@ export interface ExecutionSwitchView {
   watermarks: Record<string, unknown> | null;
   state: ExecutionSwitchState;
   verifiedReceipt: VerifiedMaterializationReceipt | null;
+  activationStatus: 'not-required' | 'activated' | 'pending' | null;
+  botStateStatus: 'not-required' | 'activated' | 'pending' | null;
+  activatedAtMs: number | null;
+  serverEpoch: number | null;
   errorCode: string | null;
   errorMessage: string | null;
   createdAtMs: number;
@@ -157,6 +150,7 @@ export interface ExecutionSwitchView {
 }
 
 export interface CreateSwitchInput {
+  transferProtocol?: 'wisle-portable/1';
   operationId: string;
   resourceKind: SwitchResourceKind;
   resourceId: string;
@@ -226,6 +220,7 @@ export interface CommitSwitchResult {
   switch: ExecutionSwitchView;
   replayed: boolean;
   leaseEpoch: number;
+  serverEpoch: number;
   placement?: BotPlacementView;
   activation: {
     required: boolean;
@@ -248,7 +243,7 @@ export class ExecutionSwitchService {
   private readonly fetchImpl?: typeof fetch;
 
   constructor(
-    private readonly config: Pick<WisleCloudConfig, 'jwtSecret' | 'cloudSandboxEnabled'>,
+    private readonly config: Pick<WisleCloudConfig, 'jwtSecret' | 'cloudSandboxEnabled' | 'runnerWorkspaceRoot'>,
     private readonly db: SqliteDb,
     private readonly identity: IdentityService,
     private readonly runtimeService: SpaceRuntimeService,
@@ -259,6 +254,24 @@ export class ExecutionSwitchService {
   ) {
     this.now = options.now ?? Date.now;
     this.fetchImpl = options.fetchImpl;
+  }
+
+  // Serialize attempts within this process. A waiting commit retries only the
+  // components the preceding attempt could not activate. SQLite arbitrates across processes.
+  private readonly operations = new Map<string, Promise<void>>();
+
+  private async inOrder<T>(id: string, work: () => Promise<T>): Promise<T> {
+    const previous = this.operations.get(id);
+    let release!: () => void;
+    const next = new Promise<void>((resolve) => { release = resolve; });
+    this.operations.set(id, next);
+    try {
+      await previous;
+      return await work();
+    } finally {
+      release();
+      if (this.operations.get(id) === next) this.operations.delete(id);
+    }
   }
 
   private toView(row: typeof executionSwitches.$inferSelect): ExecutionSwitchView {
@@ -284,6 +297,12 @@ export class ExecutionSwitchService {
       verifiedReceipt: row.verifiedReceiptJson
         ? (JSON.parse(row.verifiedReceiptJson) as VerifiedMaterializationReceipt)
         : null,
+      activationStatus:
+        (row.activationStatus as 'not-required' | 'activated' | 'pending' | null) ?? null,
+      botStateStatus:
+        (row.botStateStatus as 'not-required' | 'activated' | 'pending' | null) ?? null,
+      activatedAtMs: row.activatedAtMs ?? null,
+      serverEpoch: row.serverEpoch ?? null,
       errorCode: row.errorCode ?? null,
       errorMessage: row.errorMessage ?? null,
       createdAtMs: row.createdAtMs,
@@ -336,12 +355,14 @@ export class ExecutionSwitchService {
     actorUserId: string,
     spaceId: string,
     input: CreateSwitchInput,
+    opts?: { expectedTenantId?: string },
   ): { switch: ExecutionSwitchView; replayed: boolean } {
     assertSafeId(spaceId, 'spaceId');
     const operationId = assertSafeId(input.operationId, 'operationId');
     const resourceId = assertSafeId(input.resourceId, 'resourceId');
     const execCtx = this.identity.resolveExecutionContext(actorUserId, spaceId, {
       requireWrite: true,
+      expectedTenantId: opts?.expectedTenantId,
     });
 
     const sourceHost = normalizeHost(input.sourceHost);
@@ -359,6 +380,13 @@ export class ExecutionSwitchService {
         ? input.sourceEpoch
         : this.resolveCurrentResourceEpoch(spaceId, input.resourceKind, resourceId);
 
+    if (input.transferProtocol) {
+      const cloud = sourceHost.kind === 'local' ? targetHost : sourceHost;
+      const local = sourceHost.kind === 'local' ? sourceHost : targetHost;
+      assertTransfer(local.kind === 'local' && local.hostId && local.instanceId &&
+        cloud.kind === 'cloud-sandbox' && cloud.spaceId === spaceId, 'Wrong transfer hosts');
+      assertTransfer(!input.preallocatedTargetIds?.rawSessionId, 'The server must allocate the destination');
+    }
     const canonicalDigest = this.computeCanonicalRequestDigest({
       spaceId,
       resourceKind: input.resourceKind,
@@ -367,7 +395,9 @@ export class ExecutionSwitchService {
       sourceEpoch: resolvedSourceEpoch,
       targetHost,
     });
-    const effectiveRequestDigest = input.requestDigest?.trim()
+    const effectiveRequestDigest = input.transferProtocol
+      ? sha256Hex(canonicalJsonStringify({ canonicalDigest, protocol: input.transferProtocol, ids: input.preallocatedTargetIds }))
+      : input.requestDigest?.trim()
       ? input.requestDigest.trim().toLowerCase()
       : canonicalDigest;
 
@@ -387,6 +417,7 @@ export class ExecutionSwitchService {
         if (existing) {
           const sameRequest =
             existing.spaceId === spaceId &&
+            existing.actorUserId === actorUserId &&
             existing.requestDigest === effectiveRequestDigest &&
             existing.resourceKind === input.resourceKind &&
             existing.resourceId === resourceId &&
@@ -406,6 +437,16 @@ export class ExecutionSwitchService {
             });
           }
           return { switch: this.toView(existing), replayed: true };
+        }
+
+        if (input.transferProtocol) {
+          const locked = tx.select({ id: executionSwitches.operationId }).from(executionSwitches)
+            .where(and(eq(executionSwitches.spaceId, spaceId), eq(executionSwitches.resourceKind, input.resourceKind),
+              eq(executionSwitches.resourceId, resourceId), notInArray(executionSwitches.state, ['ABORTED', 'COMMITTED'])))
+            .get();
+          if (locked) throw new AppError({
+            code: 'SWITCH_INVALID_STATE', status: 409, message: 'An earlier transfer is still in progress',
+          });
         }
 
         const preallocated: SwitchPreallocatedTargetIds = {
@@ -435,7 +476,7 @@ export class ExecutionSwitchService {
             targetInstanceId,
             preallocatedTargetIdsJson: JSON.stringify(preallocated),
             rootDigest: null,
-            watermarksJson: null,
+            watermarksJson: input.transferProtocol ? JSON.stringify({ transferProtocol: input.transferProtocol }) : null,
             state: 'REQUESTED',
             verifiedReceiptJson: null,
             errorCode: null,
@@ -456,10 +497,17 @@ export class ExecutionSwitchService {
     );
   }
 
-  getSwitch(actorUserId: string, spaceId: string, operationId: string): ExecutionSwitchView {
+  getSwitch(
+    actorUserId: string,
+    spaceId: string,
+    operationId: string,
+    opts?: { expectedTenantId?: string },
+  ): ExecutionSwitchView {
     assertSafeId(spaceId, 'spaceId');
     assertSafeId(operationId, 'operationId');
-    this.identity.resolveExecutionContext(actorUserId, spaceId);
+    this.identity.resolveExecutionContext(actorUserId, spaceId, {
+      expectedTenantId: opts?.expectedTenantId,
+    });
 
     const row = this.db
       .select()
@@ -489,10 +537,13 @@ export class ExecutionSwitchService {
       resourceKind?: SwitchResourceKind;
       resourceId?: string;
       pendingOnly?: boolean;
+      expectedTenantId?: string;
     } = {},
   ): ExecutionSwitchView[] {
     assertSafeId(spaceId, 'spaceId');
-    this.identity.resolveExecutionContext(actorUserId, spaceId);
+    this.identity.resolveExecutionContext(actorUserId, spaceId, {
+      expectedTenantId: filters.expectedTenantId,
+    });
 
     const conditions = [eq(executionSwitches.spaceId, spaceId)];
     if (filters.state) {
@@ -519,19 +570,101 @@ export class ExecutionSwitchService {
     return rows.map((r) => this.toView(r));
   }
 
+  /** Persist ownership before contacting the runtime. A lost reply can then
+   * only be undone by aborting this exact operation. */
+  async exportSource(
+    actorUserId: string, spaceId: string, operationId: string, sessionId: string,
+    options: { expectedTenantId?: string; cold: boolean },
+  ): Promise<FrozenExport> {
+    assertSafeId(sessionId, 'sessionId');
+    return this.inOrder(operationId, async () => {
+      const ctx = this.identity.resolveExecutionContext(actorUserId, spaceId, {
+        requireWrite: true, expectedTenantId: options.expectedTenantId,
+      });
+      const descriptor = this.runtimeService.getRuntimeStatus(actorUserId, spaceId);
+      const { current, controlPlaneOnly, watermarks } = this.db.transaction((tx) => {
+        const current = this.getSwitch(actorUserId, spaceId, operationId, options);
+        assertTransfer(portable(current) && current.state === 'REQUESTED' && current.actorUserId === actorUserId &&
+          current.targetHost.kind === 'local', 'Switch cannot freeze this source');
+        const source = tx.select().from(spaceSessions)
+          .where(and(eq(spaceSessions.spaceId, spaceId), eq(spaceSessions.id, sessionId))).get();
+        if (current.resourceKind === 'bot') {
+          const bot = this.botPlacements.getAuthoritativePlacementInternal(spaceId, current.resourceId);
+          assertTransfer(bot?.activeRawSessionId === sessionId && bot.activeHostKind === 'cloud-sandbox' &&
+            bot.leaseEpoch === current.sourceEpoch && source?.botId === current.resourceId, 'Stale bot placement');
+        } else {
+          assertTransfer(current.resourceId === sessionId && !source?.botId && !isManagedBotOwnerTag(source?.ownerTag),
+            'Wrong source session');
+        }
+        assertTransfer(!source || (source.visibilityState === 'active' && !source.running &&
+          source.leaseEpoch === current.sourceEpoch && source.activeHostKind !== 'local'), 'Source is busy or retired');
+        const controlPlaneOnly = !!source && !source.activeHostKind && !source.targetInstanceId;
+        const watermarks = {
+          ...current.watermarks, sourceSessionId: sessionId, coldExport: options.cold,
+          sandboxFreezeRequested: !controlPlaneOnly && (descriptor.state === 'running' ||
+            (descriptor.executionMode === 'self_hosted_process' && descriptor.state === 'stopped') ||
+            (descriptor.executionMode === 'cloud_sandbox' && !!descriptor.volumeId &&
+              ['sleeping', 'stopped'].includes(descriptor.state))),
+        };
+        const claim = tx.insert(sessionTransferFences).values({ spaceId, sessionId, operationId })
+          .onConflictDoNothing().run();
+        assertTransfer(claim.changes === 1, 'Source is already frozen');
+        tx.update(executionSwitches).set({ state: 'FREEZING', watermarksJson: JSON.stringify(watermarks),
+          updatedAtMs: this.now() }).where(eq(executionSwitches.operationId, operationId)).run();
+        return { current, watermarks, controlPlaneOnly };
+      }, { behavior: 'immediate' });
+
+      const item: FrozenExport = controlPlaneOnly
+        ? {
+            ...this.bundleService.exportColdSessionSnapshot(actorUserId, spaceId, sessionId, options).bundle,
+            frozen: true, freezeOperationId: operationId,
+          }
+        : await readFrozenSource({
+            actorUserId, executionOwnerId: ctx.executionOwnerId, sessionId, operationId, descriptor,
+            config: this.config, runtime: this.runtimeService, bundles: this.bundleService, fetchImpl: this.fetchImpl,
+            bot: current.resourceKind === 'bot'
+              ? this.botPlacements.getAuthoritativePlacementInternal(spaceId, current.resourceId) : null,
+          });
+      assertTransfer(item.sessionId === sessionId, 'Wrong native session');
+      const evidence = freezeEvidence(current, item);
+      this.db.transaction((tx) => {
+        const now = this.now();
+        const changed = tx.update(executionSwitches).set({
+          rootDigest: evidence.rootDigest, watermarksJson: JSON.stringify({ ...watermarks, ...evidence }),
+          updatedAtMs: now,
+        }).where(and(eq(executionSwitches.operationId, operationId), eq(executionSwitches.state, 'FREEZING'))).run();
+        assertTransfer(changed.changes === 1, 'Switch changed while exporting');
+        // A native Harness session can exist without any previous control-plane import.
+        tx.insert(spaceSessions).values({
+          id: sessionId, spaceId, actorUserId, executionOwnerId: ctx.executionOwnerId,
+          title: item.manifest.title, createdAtMs: item.manifest.createdAtMs, updatedAtMs: now,
+          activeHostKind: 'cloud-sandbox', leaseEpoch: current.sourceEpoch, targetCwd: item.cwd,
+          isScratch: current.resourceKind === 'session' && !item.workspaceSnapshot && item.manifest.workspaceRef.mode === 'no-directory',
+        }).onConflictDoNothing().run();
+        const source = tx.select().from(spaceSessions)
+          .where(and(eq(spaceSessions.id, sessionId), eq(spaceSessions.spaceId, spaceId))).get();
+        assertTransfer(source?.visibilityState === 'active' && source.leaseEpoch === current.sourceEpoch,
+          'Source ownership changed while exporting');
+      }, { behavior: 'immediate' });
+      return { ...item, rootDigest: evidence.rootDigest };
+    });
+  }
+
   async sealSwitch(
     actorUserId: string,
     spaceId: string,
     operationId: string,
     input: SealSwitchInput,
+    opts?: { expectedTenantId?: string },
   ): Promise<ExecutionSwitchView> {
     assertSafeId(spaceId, 'spaceId');
     assertSafeId(operationId, 'operationId');
     const execCtx = this.identity.resolveExecutionContext(actorUserId, spaceId, {
       requireWrite: true,
+      expectedTenantId: opts?.expectedTenantId,
     });
 
-    const current = this.getSwitch(actorUserId, spaceId, operationId);
+    const current = this.getSwitch(actorUserId, spaceId, operationId, opts);
     if (current.state === 'COMMITTED') {
       throw new AppError({
         code: 'SWITCH_ALREADY_COMMITTED',
@@ -554,6 +687,10 @@ export class ExecutionSwitchService {
       ...(input.rootManifest !== undefined ? { rootManifest: input.rootManifest } : {}),
     };
 
+    if (portable(current)) {
+      assertTransfer(current.actorUserId === actorUserId, 'Wrong switch actor');
+      resolvedWatermarks = sealedWatermarks(current, input);
+    }
     if (input.freezeFromActiveUpstream) {
       const runtimeStatus = this.runtimeService.getRuntimeStatus(actorUserId, spaceId);
       if (runtimeStatus.state !== 'running' || !runtimeStatus.upstreamBaseUrl) {
@@ -689,14 +826,26 @@ export class ExecutionSwitchService {
     spaceId: string,
     operationId: string,
     input: PrepareSwitchInput,
+    opts?: { expectedTenantId?: string },
+  ): Promise<ExecutionSwitchView> {
+    return this.inOrder(operationId, () => this.prepare(actorUserId, spaceId, operationId, input, opts));
+  }
+
+  private async prepare(
+    actorUserId: string,
+    spaceId: string,
+    operationId: string,
+    input: PrepareSwitchInput,
+    opts?: { expectedTenantId?: string },
   ): Promise<ExecutionSwitchView> {
     assertSafeId(spaceId, 'spaceId');
     assertSafeId(operationId, 'operationId');
     const execCtx = this.identity.resolveExecutionContext(actorUserId, spaceId, {
       requireWrite: true,
+      expectedTenantId: opts?.expectedTenantId,
     });
 
-    const current = this.getSwitch(actorUserId, spaceId, operationId);
+    const current = this.getSwitch(actorUserId, spaceId, operationId, opts);
     if (current.state === 'COMMITTED') {
       throw new AppError({
         code: 'SWITCH_ALREADY_COMMITTED',
@@ -737,6 +886,11 @@ export class ExecutionSwitchService {
       });
     }
 
+    if (portable(current)) {
+      assertTransfer(current.actorUserId === actorUserId, 'Wrong switch actor');
+      verifyPreparation(current, input);
+      if (current.state === 'PREPARED') return current;
+    }
     const expectedRawSessionId =
       current.preallocatedTargetIds.rawSessionId ??
       input.preallocatedTargetIds?.rawSessionId;
@@ -961,6 +1115,7 @@ export class ExecutionSwitchService {
             });
           }
           matPayload.staging = true;
+          if (portable(current)) matPayload.sealedEventCount = Number(current.watermarks!.tailSeq) + 1;
           matPayload.operationId = operationId;
           matPayload.rootDigest = current.rootDigest;
           matPayload.targetInstanceId = effectiveTargetInstanceId;
@@ -1038,6 +1193,11 @@ export class ExecutionSwitchService {
       } else if (input.materializePayload) {
         const now = this.now();
         stagingTitle = input.materializePayload.title?.trim() || stagingTitle;
+        const events = input.materializePayload.events.map((row, index) => {
+          assertTransfer(row.seq === index, 'Non-contiguous materialization log');
+          return { ...row, ...eventLinks(row) };
+        });
+        validateReplacements(events);
         const matResult = await materializeSessionIntoUpstream({
           upstreamBaseUrl: runtimeDescriptor.upstreamBaseUrl,
           spaceId,
@@ -1058,7 +1218,7 @@ export class ExecutionSwitchService {
                   agentPreset: G1_WHALE_CONTRACT.agentPreset,
                 }
               : input.materializePayload.lineage,
-            events: input.materializePayload.events,
+            events,
             attachments: input.materializePayload.attachments ?? [],
             blobs: input.materializePayload.blobs ?? {},
             staging: true,
@@ -1139,6 +1299,7 @@ export class ExecutionSwitchService {
     }
 
     // Stage Bot whitelist home files into target cloud sandbox when whaleDomain is provided.
+    verifyReceipt(current, input, verifiedReceipt);
     const isCloudTargetHost =
       current.targetHost.kind === 'cloud-sandbox' ||
       current.targetHost.kind === 'cloud-local-target';
@@ -1171,6 +1332,8 @@ export class ExecutionSwitchService {
           upstreamBaseUrl = runtimeDescriptor.upstreamBaseUrl;
         }
         const internalToken = deriveSandboxInternalToken(this.config, spaceId);
+        const domain = portable(current)
+          ? (input.rootManifest as { whaleDomain: Record<string, unknown> }).whaleDomain : undefined;
         const stageRes = await stageBotStateInSandbox({
           upstreamBaseUrl,
           spaceId,
@@ -1183,8 +1346,11 @@ export class ExecutionSwitchService {
           rootDigest: current.rootDigest,
           leaseEpoch: current.sourceEpoch + 1,
           files: whaleDomainFiles,
+          whaleDomain: domain, targetSessionId: verifiedReceipt.rawSessionId,
           fetchImpl: this.fetchImpl,
         });
+        if (domain) assertTransfer(stageRes.domainDigest === domain.botStateDigest &&
+          stageRes.fileCount === whaleDomainFiles.length, 'Bot state verification failed');
         stagedBotStateMeta = {
           botStateStaged: true,
           botHomeRel: stageRes.botHomeRel,
@@ -1275,29 +1441,29 @@ export class ExecutionSwitchService {
             )
             .get();
           if (existingSession) {
-            if (existingSession.visibilityState === 'staging' || importedBundleAlreadyPersisted) {
-              tx.update(spaceSessions)
-                .set({
-                  visibilityState: 'staging',
-                  targetInstanceId: verifiedReceipt.targetInstanceId,
-                  currentRootDigest: verifiedReceipt.rootDigest,
-                  targetCwd: verifiedReceipt.cwd,
-                  activeHostKind: current.targetHost.kind,
-                  activeHostId: current.targetHost.hostId ?? spaceId,
-                  ...(authoritativeOwnerTag !== null
-                    ? { ownerTag: authoritativeOwnerTag }
-                    : {}),
-                  ...(authoritativeBotId !== null
-                    ? { botId: authoritativeBotId }
-                    : {}),
-                  ...(input.sessionMetadata?.logicalChatId !== undefined
-                    ? { logicalChatId: input.sessionMetadata.logicalChatId }
-                    : {}),
-                  updatedAtMs: now,
-                })
-                .where(eq(spaceSessions.id, verifiedReceipt.rawSessionId))
-                .run();
-            }
+            assertTransfer(existingSession.visibilityState === 'staging' &&
+              existingSession.currentRootDigest === verifiedReceipt.rootDigest, 'Staged session identity conflict');
+            tx.update(spaceSessions)
+              .set({
+                visibilityState: 'staging',
+                targetInstanceId: verifiedReceipt.targetInstanceId,
+                currentRootDigest: verifiedReceipt.rootDigest,
+                targetCwd: verifiedReceipt.cwd,
+                activeHostKind: current.targetHost.kind,
+                activeHostId: current.targetHost.hostId ?? spaceId,
+                ...(authoritativeOwnerTag !== null
+                  ? { ownerTag: authoritativeOwnerTag }
+                  : {}),
+                ...(authoritativeBotId !== null
+                  ? { botId: authoritativeBotId }
+                  : {}),
+                ...(input.sessionMetadata?.logicalChatId !== undefined
+                  ? { logicalChatId: input.sessionMetadata.logicalChatId }
+                  : {}),
+                updatedAtMs: now,
+              })
+              .where(eq(spaceSessions.id, verifiedReceipt.rawSessionId))
+              .run();
           } else {
             tx.insert(spaceSessions)
               .values({
@@ -1326,6 +1492,20 @@ export class ExecutionSwitchService {
                 updatedAtMs: now,
               })
               .run();
+          }
+          // The direct payload path has no bundle import to populate the
+          // read model. Persist the staged projection in this same transaction.
+          if (input.materializePayload && !importedBundleAlreadyPersisted && !existingSession) {
+            for (const event of input.materializePayload.events) {
+              const links = eventLinks(event);
+              tx.insert(spaceSessionEvents).values({
+                id: newId('evt'), sessionId: verifiedReceipt.rawSessionId, seq: event.seq, type: event.type,
+                dataJson: JSON.stringify(event.data ?? {}),
+                surfaceOpJson: links.surfaceOp ? JSON.stringify(links.surfaceOp) : null,
+                sourceEventSeqsJson: links.sourceEventSeqs ? JSON.stringify(links.sourceEventSeqs) : null,
+                ignorable: event.ignorable ?? false, createdAtMs: event.time,
+              }).run();
+            }
           }
         }
 
@@ -1382,6 +1562,7 @@ export class ExecutionSwitchService {
     actorUserId: string,
     spaceId: string,
     operationId: string,
+    opts?: { expectedTenantId?: string },
   ): Promise<CommitSwitchResult> {
     assertSafeId(spaceId, 'spaceId');
     assertSafeId(operationId, 'operationId');
@@ -1391,6 +1572,7 @@ export class ExecutionSwitchService {
         // Re-verify caller's Space write authorization inside the authoritative commit transaction.
         const execCtx = this.identity.resolveExecutionContext(actorUserId, spaceId, {
           requireWrite: true,
+          expectedTenantId: opts?.expectedTenantId,
         });
 
         const row = tx
@@ -1411,6 +1593,16 @@ export class ExecutionSwitchService {
           });
         }
 
+        const requested = this.toView(row);
+        if (portable(requested)) {
+          assertTransfer(row.actorUserId === actorUserId, 'Wrong switch actor');
+          if (requested.targetHost.kind === 'local' && row.state === 'PREPARED') {
+            const fence = tx.select().from(sessionTransferFences)
+              .where(eq(sessionTransferFences.operationId, operationId)).get();
+            assertTransfer(fence && fence.sessionId === requested.watermarks?.sourceSessionId,
+              'The transfer no longer owns the source');
+          }
+        }
         const targetHost = JSON.parse(row.targetHostJson) as SwitchHostDescriptor;
         const nextEpoch = row.sourceEpoch + 1;
         let botStateStaged = false;
@@ -1436,6 +1628,7 @@ export class ExecutionSwitchService {
             view: this.toView(row),
             replayed: true,
             nextEpoch,
+            serverEpoch: row.serverEpoch ?? nextEpoch,
             targetHost,
             receipt: existingReceipt,
             placement: undefined as BotPlacementView | undefined,
@@ -1694,10 +1887,37 @@ export class ExecutionSwitchService {
           }
         }
 
+        // Compute strictly monotonic serverEpoch per (spaceId, resourceKind, resourceId)
+        const maxEpochRow = tx
+          .select({
+            maxEpoch: sql<number>`COALESCE(MAX(${executionSwitches.serverEpoch}), 0)`,
+          })
+          .from(executionSwitches)
+          .where(
+            and(
+              eq(executionSwitches.spaceId, spaceId),
+              eq(executionSwitches.resourceKind, row.resourceKind),
+              eq(executionSwitches.resourceId, row.resourceId),
+              eq(executionSwitches.state, 'COMMITTED'),
+            ),
+          )
+          .get();
+        const serverEpoch = Math.max((maxEpochRow?.maxEpoch ?? 0) + 1, nextEpoch);
+        const initialActivationStatus: 'not-required' | 'pending' =
+          targetHost.kind === 'cloud-sandbox' ? 'pending' : 'not-required';
+        const initialBotStateStatus: 'not-required' | 'pending' =
+          targetHost.kind === 'cloud-sandbox' && row.resourceKind === 'bot' && botStateStaged
+            ? 'pending'
+            : 'not-required';
+
         const swRes = tx
           .update(executionSwitches)
           .set({
             state: 'COMMITTED',
+            serverEpoch,
+            activationStatus: initialActivationStatus,
+            botStateStatus: initialBotStateStatus,
+            activatedAtMs: initialActivationStatus === 'not-required' ? now : null,
             updatedAtMs: now,
           })
           .where(
@@ -1715,6 +1935,7 @@ export class ExecutionSwitchService {
           });
         }
 
+        tx.delete(sessionTransferFences).where(eq(sessionTransferFences.operationId, operationId)).run();
         const committed = tx
           .select()
           .from(executionSwitches)
@@ -1724,6 +1945,7 @@ export class ExecutionSwitchService {
           view: this.toView(committed),
           replayed: false,
           nextEpoch,
+          serverEpoch,
           targetHost,
           receipt,
           placement: committedPlacement,
@@ -1734,92 +1956,165 @@ export class ExecutionSwitchService {
       { behavior: 'immediate' },
     );
 
-    // Post-commit target activation (never rolls back committed authoritative state).
-    let activation: CommitSwitchResult['activation'] = {
-      required: false,
-      status: 'not-required',
-    };
+    return this.inOrder(operationId, async () => {
+      const view = this.getSwitch(actorUserId, spaceId, operationId, opts);
+      const needsBotStateActivation =
+        view.resourceKind === 'bot' && txOutcome.botStateStaged;
+      const prevSessionActivated =
+        view.activationStatus === 'activated';
+      const prevBotActivated =
+        view.botStateStatus === 'activated';
 
-    if (
-      txOutcome.targetHost.kind === 'cloud-sandbox' &&
-      txOutcome.receipt &&
-      txOutcome.view.rootDigest
-    ) {
-      activation = { required: true, status: 'pending' };
-      const runtimeStatus = this.runtimeService.getRuntimeStatus(actorUserId, spaceId);
-      if (runtimeStatus.state === 'running' && runtimeStatus.upstreamBaseUrl) {
-        const internalToken = deriveSandboxInternalToken(this.config, spaceId);
-        try {
-          await activateStagedSessionInSandbox({
-            upstreamBaseUrl: runtimeStatus.upstreamBaseUrl,
-            spaceId,
-            internalToken,
-            operationId,
-            rootDigest: txOutcome.view.rootDigest,
-            leaseEpoch: txOutcome.nextEpoch,
-            targetInstanceId: txOutcome.receipt.targetInstanceId,
-            fetchImpl: this.fetchImpl,
-          });
-          markSessionMaterializedOnUpstream(
-            spaceId,
-            runtimeStatus.upstreamBaseUrl,
-            txOutcome.receipt.rawSessionId,
-          );
-          this.runtimeService.touchRuntime(spaceId);
-          activation = { required: true, status: 'activated' };
-        } catch (err) {
-          activation = {
-            required: true,
-            status: 'pending',
-            error: err instanceof Error ? err.message : String(err),
-          };
-        }
+      let publishedWorkspaceId: string | undefined;
+      let activation: CommitSwitchResult['activation'] = {
+        required: false,
+        status: 'not-required',
+      };
 
-        if (txOutcome.view.resourceKind === 'bot' && txOutcome.botStateStaged) {
-          try {
-            await activateBotStateInSandbox({
-              upstreamBaseUrl: runtimeStatus.upstreamBaseUrl,
-              spaceId,
-              internalToken,
-              operationId,
-              botId: txOutcome.view.resourceId,
-              rootDigest: txOutcome.view.rootDigest,
-              leaseEpoch: txOutcome.nextEpoch,
-              fetchImpl: this.fetchImpl,
-            });
-            activation = {
-              ...activation,
-              botStateStatus: 'activated',
-            };
-          } catch (err) {
-            activation = {
-              ...activation,
-              botStateStatus: 'pending',
-              botStateError: err instanceof Error ? err.message : String(err),
-            };
+      if (
+        txOutcome.targetHost.kind === 'cloud-sandbox' &&
+        txOutcome.receipt &&
+        view.rootDigest
+      ) {
+        activation = {
+          required: true,
+          status: prevSessionActivated ? 'activated' : 'pending',
+          ...(needsBotStateActivation
+            ? { botStateStatus: (prevBotActivated ? 'activated' : 'pending') as 'activated' | 'pending' }
+            : {}),
+        };
+
+        const needsSessionRetry = !prevSessionActivated;
+        const needsBotRetry = needsBotStateActivation && !prevBotActivated;
+
+        if (needsSessionRetry || needsBotRetry) {
+          const runtimeStatus = this.runtimeService.getRuntimeStatus(actorUserId, spaceId);
+          if (runtimeStatus.state === 'running' && runtimeStatus.upstreamBaseUrl) {
+            const internalToken = deriveSandboxInternalToken(this.config, spaceId);
+            if (needsSessionRetry) {
+              try {
+                const activated = await activateStagedSessionInSandbox({
+                  upstreamBaseUrl: runtimeStatus.upstreamBaseUrl,
+                  spaceId,
+                  internalToken,
+                  receipt: txOutcome.receipt,
+                  leaseEpoch: txOutcome.nextEpoch,
+                  fetchImpl: this.fetchImpl,
+                });
+                publishedWorkspaceId = activated.workspaceId;
+                markSessionMaterializedOnUpstream(
+                  spaceId,
+                  runtimeStatus.upstreamBaseUrl,
+                  txOutcome.receipt.rawSessionId,
+                );
+                this.runtimeService.touchRuntime(spaceId);
+                activation = { ...activation, required: true, status: 'activated' };
+              } catch (err) {
+                activation = {
+                  ...activation,
+                  required: true,
+                  status: 'pending',
+                  error: err instanceof Error ? err.message : String(err),
+                };
+              }
+            }
+
+            if (needsBotRetry && activation.status === 'activated') {
+              try {
+                await activateBotStateInSandbox({
+                  upstreamBaseUrl: runtimeStatus.upstreamBaseUrl,
+                  spaceId,
+                  internalToken,
+                  operationId,
+                  botId: view.resourceId,
+                  rootDigest: view.rootDigest,
+                  leaseEpoch: txOutcome.nextEpoch,
+                  fetchImpl: this.fetchImpl,
+                });
+                activation = {
+                  ...activation,
+                  botStateStatus: 'activated',
+                };
+              } catch (err) {
+                activation = {
+                  ...activation,
+                  botStateStatus: 'pending',
+                  botStateError: err instanceof Error ? err.message : String(err),
+                };
+              }
+            }
           }
         }
       }
-    }
 
-    if (!txOutcome.replayed && txOutcome.activatedSessionId) {
-      const view = this.sessionService.getActiveSessionView(
-        actorUserId,
-        spaceId,
-        txOutcome.activatedSessionId,
-      );
-      if (view) {
-        this.bundleService.emitImportedSessionAdded(spaceId, view);
+      // Another process can activate the same operation while this one awaits the sandbox.
+      // A failed attempt can report a pending component only if it is still pending on disk.
+      const finalView = this.db.transaction((tx) => {
+        const key = and(
+          eq(executionSwitches.spaceId, spaceId),
+          eq(executionSwitches.operationId, operationId),
+          eq(executionSwitches.state, 'COMMITTED'),
+          eq(executionSwitches.serverEpoch, txOutcome.serverEpoch),
+        );
+        const current = tx.select().from(executionSwitches).where(key).get();
+        if (!current) {
+          throw new AppError({ code: 'STALE_LEASE_EPOCH', status: 409, message: 'Switch epoch changed during activation' });
+        }
+        // Record native membership with the activation, even when a lost
+        // response made the publisher replay. Never update a newer lease.
+        if (publishedWorkspaceId && txOutcome.receipt && current.activationStatus !== 'activated') {
+          const membership = tx.update(spaceSessions).set({ workspaceId: publishedWorkspaceId, isScratch: false }).where(and(
+            eq(spaceSessions.spaceId, spaceId),
+            eq(spaceSessions.id, txOutcome.receipt.rawSessionId),
+            eq(spaceSessions.visibilityState, 'active'),
+            eq(spaceSessions.leaseEpoch, txOutcome.nextEpoch),
+            eq(spaceSessions.currentRootDigest, txOutcome.receipt.rootDigest),
+          )).run();
+          if (membership.changes !== 1) {
+            throw new AppError({ code: 'STALE_LEASE_EPOCH', status: 409, message: 'Session changed during publication' });
+          }
+        }
+        const session = current.activationStatus === 'activated' ? 'activated' : activation.status;
+        const bot = current.botStateStatus === 'activated'
+          ? 'activated' : (activation.botStateStatus ?? 'not-required');
+        const done = session !== 'pending' && bot !== 'pending';
+        if (current.activationStatus === session && current.botStateStatus === bot &&
+            (!done || current.activatedAtMs != null)) return this.toView(current);
+
+        const now = this.now();
+        const row = tx.update(executionSwitches).set({
+          activationStatus: session,
+          botStateStatus: bot,
+          activatedAtMs: current.activatedAtMs ?? (done ? now : null),
+          updatedAtMs: Math.max(current.updatedAtMs, now),
+        }).where(key).returning().get();
+        return this.toView(row);
+      }, { behavior: 'immediate' });
+      activation.status = finalView.activationStatus!;
+      if (activation.status !== 'pending') delete activation.error;
+      if (needsBotStateActivation) activation.botStateStatus = finalView.botStateStatus!;
+      if (activation.botStateStatus !== 'pending') delete activation.botStateError;
+
+      if (!txOutcome.replayed && txOutcome.activatedSessionId) {
+        const view = this.sessionService.getActiveSessionView(
+          actorUserId,
+          spaceId,
+          txOutcome.activatedSessionId,
+        );
+        if (view) {
+          this.bundleService.emitImportedSessionAdded(spaceId, view);
+        }
       }
-    }
 
-    return {
-      switch: txOutcome.view,
-      replayed: txOutcome.replayed,
-      leaseEpoch: txOutcome.nextEpoch,
-      ...(txOutcome.placement ? { placement: txOutcome.placement } : {}),
-      activation,
-    };
+      return {
+        switch: finalView,
+        replayed: txOutcome.replayed,
+        leaseEpoch: txOutcome.nextEpoch,
+        serverEpoch: txOutcome.serverEpoch,
+        ...(txOutcome.placement ? { placement: txOutcome.placement } : {}),
+        activation,
+      };
+    });
   }
 
   /**
@@ -1832,7 +2127,18 @@ export class ExecutionSwitchService {
     spaceId: string,
     operationId: string,
     input: AbortSwitchInput = {},
-  ): Promise<{ switch: ExecutionSwitchView; discardedStaging: boolean }> {
+    opts?: { expectedTenantId?: string },
+  ) {
+    return this.inOrder(operationId, () => this.abort(actorUserId, spaceId, operationId, input, opts));
+  }
+
+  private async abort(
+    actorUserId: string,
+    spaceId: string,
+    operationId: string,
+    input: AbortSwitchInput = {},
+    opts?: { expectedTenantId?: string },
+  ) {
     assertSafeId(spaceId, 'spaceId');
     assertSafeId(operationId, 'operationId');
 
@@ -1840,6 +2146,7 @@ export class ExecutionSwitchService {
       (tx) => {
         this.identity.resolveExecutionContext(actorUserId, spaceId, {
           requireWrite: true,
+          expectedTenantId: opts?.expectedTenantId,
         });
 
         const row = tx
@@ -1865,6 +2172,9 @@ export class ExecutionSwitchService {
             status: 409,
             message: `Execution switch ${operationId} is already COMMITTED and cannot be aborted or rolled back`,
           });
+        }
+        if (portable(this.toView(row))) {
+          assertTransfer(row.actorUserId === actorUserId, 'Wrong switch actor');
         }
         const resolveActiveSourceSessionId = (): string | undefined => {
           if (row.watermarksJson) {
@@ -1974,24 +2284,41 @@ export class ExecutionSwitchService {
       { behavior: 'immediate' },
     );
 
+    const cleanupRequired = txOutcome.view.watermarks?.sandboxFreezeRequested === true ||
+      txOutcome.view.verifiedReceipt?.staged === true;
+    const cleanup = {
+      operationId, expectedFreezeOperationId: operationId,
+      unfreezeSessionId: portable(txOutcome.view)
+        ? txOutcome.sourceSessionId : input.unfreezeSessionId ?? txOutcome.sourceSessionId,
+    };
+    const discard = async (endpoint: { upstreamBaseUrl: string; internalToken: string }) => {
+      const res = await discardStagedSessionInSandbox({ ...endpoint, ...cleanup, spaceId, fetchImpl: this.fetchImpl });
+      return Boolean(res?.discarded);
+    };
     let sandboxDiscarded = false;
     const runtimeStatus = this.runtimeService.getRuntimeStatus(actorUserId, spaceId);
-    if (runtimeStatus.state === 'running' && runtimeStatus.upstreamBaseUrl) {
-      const internalToken = deriveSandboxInternalToken(this.config, spaceId);
-      const res = await discardStagedSessionInSandbox({
-        upstreamBaseUrl: runtimeStatus.upstreamBaseUrl,
-        spaceId,
-        internalToken,
-        operationId,
-        unfreezeSessionId: input.unfreezeSessionId ?? txOutcome.sourceSessionId,
-        expectedFreezeOperationId: operationId,
-        fetchImpl: this.fetchImpl,
-      });
-      sandboxDiscarded = Boolean(res?.discarded);
+    try {
+      if (runtimeStatus.state === 'running' && runtimeStatus.upstreamBaseUrl) {
+        sandboxDiscarded = await discard({
+          upstreamBaseUrl: runtimeStatus.upstreamBaseUrl, internalToken: deriveSandboxInternalToken(this.config, spaceId),
+        });
+      } else if (cleanupRequired && runtimeStatus.executionMode === 'cloud_sandbox') {
+        sandboxDiscarded = await this.runtimeService.withStoppedVolume(
+          actorUserId, { spaceId, operationId, sessionId: cleanup.unfreezeSessionId, action: 'discard' }, discard,
+        );
+      } else if (cleanupRequired && runtimeStatus.state === 'stopped') {
+        const { reader, dshHome } = await stoppedProcess(this.config, spaceId);
+        sandboxDiscarded = (await reader.discardTransfer({ dshHome, body: cleanup })).ok;
+      }
+    } catch {
+      // Keep the source locked across retries until its runtime acknowledges cleanup.
     }
-
+    const cleanupPending = cleanupRequired && !sandboxDiscarded;
+    if (!cleanupPending) {
+      this.db.delete(sessionTransferFences).where(eq(sessionTransferFences.operationId, operationId)).run();
+    }
     return {
-      switch: txOutcome.view,
+      switch: txOutcome.view, cleanupPending,
       discardedStaging: txOutcome.cleanedStaging || sandboxDiscarded,
     };
   }

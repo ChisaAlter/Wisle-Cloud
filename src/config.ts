@@ -3,6 +3,10 @@ import { dirname, join, resolve } from 'node:path';
 import { z } from 'zod';
 import type { SandboxMachineSize } from './modules/billing/plans.js';
 
+// Cold launch includes loading all required controllers and the event gateway.
+// A client should allow time for the server to return its readiness verdict.
+export const DEFAULT_SANDBOX_HEALTH_TIMEOUT_MS = 45_000;
+
 export type ServerMode = 'official' | 'self-hosted';
 export type AuthMethod = 'pkce' | 'password' | 'github' | 'google' | 'oidc';
 export type DbDialect = 'sqlite' | 'postgresql';
@@ -115,6 +119,13 @@ export interface WisleCloudConfig {
   wsPreAuthMaxBytes: number;
   maxInFlightRpcsPerDevice: number;
   maxGlobalInFlightRpcs: number;
+  creditsDefaultCycleGrantMilliCredits: number;
+  creditsCycleDurationMs: number;
+  creditsHoldTtlMs: number;
+  creditsCycleRefundGraceMs: number;
+  coldExportMaxRequestsPerWindow: number;
+  coldExportWindowMs: number;
+  dataPlaneTokenMaxTtlSec: number;
   rateLimitEnabled: boolean;
   rateLimitMaxEntries: number;
 }
@@ -203,6 +214,13 @@ export interface ConfigOverrides {
   wsPreAuthMaxBytes?: number;
   maxInFlightRpcsPerDevice?: number;
   maxGlobalInFlightRpcs?: number;
+  creditsDefaultCycleGrantMilliCredits?: number;
+  creditsCycleDurationMs?: number;
+  creditsHoldTtlMs?: number;
+  creditsCycleRefundGraceMs?: number;
+  coldExportMaxRequestsPerWindow?: number;
+  coldExportWindowMs?: number;
+  dataPlaneTokenMaxTtlSec?: number;
   rateLimitEnabled?: boolean;
   rateLimitMaxEntries?: number;
 }
@@ -329,6 +347,9 @@ const EnvSchema = z.object({
 });
 
 const DEFAULT_MODELS: DefaultModelConfig[] = [
+  { provider: 'deepseek-official', model: 'deepseek-flash', reasoning: true },
+  { provider: 'deepseek-official', model: 'deepseek-v4-pro', reasoning: true },
+  // Existing sessions keep the provider and model recorded before the Harness upgrade.
   { provider: 'deepseek', model: 'deepseek-chat', reasoning: false },
   { provider: 'deepseek', model: 'deepseek-reasoner', reasoning: true },
 ];
@@ -768,7 +789,7 @@ export function createConfig(
     sandboxPidsLimit: overrides.sandboxPidsLimit ?? parsedEnv.WISLE_SANDBOX_PIDS_LIMIT ?? 256,
     sandboxUser: overrides.sandboxUser ?? parsedEnv.WISLE_SANDBOX_USER ?? '10001:10001',
     sandboxHealthTimeoutMs:
-      overrides.sandboxHealthTimeoutMs ?? parsedEnv.WISLE_SANDBOX_HEALTH_TIMEOUT_MS ?? 15_000,
+      overrides.sandboxHealthTimeoutMs ?? parsedEnv.WISLE_SANDBOX_HEALTH_TIMEOUT_MS ?? DEFAULT_SANDBOX_HEALTH_TIMEOUT_MS,
     sandboxHealthIntervalMs:
       overrides.sandboxHealthIntervalMs ?? parsedEnv.WISLE_SANDBOX_HEALTH_INTERVAL_MS ?? 100,
     sandboxWatchIntervalMs:
@@ -843,6 +864,13 @@ export function createConfig(
     wsPreAuthMaxBytes,
     maxInFlightRpcsPerDevice,
     maxGlobalInFlightRpcs,
+    creditsDefaultCycleGrantMilliCredits: overrides.creditsDefaultCycleGrantMilliCredits ?? 0,
+    creditsCycleDurationMs: overrides.creditsCycleDurationMs ?? 30 * 24 * 60 * 60 * 1000,
+    creditsHoldTtlMs: overrides.creditsHoldTtlMs ?? 15 * 60 * 1000,
+    creditsCycleRefundGraceMs: overrides.creditsCycleRefundGraceMs ?? 15 * 60 * 1000,
+    coldExportMaxRequestsPerWindow: overrides.coldExportMaxRequestsPerWindow ?? 10,
+    coldExportWindowMs: overrides.coldExportWindowMs ?? 60_000,
+    dataPlaneTokenMaxTtlSec: Math.min(300, Math.max(1, overrides.dataPlaneTokenMaxTtlSec ?? 300)),
     rateLimitEnabled,
     rateLimitMaxEntries,
   };

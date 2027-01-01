@@ -40,8 +40,12 @@ import { resolveBotForSession } from './prompt-engine.js';
 import { createToolWalManager } from './tool-wal.js';
 import { createWorktreeRunner } from './worktree-runner.js';
 import { BOT_WORK_START_PARAMETERS, executeWorkStart } from './bot-tools-work.js';
+import { buildDelegateTools } from './bot-tools-delegate.js';
 import { buildMachineTools } from './bot-tools-machines.js';
+import { buildBotScheduleTools } from './bot-tools-schedule.js';
+import { buildWorkspaceTools } from './bot-tools-workspaces.js';
 import { evaluateBotToolGuard, installBotToolGuard } from './bot-tools-guard.js';
+import { readCordisService } from './cordis-service.js';
 import { ensureBuiltinEndTurnTool } from './runtime-live-wiring.js';
 
 export { evaluateBotToolGuard, installBotToolGuard };
@@ -62,6 +66,9 @@ export const READ_ONLY_ALLOWED_TOOLS = Object.freeze([
   'bot_item_show',
   'bot_memory_search',
   'bot_machine_list',
+  'bot_list_workspaces',
+  'schedule_list',
+  'schedule_view',
   ...READONLY_SCM_TOOL_NAMES,
 ]);
 
@@ -191,13 +198,21 @@ function resolveItemUid(itemsStore, ref) {
   return raw;
 }
 
+/** @param {any} args */
+function isReadOnlyDelegateArgs(args) {
+  const mode = String(args?.mode ?? '').trim().toLowerCase();
+  const iso = String(args?.isolation ?? 'none').trim().toLowerCase();
+  const target = String(args?.target ?? 'local').trim().toLowerCase();
+  return mode === 'read-only' && iso !== 'worktree' && !args?.verifyCmd && target === 'local';
+}
+
 /** @param {string} toolName @param {any} args @param {boolean} [isLookAround] */
 function isReadOnlyAllowedCall(toolName, args, isLookAround = false) {
   if (READ_ONLY_TOOL_SET.has(toolName)) return true;
+  if (toolName === 'bot_delegate') return isReadOnlyDelegateArgs(args);
   if (isLookAround && toolName === 'bot_suggest') return true;
-  if (toolName === 'bot_tools_manage' && String(args?.action ?? '').trim() === 'list') return true;
-  if (toolName === 'bot_crew_adopt' && String(args?.action ?? '').trim() === 'list') return true;
-  return false;
+  const action = String(args?.action ?? '').trim();
+  return (toolName === 'bot_tools_manage' || toolName === 'bot_crew_adopt') && action === 'list';
 }
 
 /** @param {any} runtime @param {string} toolName @param {unknown} error @param {Record<string, any>} [meta] */
@@ -677,8 +692,15 @@ function executeBotCrewAdopt(runtime, exec, args, refuseNonOwnerIm) {
  * @param {Record<string, any>} [options]
  */
 export function buildBotToolDefinitions(getRuntime = getActiveBotsRuntime, options = {}) {
+  const requireConfirm = async (/** @type {any} */ req, /** @type {any} */ exec) => {
+    const confirmAction = options.confirmAction ?? confirmModelAction;
+    const decision = await confirmAction(req, exec?.signal, exec);
+    return decision?.ok === true ? null : errOut(refusalTextFor(decision, exec?.signal));
+  };
   const allDefs = [
     ...buildBasicBotTools(getRuntime),
+    ...buildWorkspaceTools(getRuntime, { resolveCallerBot, makeTool }),
+    ...buildBotScheduleTools(getRuntime, { resolveCallerBot, makeTool }),
     ...createHandleBoundBotFsTools({ getRuntime, resolveCaller: resolveCallerBot }),
     ...buildZeroTrustBotItemTools(getRuntime, resolveCallerBot),
     ...createReadonlyScmTools({
@@ -687,13 +709,20 @@ export function buildBotToolDefinitions(getRuntime = getActiveBotsRuntime, optio
       execFile: options?.execFile,
     }),
     ...buildGuardedBotTools(getRuntime, options),
+    ...buildDelegateTools(getRuntime, {
+      options,
+      resolveCallerBot,
+      requireConfirm,
+      resolveWorktreeRunner,
+      resolveItemUid,
+      botHomeDir,
+      reportToolAsyncError,
+      makeTool,
+      timeoutMs: CONFIRM_TOOL_TIMEOUT_MS,
+    }),
     ...buildMachineTools(getRuntime, options, {
       resolveCallerBot,
-      requireConfirm: async (/** @type {any} */ req, /** @type {any} */ exec) => {
-        const confirmAction = options.confirmAction ?? confirmModelAction;
-        const decision = await confirmAction(req, exec?.signal, exec);
-        return decision?.ok === true ? null : errOut(refusalTextFor(decision, exec?.signal));
-      },
+      requireConfirm,
       makeTool,
     }),
   ].map((def) => wrapWithLookAroundPolicy(def, getRuntime));
@@ -715,8 +744,9 @@ export function buildBotToolDefinitions(getRuntime = getActiveBotsRuntime, optio
 function registerDefsAndGuard(ctx, defs, getRuntime, wrap) {
   /** @type {Array<() => void>} */
   const disposers = [];
+  const tools = readCordisService(ctx, 'tools');
   for (const def of defs) {
-    const off = ctx?.tools?.register?.(wrap(def));
+    const off = tools?.register?.(wrap(def));
     if (typeof off === 'function') disposers.push(off);
   }
   disposers.push(ensureBuiltinEndTurnTool(ctx, { defineTool: wrap }));

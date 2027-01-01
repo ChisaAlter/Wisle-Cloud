@@ -1040,6 +1040,62 @@ $$ LANGUAGE plpgsql`,
       `CREATE INDEX IF NOT EXISTS space_workspaces_space_updated_idx ON space_workspaces(space_id, updated_at_ms)`,
     ],
   },
+  {
+    id: '0018_session_event_sources',
+    name: 'Preserve source-event references and fence the writer during session transfers',
+    statements: [
+      `ALTER TABLE space_session_events ADD COLUMN IF NOT EXISTS source_event_seqs_json TEXT`,
+      `CREATE TABLE IF NOT EXISTS session_transfer_fences (
+  space_id TEXT NOT NULL REFERENCES spaces(id) ON DELETE CASCADE,
+  session_id TEXT NOT NULL,
+  operation_id TEXT NOT NULL UNIQUE REFERENCES execution_switches(operation_id) ON DELETE CASCADE,
+  PRIMARY KEY (space_id, session_id)
+)`,
+    ],
+  },
+  {
+    id: '0019_workspace_membership',
+    name: 'Preserve cloud project membership across runtime sleep and transfer',
+    statements: [
+      `ALTER TABLE space_workspaces ADD COLUMN IF NOT EXISTS session_ids_json TEXT NOT NULL DEFAULT '[]'`,
+    ],
+  },
+  {
+    id: '0020_space_session_catalog',
+    name: 'Keep a scoped session directory for offline browsing without starting a sandbox',
+    statements: [
+      `CREATE TABLE IF NOT EXISTS space_session_catalog (
+  space_id TEXT NOT NULL REFERENCES spaces(id) ON DELETE CASCADE,
+  session_id TEXT NOT NULL,
+  title TEXT NOT NULL,
+  workspace_id TEXT,
+  blank BOOLEAN NOT NULL,
+  is_scratch BOOLEAN NOT NULL,
+  updated_at_ms BIGINT NOT NULL,
+  PRIMARY KEY (space_id, session_id)
+)`,
+    ],
+  },
+  {
+    id: '0021_space_sidebar_state',
+    name: 'Retain archive and pin order and classify sessions by their own space scratch directory',
+    statements: [
+      `ALTER TABLE space_session_catalog ADD COLUMN IF NOT EXISTS cwd TEXT`,
+      `CREATE TABLE IF NOT EXISTS space_sidebar_state (
+  space_id TEXT PRIMARY KEY REFERENCES spaces(id) ON DELETE CASCADE,
+  pinned_ids_json TEXT NOT NULL DEFAULT '[]',
+  archived_ids_json TEXT NOT NULL DEFAULT '[]',
+  scratch_cwd TEXT
+)`,
+    ],
+  },
+  {
+    id: '0022_session_scratch',
+    name: 'Preserve no-directory session identity independently of host path spelling',
+    statements: [
+      `ALTER TABLE space_sessions ADD COLUMN IF NOT EXISTS is_scratch BOOLEAN NOT NULL DEFAULT FALSE`,
+    ],
+  },
 ];
 
 export const PG_CORE_DDL_STATEMENTS: readonly string[] = PG_CORE_MIGRATIONS.flatMap(

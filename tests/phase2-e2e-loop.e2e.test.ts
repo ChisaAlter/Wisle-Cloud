@@ -16,6 +16,7 @@ import {
   apiJson,
   createPkcePair,
   nextWsJson,
+  serveMuxBaselines,
   waitForWsClose,
   waitForWsOpen,
   withTempCloudServer,
@@ -968,6 +969,8 @@ describe('Wisle-Cloud Phase 2 Full End-to-End Closed Loop', () => {
 
   it('bridges Mobile Gateway host/git/mux frames to live SpaceRuntime upstream with RBAC and sid revocation', async () => {
     const upstreamMuxClients = new Set<WebSocket>();
+    let holdControl!: (resume: () => void) => void;
+    const awaitingControl = new Promise<() => void>(resolve => { holdControl = resolve; });
     const receivedHostCalls: Array<{ method: string; actor: string; owner: string }> = [];
     const receivedGitCalls: Array<{ action: string; actor: string; owner: string }> = [];
 
@@ -1060,6 +1063,7 @@ describe('Wisle-Cloud Phase 2 Full End-to-End Closed Loop', () => {
           if (url.pathname === '/api/remote.mux') {
             wss.handleUpgrade(req, socket, head, (ws) => {
               upstreamMuxClients.add(ws);
+              serveMuxBaselines(ws, holdControl);
               ws.on('close', () => upstreamMuxClients.delete(ws));
             });
           } else {
@@ -1166,7 +1170,8 @@ describe('Wisle-Cloud Phase 2 Full End-to-End Closed Loop', () => {
           const hello = await helloPromise;
           expect(hello.runtimeState).toBe('running');
 
-          // Subscribe mux -> connects to upstream /api/remote.mux
+          // A transport-only connection is not yet a working subscription.
+          let acknowledged = false;
           const subAck = nextWsJson(
             mobileWs,
             (m) => m.type === 'dshd.host.rpc.response' && m.payload?.requestId === 'm_sub',
@@ -1174,8 +1179,22 @@ describe('Wisle-Cloud Phase 2 Full End-to-End Closed Loop', () => {
           mobileWs.send(
             JSON.stringify({ type: 'dshd.host.mux.subscribe', requestId: 'm_sub', spaceId }),
           );
+          void subAck.then(() => { acknowledged = true; });
+          const resume = await awaitingControl;
+          const firstRpc = nextWsJson(mobileWs, m => m.payload?.requestId === 'first_rpc');
+          mobileWs.send(JSON.stringify({
+            type: 'dshd.host.rpc.request', requestId: 'first_rpc', method: 'llm.models',
+          }));
+          // A pong confirms the gateway saw both requests before we release
+          // the control baseline. No sleeps or assumptions about machine speed.
+          const pong = nextWsJson(mobileWs, m => m.type === 'mobile.pong');
+          mobileWs.send(JSON.stringify({ type: 'mobile.ping', seq: 42 }));
+          await pong;
+          expect(acknowledged).toBe(false);
+          expect(receivedHostCalls).toHaveLength(0);
+          resume();
           expect((await subAck).payload.ok).toBe(true);
-          await new Promise((r) => setTimeout(r, 40));
+          expect((await firstRpc).payload.ok).toBe(true);
           expect(upstreamMuxClients.size).toBe(1);
 
           // Upstream mux pushes assistant/chunk (dropped) and session/event (forwarded)

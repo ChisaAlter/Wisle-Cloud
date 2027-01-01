@@ -476,6 +476,36 @@ describe('Wisle-Cloud Docker Sandbox, PostgreSQL Dual-Engine & Observability E2E
     }
   });
 
+  it('preserves an adopted sandbox until sleep, then switches images on the same volume', async () => {
+    const { executor, docker } = createFakeDockerExecutor();
+    let port = 49480;
+    const driverFor = (sandboxImage: string) => new DockerSandboxDriver(
+      createConfig({ sandboxImage, sandboxWatchIntervalMs: 0 }),
+      { executor, watchIntervalMs: 0, portAllocator: async () => ++port, healthProbe: async () => true },
+    );
+    const oldDriver = driverFor('wisle:old');
+    const next = driverFor('wisle:next');
+    const spaceId = 'spc_upgrade';
+    try {
+      const prior = await oldDriver.start({ spaceId, executionOwnerId: 'usr_owner', actorUserId: 'usr_owner' });
+      const start = docker.commands.length;
+      expect(await next.reconcilePersistedContainer(prior, () => {})).toBe('running');
+      expect(docker.commands.slice(start).some(([op]) => ['stop', 'rm', 'run'].includes(op!))).toBe(false);
+      await next.stop(spaceId);
+      const beforeWake = docker.commands.length;
+      const resumed = await next.wake(spaceId, 'usr_owner');
+      const commands = docker.commands.slice(beforeWake);
+      expect(commands.some(([op]) => op === 'start')).toBe(false);
+      expect(commands.find(([op]) => op === 'run')?.at(-1)).toBe('wisle:next');
+      expect(resumed.containerImage).toBe('wisle:next');
+      expect(resumed.volumeId).toBe(prior.volumeId);
+      expect(docker.volumes.size).toBe(1);
+    } finally {
+      await next.closeAll();
+      await oldDriver.closeAll();
+    }
+  });
+
   it('supports Docker HTTP Engine API mode and validates Dockerfile.sandbox & build-sandbox-image.mjs --dry-run', async () => {
     const engineRequests: Array<{ method: string; path: string; body: any }> = [];
     let engineRunning = false;
@@ -599,6 +629,7 @@ describe('Wisle-Cloud Docker Sandbox, PostgreSQL Dual-Engine & Observability E2E
       nodeRuntime: true,
       gitInstalled: true,
       harnessInstalled: true,
+      runtimeMethodsVerified: true,
       sandboxPluginPresent: true,
       nonRootUser: true,
       isolatedHomeEnv: true,

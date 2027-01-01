@@ -171,7 +171,7 @@ export function buildStepExecutionSpec(plan, liveBot, sessionId, resolvedCwd, st
     cwd: resolvedCwd,
     into: plan.into || 'new-worktree',
     prompt: stepPrompt,
-    title: `Plan ${plan.stepId}`,
+    title: `计划 ${plan.stepId}`,
     doneMeans: plan.doneMeans ?? undefined,
     workerAgent: plan.workerAgent ?? undefined,
     workerRuntime: plan.workerRuntime ?? undefined,

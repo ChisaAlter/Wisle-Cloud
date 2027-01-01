@@ -1,5 +1,7 @@
 import type { IncomingMessage } from 'node:http';
 import WebSocket from 'ws';
+import { checkMobilePlacement, mobileDirectoryResult, mobileUpdates } from './directory.js';
+import { MobileMuxLease, subscribeUpstreamMux, type MuxScope, type UpstreamMuxInput } from './mux.js';
 import { z } from 'zod';
 import type { WisleCloudConfig } from '../../config.js';
 import { AppError, type ErrorCode } from '../../shared/errors.js';
@@ -8,6 +10,7 @@ import {
   findPeerIdInParams,
   LIVE_PEER_DELETE_SOURCE_ONLY_CODE,
 } from '../../shared/peer-id.js';
+import { hasForbiddenTokenInQuery } from '../auth/middleware.js';
 import type { AuthService } from '../auth/service.js';
 import type { BotPlacementService } from '../bots/placement-service.js';
 import type { CredentialsService } from '../credentials/service.js';
@@ -90,18 +93,7 @@ export interface SpaceUpstreamBridge {
     placementEpoch?: number;
     snapshotRevision?: number;
   }): Promise<unknown>;
-  subscribeMux(input: {
-    upstreamBaseUrl: string;
-    spaceId: string;
-    actorUserId: string;
-    executionOwnerId: string;
-    role: SpaceRole;
-    onFrame: (frame: {
-      rpcId: string;
-      envelope: { type: 'server-request'; rpcId: string; payload: Record<string, unknown> };
-    }) => void;
-    onError?: (err: Error) => void;
-  }): () => void;
+  subscribeMux(input: UpstreamMuxInput): (() => void) | Promise<() => void>;
 }
 
 const InboundFrameSchema = z.discriminatedUnion('type', [
@@ -172,29 +164,6 @@ export interface MobileGatewayDeps {
   upstreamBridge?: SpaceUpstreamBridge;
 }
 
-function toWsBaseUrl(httpBaseUrl: string): string {
-  const parsed = new URL(httpBaseUrl);
-  parsed.protocol = parsed.protocol === 'https:' ? 'wss:' : 'ws:';
-  return parsed.toString().replace(/\/+$/, '');
-}
-
-function isChunkPayload(obj: unknown): boolean {
-  if (!obj || typeof obj !== 'object') return false;
-  const rec = obj as Record<string, unknown>;
-  if (rec.type === 'assistant/chunk') return true;
-  if (rec.payload && typeof rec.payload === 'object') {
-    const inner = rec.payload as Record<string, unknown>;
-    if (inner.type === 'assistant/chunk') return true;
-  }
-  if (rec.envelope && typeof rec.envelope === 'object') {
-    const env = rec.envelope as Record<string, unknown>;
-    if (env.payload && typeof env.payload === 'object') {
-      if ((env.payload as Record<string, unknown>).type === 'assistant/chunk') return true;
-    }
-  }
-  return false;
-}
-
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
@@ -203,6 +172,27 @@ function readNonEmptyString(value: unknown): string | null {
   if (typeof value !== 'string') return null;
   const trimmed = value.trim();
   return trimmed.length > 0 ? trimmed : null;
+}
+
+// session/page uses an exclusive older cursor and an inclusive high-water mark.
+const historyWindowSchema = z.object({
+  maxMessages: z.int().positive().default(50),
+  beforeSeq: z.int().nonnegative().optional(),
+  throughSeq: z.int().min(-1).optional(),
+  afterSeq: z.int().min(-1).optional(),
+  turnWindow: z.object({ minMessages: z.int().positive(), minTurns: z.int().positive() }).optional(),
+}).refine(({ turnWindow, maxMessages }) => !turnWindow || turnWindow.minMessages <= maxMessages);
+
+function storedHistoryRequest(payload: Record<string, unknown>) {
+  const args = isPlainRecord(payload.args) ? payload.args : payload;
+  const request = isPlainRecord(args.request) ? args.request : args;
+  const address = isPlainRecord(request.address) ? request.address : request;
+  const sessionId = readNonEmptyString(address.sessionId);
+  const window = historyWindowSchema.safeParse(request);
+  if (!sessionId || !window.success || (address.kind !== undefined && address.kind !== 'session')) {
+    throw new AppError({ code: 'VALIDATION_ERROR', status: 400, message: 'Invalid session history request' });
+  }
+  return { sessionId, window: window.data };
 }
 
 const PENDING_APPROVAL_RPC_ID_RE = /^cloud::[^:]+::pending::(.+)$/;
@@ -450,17 +440,7 @@ function createDefaultSpaceUpstreamBridge(): SpaceUpstreamBridge {
             value?: unknown;
             error?: { message?: string } | string;
           };
-          if (resultObj.ok === true) {
-            if (
-              (input.method === 'session.history' || input.method === 'subagent.history') &&
-              isPlainRecord(resultObj.value) &&
-              Array.isArray(resultObj.value.records) &&
-              !Array.isArray(resultObj.value.events)
-            ) {
-              return { ...resultObj.value, events: resultObj.value.records };
-            }
-            return resultObj.value;
-          }
+          if (resultObj.ok === true) return resultObj.value;
           const msg =
             typeof resultObj.error === 'string'
               ? resultObj.error
@@ -607,99 +587,7 @@ function createDefaultSpaceUpstreamBridge(): SpaceUpstreamBridge {
     },
 
     subscribeMux(input) {
-      const wsUrl = `${toWsBaseUrl(input.upstreamBaseUrl)}/api/remote.mux`;
-      const ws = new WebSocket(wsUrl, {
-        headers: {
-          'x-wisle-space-id': input.spaceId,
-          'x-wisle-actor-user-id': input.actorUserId,
-          'x-wisle-execution-owner-id': input.executionOwnerId,
-          'x-wisle-role': input.role,
-        },
-      });
-
-      ws.on('open', () => {
-        try {
-          ws.send(
-            JSON.stringify({
-              type: 'open',
-              streamId: 'mob_events',
-              endpoint: '$events',
-              payload: { args: {} },
-            }),
-          );
-          ws.send(
-            JSON.stringify({
-              type: 'open',
-              streamId: 'mob_control',
-              endpoint: 'session/control',
-              payload: {},
-            }),
-          );
-        } catch {
-          // Ignore send error if socket closed immediately
-        }
-      });
-
-      ws.on('message', (raw) => {
-        let parsed: unknown;
-        try {
-          parsed = JSON.parse(raw.toString('utf8'));
-        } catch {
-          return;
-        }
-        if (isChunkPayload(parsed) || !parsed || typeof parsed !== 'object') {
-          return;
-        }
-        const rec = parsed as Record<string, unknown>;
-        upstreamSeq += 1;
-        const fallbackRpcId = `cloud::${input.spaceId}::up_${upstreamSeq}`;
-
-        if (
-          typeof rec.rpcId === 'string' &&
-          rec.envelope &&
-          typeof rec.envelope === 'object'
-        ) {
-          const env = rec.envelope as Record<string, unknown>;
-          const rpcId = rec.rpcId.startsWith(`cloud::${input.spaceId}::`)
-            ? rec.rpcId
-            : fallbackRpcId;
-          input.onFrame({
-            rpcId,
-            envelope: {
-              type: 'server-request',
-              rpcId,
-              payload:
-                env.payload && typeof env.payload === 'object'
-                  ? (env.payload as Record<string, unknown>)
-                  : (rec as Record<string, unknown>),
-            },
-          });
-          return;
-        }
-
-        input.onFrame({
-          rpcId: fallbackRpcId,
-          envelope: {
-            type: 'server-request',
-            rpcId: fallbackRpcId,
-            payload: rec,
-          },
-        });
-      });
-
-      ws.on('error', (err) => {
-        input.onError?.(err);
-      });
-
-      return () => {
-        if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
-          try {
-            ws.close(1000, 'MUX_UNSUBSCRIBE');
-          } catch {
-            // Ignore upstream close error
-          }
-        }
-      };
+      return subscribeUpstreamMux(input, () => ++upstreamSeq);
     },
   };
 }
@@ -716,13 +604,15 @@ function sanitizeGatewayHostResult(method: string, value: unknown): unknown {
       ),
     };
   }
-  if (
-    (method === 'session.history' || method === 'subagent.history') &&
-    Array.isArray(rec.events)
-  ) {
+  if (method === 'session.history' || method === 'subagent.history') {
+    // Both the peer and the runtime can return a session/page envelope. Never
+    // forward a second, unfiltered copy of the log in the records field.
+    const { records, events, ...page } = rec;
+    const entries = Array.isArray(events) ? events : records;
+    if (!Array.isArray(entries)) return value;
     return {
-      ...rec,
-      events: rec.events.filter((evt) => {
+      ...page,
+      events: entries.filter((evt) => {
         if (!evt || typeof evt !== 'object') return true;
         const entry = evt as { type?: string; event?: { type?: string } };
         return entry.type !== 'assistant/chunk' && entry.event?.type !== 'assistant/chunk';
@@ -841,18 +731,6 @@ function mapMobileMethodToPeerRpc(method: string): string {
       if (method.startsWith('host.')) return method;
       return `host.${method.replace(/\//g, '.')}`;
   }
-}
-
-function adaptPeerRpcValueForMobileSpa(method: string, value: unknown): unknown {
-  if (
-    (method === 'session.history' || method === 'subagent.history') &&
-    isPlainRecord(value) &&
-    Array.isArray(value.records) &&
-    !Array.isArray(value.events)
-  ) {
-    return { ...value, events: value.records };
-  }
-  return value;
 }
 
 function mergeMobileBotsResult(cloudResult: unknown, peerBots: PeerBotSummary[]): unknown {
@@ -1235,16 +1113,8 @@ export class MobileGatewayService implements DeviceEventBroadcaster {
     rejectedQueryToken: boolean;
   } {
     const parsedUrl = new URL(req.url || '/mobile/v2/ws', 'http://localhost');
-    for (const key of parsedUrl.searchParams.keys()) {
-      const lower = key.toLowerCase();
-      if (
-        lower === 'token' ||
-        lower === 'access_token' ||
-        lower === 'jwt' ||
-        lower === 'authorization'
-      ) {
-        return { token: null, rejectedQueryToken: true };
-      }
+    if (hasForbiddenTokenInQuery(req.url || '/mobile/v2/ws')) {
+      return { token: null, rejectedQueryToken: true };
     }
     const spaceIdQuery = parsedUrl.searchParams.get('spaceId') || undefined;
 
@@ -1337,20 +1207,36 @@ export class MobileGatewayService implements DeviceEventBroadcaster {
     let actorUserId: string | null = null;
     let authSessionId: string | null = null;
     let activeSpaceId: string | null = null;
-    let activeRole: SpaceRole = 'viewer';
-    let executionOwnerId: string | null = null;
-    let muxUnsub: (() => void) | null = null;
-    let muxSpaceId: string | null = null;
-    let muxWanted = false;
+    let selecting: { requestId: string } | undefined;
     let botsEventsUnsub: (() => void) | null = null;
     let botsEventsSpaceId: string | null = null;
     let botsEventsWanted = false;
     let socketClosed = false;
     let cleanedUp = false;
-    let muxEpoch = 0;
     let authTimer: ReturnType<typeof setTimeout> | null = null;
     let cleanupPreAuthListener = () => {};
     const downstreamId = `mobile_ws_${++this.downstreamSeq}`;
+    let mux: MobileMuxLease | undefined;
+    const stopMux = () => {
+      const previous = mux;
+      mux = undefined;
+      previous?.stop();
+    };
+    const subscribeMux = async (scope: MuxScope) => {
+      stopMux();
+      const next = new MobileMuxLease(scope.spaceId, message => {
+        if (socket.readyState === WebSocket.OPEN) socket.send(message);
+      });
+      mux = next;
+      try {
+        await next.prepare(this.subscribeSpaceMux(socket, scope, downstreamId, next));
+        if (mux === next && socket.readyState === WebSocket.OPEN) return next;
+      } catch (error) {
+        if (mux !== next) return;
+        stopMux();
+        throw error;
+      }
+    };
 
     const clearAuthTimer = () => {
       if (authTimer) {
@@ -1359,22 +1245,22 @@ export class MobileGatewayService implements DeviceEventBroadcaster {
       }
     };
 
+    const stopBotsEvents = () => {
+      botsEventsSpaceId = null;
+      botsEventsUnsub?.();
+      botsEventsUnsub = null;
+      this.deps.liveShare?.unsubscribeBotEvents(downstreamId);
+    };
+
     const cleanup = () => {
       socketClosed = true;
       clearAuthTimer();
       cleanupPreAuthListener();
       if (cleanedUp) return;
       cleanedUp = true;
-      muxWanted = false;
+      stopMux();
       botsEventsWanted = false;
-      muxEpoch += 1;
-      muxUnsub?.();
-      muxUnsub = null;
-      muxSpaceId = null;
-      botsEventsUnsub?.();
-      botsEventsUnsub = null;
-      botsEventsSpaceId = null;
-      this.deps.liveShare?.unsubscribeBotEvents(downstreamId);
+      stopBotsEvents();
       this.deps.liveShare?.closeDownstreamSocket(downstreamId, 'downstream-closed');
       this.connectionEvictors.delete(socket);
       this.activeSockets.delete(socket);
@@ -1429,17 +1315,15 @@ export class MobileGatewayService implements DeviceEventBroadcaster {
     }
 
     const subscribeBotsEventsForSpace = (userId: string, spaceId: string) => {
-      botsEventsUnsub?.();
-      botsEventsUnsub = null;
-      botsEventsSpaceId = null;
-      this.deps.liveShare?.unsubscribeBotEvents(downstreamId);
+      stopBotsEvents();
+      botsEventsSpaceId = spaceId;
       if (this.deps.liveShare && this.isVerifiedAccountHubSpace(userId, spaceId)) {
         botsEventsUnsub = this.deps.liveShare.subscribeBotEvents(
           userId,
           spaceId,
           downstreamId,
           (evt) => {
-            if (socketClosed || socket.readyState !== WebSocket.OPEN) return;
+            if (socketClosed || socket.readyState !== WebSocket.OPEN || botsEventsSpaceId !== spaceId) return;
             socket.send(
               JSON.stringify({
                 type: 'dshBots.events.frame',
@@ -1450,23 +1334,15 @@ export class MobileGatewayService implements DeviceEventBroadcaster {
           },
         );
       }
-      botsEventsSpaceId = spaceId;
     };
 
     this.connectionEvictors.set(socket, {
       usesSpace: (spaceId) =>
-        activeSpaceId === spaceId || muxSpaceId === spaceId || botsEventsSpaceId === spaceId,
+        activeSpaceId === spaceId || mux?.spaceId === spaceId || botsEventsSpaceId === spaceId,
       evict: (code, reason) => {
-        muxWanted = false;
+        stopMux();
         botsEventsWanted = false;
-        muxEpoch += 1;
-        muxUnsub?.();
-        muxUnsub = null;
-        muxSpaceId = null;
-        botsEventsUnsub?.();
-        botsEventsUnsub = null;
-        botsEventsSpaceId = null;
-        this.deps.liveShare?.unsubscribeBotEvents(downstreamId);
+        stopBotsEvents();
         this.deps.liveShare?.closeDownstreamSocket(downstreamId, reason);
         try {
           if (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING) {
@@ -1477,6 +1353,21 @@ export class MobileGatewayService implements DeviceEventBroadcaster {
         }
       },
     });
+
+    const confirmSpace = (scope: MuxScope, requestId?: string) => {
+      const { actorUserId: userId, spaceId, executionOwnerId, role } = scope;
+      const runtime = this.deps.runtimeService.getRuntimeStatus(userId, spaceId);
+      const devices = this.resolveOwnerDevicesSnapshot(userId, spaceId);
+      const updatedAtMs = Math.max(Date.now(), this.lastDevicesUpdatedAtByUser.get(userId) ?? 0);
+      this.lastDevicesUpdatedAtByUser.set(userId, updatedAtMs);
+      activeSpaceId = spaceId;
+      this.socketContexts.set(socket, { userId, spaceId });
+      socket.send(JSON.stringify({
+        type: 'mobile.hello_ack', requestId, userId, actorUserId: userId, executionOwnerId, spaceId, role,
+        runtimeState: runtime.state, boundDeviceId: runtime.targetDeviceId,
+        protocolVersion: '2.0', updatedAtMs, devices,
+      }));
+    };
 
     const authenticate = async (token: string, requestedSpaceId?: string): Promise<boolean> => {
       try {
@@ -1495,9 +1386,6 @@ export class MobileGatewayService implements DeviceEventBroadcaster {
         actorUserId = execCtx.actorUserId;
         cleanupPreAuthListener();
         authSessionId = verified.sessionId;
-        activeSpaceId = execCtx.spaceId;
-        activeRole = execCtx.role;
-        executionOwnerId = execCtx.executionOwnerId;
 
         let sessionSet = this.socketsBySession.get(authSessionId);
         if (!sessionSet) {
@@ -1512,31 +1400,7 @@ export class MobileGatewayService implements DeviceEventBroadcaster {
           this.socketsByUser.set(actorUserId, userSet);
         }
         userSet.add(socket);
-        this.socketContexts.set(socket, { userId: actorUserId, spaceId: activeSpaceId });
-
-        const runtime = this.deps.runtimeService.getRuntimeStatus(actorUserId, activeSpaceId);
-        const devicesSnapshot = this.resolveOwnerDevicesSnapshot(actorUserId, activeSpaceId);
-        const updatedAtMs = Math.max(
-          Date.now(),
-          this.lastDevicesUpdatedAtByUser.get(actorUserId) ?? 0,
-        );
-        this.lastDevicesUpdatedAtByUser.set(actorUserId, updatedAtMs);
-
-        socket.send(
-          JSON.stringify({
-            type: 'mobile.hello_ack',
-            userId: actorUserId,
-            actorUserId,
-            executionOwnerId,
-            spaceId: activeSpaceId,
-            role: activeRole,
-            runtimeState: runtime.state,
-            boundDeviceId: runtime.targetDeviceId,
-            protocolVersion: '2.0',
-            updatedAtMs,
-            devices: devicesSnapshot,
-          }),
-        );
+        confirmSpace(execCtx);
         return true;
       } catch (err) {
         if (socketClosed) {
@@ -1639,7 +1503,7 @@ export class MobileGatewayService implements DeviceEventBroadcaster {
         return;
       }
 
-      if (!actorUserId || !authSessionId || !activeSpaceId || !executionOwnerId) {
+      if (!actorUserId || !authSessionId || !activeSpaceId) {
         socket.close(4001, 'UNAUTHORIZED');
         return;
       }
@@ -1656,124 +1520,75 @@ export class MobileGatewayService implements DeviceEventBroadcaster {
       }
 
       if (frame.type === 'mobile.space.select') {
+        const previous = selecting;
+        selecting = frame;
+        let detached = !!previous;
         try {
-          const execCtx = this.deps.identityService.resolveExecutionContext(
-            actorUserId,
-            frame.spaceId,
-          );
-          const prevSpaceId = activeSpaceId;
-          activeSpaceId = execCtx.spaceId;
-          activeRole = execCtx.role;
-          executionOwnerId = execCtx.executionOwnerId;
-          this.socketContexts.set(socket, { userId: actorUserId, spaceId: activeSpaceId });
-          if (prevSpaceId !== activeSpaceId) {
+          const scope = this.deps.identityService.resolveExecutionContext(actorUserId, frame.spaceId);
+          detached = true;
+          stopBotsEvents();
+          if (activeSpaceId !== scope.spaceId) {
             this.deps.liveShare?.closeDownstreamSocket(downstreamId, 'space-switched');
           }
-          if (muxWanted) {
-            const myEpoch = ++muxEpoch;
-            muxUnsub?.();
-            muxUnsub = null;
-            muxSpaceId = null;
-            const nextUnsub = await this.subscribeSpaceMux(
-              socket,
-              activeSpaceId,
-              actorUserId,
-              executionOwnerId,
-              activeRole,
-              downstreamId,
-            );
-            if (
-              socketClosed ||
-              !muxWanted ||
-              myEpoch !== muxEpoch ||
-              socket.readyState !== WebSocket.OPEN
-            ) {
-              nextUnsub();
-              return;
-            }
-            muxUnsub = nextUnsub;
-            muxSpaceId = activeSpaceId;
-          } else {
-            muxEpoch += 1;
-          }
-          if (botsEventsWanted) {
-            subscribeBotsEventsForSpace(actorUserId, activeSpaceId);
-          }
-          const runtime = this.deps.runtimeService.getRuntimeStatus(actorUserId, activeSpaceId);
-          const devicesSnapshot = this.resolveOwnerDevicesSnapshot(actorUserId, activeSpaceId);
-          const updatedAtMs = Math.max(
-            Date.now(),
-            this.lastDevicesUpdatedAtByUser.get(actorUserId) ?? 0,
-          );
-          this.lastDevicesUpdatedAtByUser.set(actorUserId, updatedAtMs);
-
-          socket.send(
-            JSON.stringify({
-              type: 'mobile.hello_ack',
-              userId: actorUserId,
-              actorUserId,
-              executionOwnerId,
-              spaceId: activeSpaceId,
-              role: activeRole,
-              runtimeState: runtime.state,
-              boundDeviceId: runtime.targetDeviceId,
-              protocolVersion: '2.0',
-              updatedAtMs,
-              devices: devicesSnapshot,
-            }),
-          );
-        } catch (err) {
-          socket.send(
-            JSON.stringify({
+          const next = mux ? await subscribeMux(scope) : undefined;
+          if (socketClosed || socket.readyState !== WebSocket.OPEN) return;
+          if (selecting !== frame) {
+            socket.send(JSON.stringify({
               type: 'dshd.host.rpc.response',
-              payload: {
-                requestId: frame.requestId,
-                ok: false,
-                error: err instanceof Error ? err.message : 'Space selection failed',
-              },
-            }),
-          );
+              payload: { requestId: frame.requestId, ok: false, code: 'SPACE_SELECT_SUPERSEDED',
+                error: 'A newer space selection took priority' },
+            }));
+            return;
+          }
+          // Do not change the socket's default space or expose new events
+          // while its runtime is starting. Revalidate after that async gap.
+          const current = this.deps.identityService.resolveExecutionContext(actorUserId, scope.spaceId);
+          if (current.role !== scope.role || current.executionOwnerId !== scope.executionOwnerId) {
+            throw new AppError({ code: 'RBAC_SPACE_ACCESS_DENIED', status: 403, message: 'Space access changed' });
+          }
+          confirmSpace(current, frame.requestId);
+          next?.activate();
+          if (botsEventsWanted) subscribeBotsEventsForSpace(actorUserId, current.spaceId);
+        } catch (err) {
+          if (socketClosed || socket.readyState !== WebSocket.OPEN) return;
+          socket.send(JSON.stringify({
+            type: 'dshd.host.rpc.response', payload: formatMobileErrorPayload(frame.requestId, err),
+          }));
+          if (selecting === frame && detached) {
+            stopMux();
+            socket.close(1012, 'MUX_RECONNECT');
+          }
+        } finally {
+          if (selecting === frame) selecting = undefined;
         }
+        return;
+      }
+
+      if (selecting) {
+        socket.send(JSON.stringify({
+          type: frame.type === 'dshd.git.rpc.request' ? 'dshd.git.rpc.response' : 'dshd.host.rpc.response',
+          payload: { requestId: frame.requestId, ok: false, code: 'SPACE_SELECT_PENDING',
+            error: 'Wait for the selected space to be confirmed' },
+        }));
         return;
       }
 
       if (frame.type === 'dshd.host.mux.subscribe') {
         const targetSpaceId = frame.spaceId ?? activeSpaceId;
-        muxWanted = true;
-        const myEpoch = ++muxEpoch;
-        muxUnsub?.();
-        muxUnsub = null;
-        muxSpaceId = null;
         try {
           const execCtx = this.deps.identityService.resolveExecutionContext(
             actorUserId,
             targetSpaceId,
           );
-          const nextUnsub = await this.subscribeSpaceMux(
-            socket,
-            targetSpaceId,
-            execCtx.actorUserId,
-            execCtx.executionOwnerId,
-            execCtx.role,
-            downstreamId,
-          );
-          if (
-            socketClosed ||
-            !muxWanted ||
-            myEpoch !== muxEpoch ||
-            socket.readyState !== WebSocket.OPEN
-          ) {
-            nextUnsub();
-            return;
-          }
-          muxUnsub = nextUnsub;
-          muxSpaceId = targetSpaceId;
+          const next = await subscribeMux(execCtx);
+          if (!next) return;
           socket.send(
             JSON.stringify({
               type: 'dshd.host.rpc.response',
               payload: { requestId: frame.requestId, ok: true, value: { subscribed: true } },
             }),
           );
+          next.activate();
           // Replay current pending approvals for this space immediately.
           const pending = this.deps.confirmationService.listPending(actorUserId, targetSpaceId);
           for (const item of pending) {
@@ -1798,9 +1613,7 @@ export class MobileGatewayService implements DeviceEventBroadcaster {
             );
           }
         } catch (err) {
-          if (myEpoch === muxEpoch) {
-            muxWanted = false;
-          }
+          if (socketClosed || socket.readyState !== WebSocket.OPEN) return;
           socket.send(
             JSON.stringify({
               type: 'dshd.host.rpc.response',
@@ -1817,11 +1630,7 @@ export class MobileGatewayService implements DeviceEventBroadcaster {
       }
 
       if (frame.type === 'dshd.host.mux.unsubscribe') {
-        muxWanted = false;
-        muxEpoch += 1;
-        muxUnsub?.();
-        muxUnsub = null;
-        muxSpaceId = null;
+        stopMux();
         this.deps.liveShare?.closeDownstreamSocket(downstreamId, 'mux-unsubscribe');
         socket.send(
           JSON.stringify({
@@ -1861,10 +1670,7 @@ export class MobileGatewayService implements DeviceEventBroadcaster {
 
       if (frame.type === 'dshBots.events.unsubscribe') {
         botsEventsWanted = false;
-        botsEventsUnsub?.();
-        botsEventsUnsub = null;
-        botsEventsSpaceId = null;
-        this.deps.liveShare?.unsubscribeBotEvents(downstreamId);
+        stopBotsEvents();
         socket.send(
           JSON.stringify({
             type: 'dshd.host.rpc.response',
@@ -1880,6 +1686,25 @@ export class MobileGatewayService implements DeviceEventBroadcaster {
 
       if (frame.type === 'dshd.host.rpc.request') {
         const targetSpaceId = frame.spaceId ?? activeSpaceId;
+        // Web and Android can send their first RPC immediately after
+        // subscribing. Never run it ahead of this space's event stream.
+        const owner = mux;
+        if (owner?.spaceId === targetSpaceId) {
+          try {
+            await owner.ready;
+            owner.signal.throwIfAborted();
+          } catch {
+            if (socket.readyState === WebSocket.OPEN) {
+              socket.send(JSON.stringify({
+                type: 'dshd.host.rpc.response',
+                payload: { requestId: frame.requestId, ok: false, code: 'RUNTIME_UNAVAILABLE',
+                  error: 'Subscription changed before the request was sent' },
+              }));
+            }
+            return;
+          }
+        }
+        if (socket.readyState !== WebSocket.OPEN) return;
         await this.handleHostRpc(socket, {
           requestId: frame.requestId,
           method: frame.method,
@@ -1906,12 +1731,10 @@ export class MobileGatewayService implements DeviceEventBroadcaster {
 
   private async subscribeSpaceMux(
     socket: WebSocket,
-    spaceId: string,
-    actorUserId: string,
-    executionOwnerId: string,
-    role: SpaceRole,
+    { spaceId, actorUserId, executionOwnerId, role }: MuxScope,
     downstreamId: string,
-  ): Promise<() => void> {
+    lease: MobileMuxLease,
+  ): Promise<void> {
     const initialStatus = this.deps.runtimeService.getRuntimeStatus(actorUserId, spaceId);
     const hasOnlineDevice = this.hasOnlineBoundDevice(initialStatus);
     const accountHubActive = this.isVerifiedAccountHubSpace(actorUserId, spaceId);
@@ -1935,16 +1758,8 @@ export class MobileGatewayService implements DeviceEventBroadcaster {
       }
     }
 
-    const unsubControlPlane = this.deps.sessionService.subscribeMux(spaceId, (muxFrame) => {
-      if (socket.readyState === 1) {
-        socket.send(
-          JSON.stringify({
-            type: 'dshd.host.mux.frame',
-            payload: muxFrame,
-          }),
-        );
-      }
-    });
+    lease.signal.throwIfAborted();
+    lease.use(this.deps.sessionService.subscribeMux(spaceId, frame => lease.forward(frame)));
 
     let liveSeq = 0;
     const unsubLiveCatalog =
@@ -1954,24 +1769,11 @@ export class MobileGatewayService implements DeviceEventBroadcaster {
             spaceId,
             downstreamId,
             (evt) => {
-              if (socket.readyState !== 1) return;
+              if (lease.signal.aborted || socket.readyState !== WebSocket.OPEN) return;
               const emitLiveMux = (payload: Record<string, unknown>) => {
                 liveSeq += 1;
                 const rpcId = `cloud::${spaceId}::peer_${liveSeq}`;
-                socket.send(
-                  JSON.stringify({
-                    type: 'dshd.host.mux.frame',
-                    spaceId,
-                    payload: {
-                      rpcId,
-                      envelope: {
-                        type: 'server-request',
-                        rpcId,
-                        payload,
-                      },
-                    },
-                  }),
-                );
+                lease.forward({ rpcId, envelope: { type: 'server-request', rpcId, payload } });
               };
 
               if (evt.kind === 'offline') {
@@ -2000,43 +1802,32 @@ export class MobileGatewayService implements DeviceEventBroadcaster {
           )
         : null;
 
-    let unsubUpstream: (() => void) | null = null;
-    let releaseStream: (() => void) | null = null;
-    if (cloudRuntime && cloudRuntime.state === 'running' && cloudRuntime.upstreamBaseUrl) {
-      try {
-        releaseStream = this.deps.runtimeService.acquireUpstreamStream(spaceId);
-        unsubUpstream = this.upstreamBridge.subscribeMux({
-          upstreamBaseUrl: cloudRuntime.upstreamBaseUrl,
-          spaceId,
-          actorUserId,
-          executionOwnerId,
-          role,
-          onFrame: (muxFrame) => {
-            this.deps.runtimeService.touchRuntime(spaceId);
-            if (socket.readyState === 1) {
-              socket.send(
-                JSON.stringify({
-                  type: 'dshd.host.mux.frame',
-                  payload: muxFrame,
-                }),
-              );
-            }
-          },
-        });
-      } catch (err) {
-        unsubControlPlane();
-        unsubLiveCatalog?.();
-        releaseStream?.();
-        throw err;
-      }
+    if (unsubLiveCatalog) lease.use(unsubLiveCatalog);
+    if (cloudRuntime?.state === 'running' && cloudRuntime.upstreamBaseUrl) {
+      const updates = mobileUpdates(this.deps.sessionService, spaceId);
+      lease.use(this.deps.runtimeService.acquireUpstreamStream(spaceId));
+      lease.use(await this.upstreamBridge.subscribeMux({
+        upstreamBaseUrl: cloudRuntime.upstreamBaseUrl,
+        spaceId, actorUserId, executionOwnerId, role,
+        signal: lease.signal,
+        onFrame: (muxFrame) => {
+          if (lease.signal.aborted || socket.readyState !== WebSocket.OPEN) return;
+          this.deps.runtimeService.touchRuntime(spaceId);
+          const visible = updates(muxFrame.envelope.payload);
+          for (const [index, payload] of visible.entries()) {
+            const rpcId = index ? `${muxFrame.rpcId}::${index}` : muxFrame.rpcId;
+            lease.forward({ rpcId, envelope: { type: 'server-request', rpcId, payload } });
+          }
+        },
+        onError: () => {
+          // An established stream ended. Clients need a new baseline before
+          // sending more mutations, and will resubscribe on reconnect.
+          if (!lease.signal.aborted && socket.readyState === WebSocket.OPEN) {
+            socket.close(1012, 'MUX_RECONNECT');
+          }
+        },
+      }));
     }
-
-    return () => {
-      unsubControlPlane();
-      unsubLiveCatalog?.();
-      unsubUpstream?.();
-      releaseStream?.();
-    };
   }
 
   private async invokeUpstreamBotRpc(input: {
@@ -2247,6 +2038,7 @@ export class MobileGatewayService implements DeviceEventBroadcaster {
       );
 
       const accountHubActive = this.isVerifiedAccountHubSpace(execCtx.actorUserId, ctx.spaceId);
+      checkMobilePlacement(this.deps.sessionService, ctx.spaceId, ctx.method, payloadObj);
       let value: unknown;
 
       // Check for direct `peer~<machineId>~` entity RPCs (Contract §6).
@@ -2291,8 +2083,7 @@ export class MobileGatewayService implements DeviceEventBroadcaster {
             details: peerRes.error.details,
           });
         }
-        const adapted = adaptPeerRpcValueForMobileSpa(ctx.method, peerRes.value);
-        value = sanitizeGatewayHostResult(ctx.method, adapted);
+        value = sanitizeGatewayHostResult(ctx.method, peerRes.value);
       } else if (ctx.method === 'credentials.describe') {
         // Pure control-plane vault metadata (never cold-starts sandbox).
         value = {
@@ -2444,6 +2235,7 @@ export class MobileGatewayService implements DeviceEventBroadcaster {
 
         if (hasUpstream && runtime?.upstreamBaseUrl) {
           this.deps.runtimeService.touchRuntime(ctx.spaceId);
+          checkMobilePlacement(this.deps.sessionService, ctx.spaceId, ctx.method, payloadObj);
           const upstreamValue = await this.upstreamBridge.invokeHostRpc({
             upstreamBaseUrl: runtime.upstreamBaseUrl,
             spaceId: ctx.spaceId,
@@ -2453,7 +2245,9 @@ export class MobileGatewayService implements DeviceEventBroadcaster {
             method: ctx.method,
             payload: ctx.payload,
           });
-          value = sanitizeGatewayHostResult(ctx.method, upstreamValue);
+          checkMobilePlacement(this.deps.sessionService, ctx.spaceId, ctx.method, payloadObj);
+          const visible = mobileDirectoryResult(this.deps.sessionService, execCtx, runtime, ctx.method, upstreamValue);
+          value = sanitizeGatewayHostResult(ctx.method, visible);
 
           if (isAccountHubAggregated && this.deps.liveShare) {
             if (ctx.method === 'workspace.list') {
@@ -2564,16 +2358,8 @@ export class MobileGatewayService implements DeviceEventBroadcaster {
               break;
             }
             case 'session.history': {
-              const sessionId = String(payloadObj.sessionId || '');
-              const afterSeq =
-                typeof payloadObj.afterSeq === 'number' ? payloadObj.afterSeq : undefined;
-              const events = this.deps.sessionService.getHistory(
-                ctx.actorUserId,
-                ctx.spaceId,
-                sessionId,
-                afterSeq,
-              );
-              value = { events, hasMore: false };
+              const { sessionId, window } = storedHistoryRequest(payloadObj);
+              value = this.deps.sessionService.getHistoryPage(ctx.actorUserId, ctx.spaceId, sessionId, window);
               break;
             }
             case 'session.prompt': {

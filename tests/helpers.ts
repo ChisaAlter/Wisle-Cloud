@@ -141,3 +141,18 @@ export function waitForWsClose(ws: WebSocket): Promise<{ code: number; reason: s
     });
   });
 }
+
+// Mirror the independent initial frames sent by the native runner.
+// Tests can hold the control stream open without using timers.
+export function serveMuxBaselines(ws: WebSocket, onControl = (publish: () => void) => publish()) {
+  ws.on('message', raw => {
+    const { type, streamId, endpoint } = JSON.parse(raw.toString('utf8'));
+    if (type !== 'open') return;
+    const publish = (value: unknown) => ws.send(JSON.stringify({ type: 'item', streamId, value }));
+    if (endpoint === '$events') publish({ type: 'ready', clientId: 'test', host: { home: '/test' } });
+    if (endpoint === 'workspace/follow') publish({ type: 'baseline', value: { items: [] } });
+    if (endpoint === 'session/control') {
+      onControl(() => publish({ type: 'baseline', value: { projections: [] } }));
+    }
+  });
+}

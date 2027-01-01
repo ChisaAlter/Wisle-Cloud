@@ -1,11 +1,19 @@
-import { randomBytes, timingSafeEqual } from 'node:crypto';
+import {
+  createHash,
+  createPublicKey,
+  randomBytes,
+  timingSafeEqual,
+  verify as cryptoVerify,
+  type KeyObject,
+} from 'node:crypto';
 import type { IncomingMessage } from 'node:http';
-import { and, desc, eq, inArray, isNull } from 'drizzle-orm';
+import { and, desc, eq, inArray, isNull, lte } from 'drizzle-orm';
 import type { WebSocket } from 'ws';
 import { z } from 'zod';
 import type { WisleCloudConfig } from '../../config.js';
 import type { SqliteDb } from '../../db/index.js';
 import {
+  deviceAuthChallenges,
   deviceCloudShareAuditLogs,
   devices,
   spaceMembers,
@@ -15,6 +23,7 @@ import {
 import { AppError } from '../../shared/errors.js';
 import { isValidMachineId } from '../../shared/peer-id.js';
 import { sha256Hex } from '../auth/crypto.js';
+import { hasForbiddenTokenInQuery } from '../auth/middleware.js';
 import { IdentityService, newId } from '../identity/service.js';
 import type { AdminAuditTx } from '../admin/audit.js';
 import {
@@ -77,6 +86,8 @@ export interface PublicDeviceView {
   revokedAtMs: number | null;
   revoked: boolean;
   tombstoneReason: string | null;
+  ed25519PublicKey?: string | null;
+  keyFingerprint?: string | null;
   createdAtMs: number;
 }
 
@@ -115,6 +126,8 @@ const HelloFrameSchema = z.object({
   type: z.literal('device.hello'),
   deviceId: z.string().min(1).optional(),
   deviceSecret: z.string().min(1).optional(),
+  challengeId: z.string().min(1).optional(),
+  signature: z.string().min(1).optional(),
   clientVersion: z.string().min(1),
   protocolVersion: z.string().min(1),
   trustMode: z.enum(['off', 'observe', 'enforce']).optional(),
@@ -124,6 +137,71 @@ const HelloFrameSchema = z.object({
   hostname: z.string().min(1).max(200).optional(),
   alias: z.string().min(1).max(120).optional(),
 });
+
+const ED25519_SPKI_PREFIX = Buffer.from('302a300506032b6570032100', 'hex');
+const DEVICE_CHALLENGE_TTL_MS = 60_000;
+
+export function buildDeviceChallengeMessage(
+  deviceId: string,
+  challengeId: string,
+  nonce: string,
+): string {
+  return `wisle-device-auth-v2:${deviceId}:${challengeId}:${nonce}`;
+}
+
+export function normalizeEd25519PublicKey(rawInput: string): {
+  pem: string;
+  fingerprint: string;
+  keyObject: KeyObject;
+} {
+  const trimmed = rawInput.trim();
+  if (!trimmed) {
+    throw new AppError({
+      code: 'VALIDATION_ERROR',
+      status: 400,
+      message: 'ed25519PublicKey must not be empty',
+    });
+  }
+  let keyObject: KeyObject;
+  try {
+    if (trimmed.includes('BEGIN PUBLIC KEY')) {
+      keyObject = createPublicKey(trimmed);
+    } else {
+      const normalizedB64 = trimmed.replace(/-/g, '+').replace(/_/g, '/');
+      const rawBytes = Buffer.from(normalizedB64, 'base64');
+      if (rawBytes.length === 32) {
+        keyObject = createPublicKey({
+          key: Buffer.concat([ED25519_SPKI_PREFIX, rawBytes]),
+          format: 'der',
+          type: 'spki',
+        });
+      } else {
+        keyObject = createPublicKey({
+          key: rawBytes,
+          format: 'der',
+          type: 'spki',
+        });
+      }
+    }
+  } catch {
+    throw new AppError({
+      code: 'VALIDATION_ERROR',
+      status: 400,
+      message: 'Invalid Ed25519 public key encoding (expected PEM SPKI or 32-byte base64/base64url raw key)',
+    });
+  }
+  if (keyObject.asymmetricKeyType !== 'ed25519') {
+    throw new AppError({
+      code: 'VALIDATION_ERROR',
+      status: 400,
+      message: `Expected Ed25519 public key, received ${keyObject.asymmetricKeyType ?? 'unknown'}`,
+    });
+  }
+  const spkiDer = keyObject.export({ format: 'der', type: 'spki' });
+  const pem = keyObject.export({ format: 'pem', type: 'spki' }).toString();
+  const fingerprint = createHash('sha256').update(spkiDer).digest('hex');
+  return { pem, fingerprint, keyObject };
+}
 
 const TunnelFrameSchema = z.discriminatedUnion('type', [
   z.object({
@@ -298,6 +376,7 @@ export interface DevicesServiceOptions {
 }
 
 export class DevicesService {
+  modelRelay?: import('../models/relay.js').ModelRelay;
   readonly registry: DeviceTunnelRegistry;
   readonly accountRemote: AccountRemoteService;
   private readonly now: () => number;
@@ -515,6 +594,8 @@ export class DevicesService {
       revokedAtMs: row.revokedAtMs,
       revoked,
       tombstoneReason: row.tombstoneReason,
+      ...(row.ed25519PublicKey ? { ed25519PublicKey: row.ed25519PublicKey } : {}),
+      ...(row.keyFingerprint ? { keyFingerprint: row.keyFingerprint } : {}),
       createdAtMs: row.createdAtMs,
     };
   }
@@ -533,6 +614,7 @@ export class DevicesService {
       machineId?: string;
       hostname?: string;
       alias?: string;
+      ed25519PublicKey?: string;
     },
   ) {
     this.identity.resolveExecutionContext(actorUserId, input.spaceId, { requireWrite: true });
@@ -580,6 +662,9 @@ export class DevicesService {
 
     const deviceSecret = `dsec_${randomBytes(32).toString('base64url')}`;
     const secretHash = sha256Hex(deviceSecret);
+    const normalizedEd25519 = input.ed25519PublicKey
+      ? normalizeEd25519PublicKey(input.ed25519PublicKey)
+      : null;
     const now = this.now();
     const capabilitiesJson = JSON.stringify(input.capabilities ?? []);
 
@@ -594,6 +679,12 @@ export class DevicesService {
           clientVersion: input.clientVersion,
           protocolVersion: input.protocolVersion,
           secretHash,
+          ...(normalizedEd25519
+            ? {
+                ed25519PublicKey: normalizedEd25519.pem,
+                keyFingerprint: normalizedEd25519.fingerprint,
+              }
+            : {}),
           capabilitiesJson,
           ...(normalizedMachineId !== undefined ? { machineId: normalizedMachineId } : {}),
           ...(normalizedHostname !== undefined ? { hostname: normalizedHostname } : {}),
@@ -621,6 +712,8 @@ export class DevicesService {
           clientVersion: input.clientVersion,
           protocolVersion: input.protocolVersion,
           secretHash,
+          ed25519PublicKey: normalizedEd25519?.pem ?? null,
+          keyFingerprint: normalizedEd25519?.fingerprint ?? null,
           capabilitiesJson,
           trustMode: 'enforce',
           sealIntact: true,
@@ -643,6 +736,186 @@ export class DevicesService {
     return {
       ...view,
       deviceSecret,
+    };
+  }
+
+  createDeviceChallenge(
+    actorUserId: string,
+    deviceId: string,
+  ): {
+    challengeId: string;
+    deviceId: string;
+    nonce: string;
+    messageToSign: string;
+    expiresAtMs: number;
+    keyFingerprint: string;
+  } {
+    const row = this.db.select().from(devices).where(eq(devices.id, deviceId)).get();
+    if (!row) {
+      throw new AppError({
+        code: 'DEVICE_NOT_FOUND',
+        status: 404,
+        message: `Device ${deviceId} not found`,
+      });
+    }
+    if (row.ownerUserId !== actorUserId) {
+      throw new AppError({
+        code: 'RBAC_SPACE_ACCESS_DENIED',
+        status: 403,
+        message: `User ${actorUserId} does not own device ${deviceId}`,
+      });
+    }
+    if (row.revokedAtMs !== null) {
+      throw new AppError({
+        code: 'DEVICE_REVOKED',
+        status: 403,
+        message: `Device ${deviceId} has been revoked`,
+      });
+    }
+    if (!row.ed25519PublicKey || !row.keyFingerprint) {
+      throw new AppError({
+        code: 'VALIDATION_ERROR',
+        status: 400,
+        message: `Device ${deviceId} does not have an Ed25519 public key registered`,
+      });
+    }
+
+    const now = this.now();
+    this.db
+      .delete(deviceAuthChallenges)
+      .where(lte(deviceAuthChallenges.expiresAtMs, now))
+      .run();
+
+    const challengeId = newId('dch');
+    const nonce = randomBytes(32).toString('base64url');
+    const expiresAtMs = now + DEVICE_CHALLENGE_TTL_MS;
+
+    this.db
+      .insert(deviceAuthChallenges)
+      .values({
+        challengeId,
+        deviceId,
+        nonce,
+        expiresAtMs,
+        consumedAtMs: null,
+        createdAtMs: now,
+      })
+      .run();
+
+    return {
+      challengeId,
+      deviceId,
+      nonce,
+      messageToSign: buildDeviceChallengeMessage(deviceId, challengeId, nonce),
+      expiresAtMs,
+      keyFingerprint: row.keyFingerprint,
+    };
+  }
+
+  verifyDeviceChallengeSignature(
+    deviceId: string,
+    challengeId: string,
+    signatureBase64OrUrl: string,
+    opts?: { expectedOwnerUserId?: string },
+  ): { verified: true; deviceId: string; keyFingerprint: string; verifiedAtMs: number } {
+    const row = this.db.select().from(devices).where(eq(devices.id, deviceId)).get();
+    if (!row) {
+      throw new AppError({
+        code: 'DEVICE_NOT_FOUND',
+        status: 404,
+        message: `Device ${deviceId} not found`,
+      });
+    }
+    if (opts?.expectedOwnerUserId && row.ownerUserId !== opts.expectedOwnerUserId) {
+      throw new AppError({
+        code: 'RBAC_SPACE_ACCESS_DENIED',
+        status: 403,
+        message: `User ${opts.expectedOwnerUserId} does not own device ${deviceId}`,
+      });
+    }
+    if (row.revokedAtMs !== null) {
+      throw new AppError({
+        code: 'DEVICE_REVOKED',
+        status: 403,
+        message: `Device ${deviceId} has been revoked`,
+      });
+    }
+    if (!row.ed25519PublicKey || !row.keyFingerprint) {
+      throw new AppError({
+        code: 'DEVICE_CHALLENGE_INVALID',
+        status: 401,
+        message: `Device ${deviceId} has no registered Ed25519 public key`,
+      });
+    }
+
+    const now = this.now();
+    const challenge = this.db
+      .select()
+      .from(deviceAuthChallenges)
+      .where(
+        and(
+          eq(deviceAuthChallenges.challengeId, challengeId),
+          eq(deviceAuthChallenges.deviceId, deviceId),
+        ),
+      )
+      .get();
+    if (!challenge || challenge.consumedAtMs !== null || challenge.expiresAtMs <= now) {
+      throw new AppError({
+        code: 'DEVICE_CHALLENGE_INVALID',
+        status: 401,
+        message: 'Device challenge is invalid, expired, or already consumed',
+      });
+    }
+
+    const normalizedSig = signatureBase64OrUrl.trim().replace(/-/g, '+').replace(/_/g, '/');
+    const sigBuf = Buffer.from(normalizedSig, 'base64');
+    if (sigBuf.length !== 64) {
+      throw new AppError({
+        code: 'DEVICE_CHALLENGE_INVALID',
+        status: 401,
+        message: 'Invalid Ed25519 signature length',
+      });
+    }
+
+    const { keyObject } = normalizeEd25519PublicKey(row.ed25519PublicKey);
+    const message = Buffer.from(
+      buildDeviceChallengeMessage(deviceId, challengeId, challenge.nonce),
+      'utf8',
+    );
+    const valid = cryptoVerify(null, message, keyObject, sigBuf);
+    if (!valid) {
+      throw new AppError({
+        code: 'DEVICE_CHALLENGE_INVALID',
+        status: 401,
+        message: 'Ed25519 challenge signature verification failed',
+      });
+    }
+
+    // Atomic single-use challenge consumption
+    const consumed = this.db
+      .update(deviceAuthChallenges)
+      .set({ consumedAtMs: now })
+      .where(
+        and(
+          eq(deviceAuthChallenges.challengeId, challengeId),
+          eq(deviceAuthChallenges.deviceId, deviceId),
+          isNull(deviceAuthChallenges.consumedAtMs),
+        ),
+      )
+      .run();
+    if (consumed.changes !== 1) {
+      throw new AppError({
+        code: 'DEVICE_CHALLENGE_INVALID',
+        status: 401,
+        message: 'Device challenge has already been consumed',
+      });
+    }
+
+    return {
+      verified: true,
+      deviceId,
+      keyFingerprint: row.keyFingerprint,
+      verifiedAtMs: now,
     };
   }
 
@@ -1135,6 +1408,14 @@ export class DevicesService {
       requireWrite: permissionTier !== 'read-only',
     });
 
+    if (input.method === 'host.session.create' && row.ownerUserId !== input.actorUserId) {
+      throw new AppError({
+        code: 'DEVICE_TRUST_DENIED',
+        status: 403,
+        message: 'Only the device owner can create a session on this device',
+      });
+    }
+
     if (input.standingGrantId) {
       if (!this.standingGrantVerifier) {
         throw new AppError({
@@ -1335,6 +1616,12 @@ export class DevicesService {
 
     rawTcpSocket?.on?.('data', onPreAuthData);
 
+    if (hasForbiddenTokenInQuery(req.url || '/')) {
+      cleanupPreAuthListener();
+      socket.close(4001, 'JWT_IN_QUERY_FORBIDDEN');
+      return;
+    }
+
     const headerDeviceId =
       typeof req.headers['x-wisle-device-id'] === 'string'
         ? req.headers['x-wisle-device-id'].trim()
@@ -1384,8 +1671,9 @@ export class DevicesService {
         const hello = helloRes.data;
         const deviceId = hello.deviceId || headerDeviceId;
         const deviceSecret = hello.deviceSecret || headerSecret;
+        const hasEd25519Proof = Boolean(hello.challengeId && hello.signature);
 
-        if (!deviceId || !deviceSecret) {
+        if (!deviceId || (!deviceSecret && !hasEd25519Proof)) {
           socket.close(4001, 'UNAUTHORIZED');
           return;
         }
@@ -1415,21 +1703,37 @@ export class DevicesService {
           return;
         }
 
-        const candidateHash = Buffer.from(sha256Hex(deviceSecret), 'utf8');
-        const expectedHash = Buffer.from(row.secretHash, 'utf8');
-        if (
-          candidateHash.length !== expectedHash.length ||
-          !timingSafeEqual(candidateHash, expectedHash)
-        ) {
-          socket.send(
-            JSON.stringify({
-              type: 'device.hello_error',
-              code: 'UNAUTHORIZED',
-              message: 'Invalid device credentials',
-            }),
-          );
-          socket.close(4001, 'UNAUTHORIZED');
-          return;
+        if (hasEd25519Proof && hello.challengeId && hello.signature) {
+          try {
+            this.verifyDeviceChallengeSignature(deviceId, hello.challengeId, hello.signature);
+          } catch (err) {
+            socket.send(
+              JSON.stringify({
+                type: 'device.hello_error',
+                code: 'DEVICE_CHALLENGE_INVALID',
+                message: err instanceof Error ? err.message : 'Invalid Ed25519 challenge signature',
+              }),
+            );
+            socket.close(4001, 'UNAUTHORIZED');
+            return;
+          }
+        } else if (deviceSecret) {
+          const candidateHash = Buffer.from(sha256Hex(deviceSecret), 'utf8');
+          const expectedHash = Buffer.from(row.secretHash, 'utf8');
+          if (
+            candidateHash.length !== expectedHash.length ||
+            !timingSafeEqual(candidateHash, expectedHash)
+          ) {
+            socket.send(
+              JSON.stringify({
+                type: 'device.hello_error',
+                code: 'UNAUTHORIZED',
+                message: 'Invalid device credentials',
+              }),
+            );
+            socket.close(4001, 'UNAUTHORIZED');
+            return;
+          }
         }
 
         try {
@@ -1532,6 +1836,11 @@ export class DevicesService {
         return;
       }
 
+      if (typeof parsed === 'object' && parsed && 'type' in parsed &&
+        typeof parsed.type === 'string' && parsed.type.startsWith('modelRelay')) {
+        this.modelRelay?.handle(authenticatedDeviceId, socket, parsed, rawByteLength);
+        return;
+      }
       const frameRes = TunnelFrameSchema.safeParse(parsed);
       if (!frameRes.success) return;
       const frame = frameRes.data;
@@ -1814,6 +2123,7 @@ export class DevicesService {
     });
 
     socket.on('close', (code) => {
+      this.modelRelay?.disconnect(socket);
       handleDisconnect(code);
     });
   }

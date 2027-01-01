@@ -1,3 +1,6 @@
+import { volumeUnavailable, type VolumeEndpoint, type VolumeRequest } from './volume-reader.js';
+import { runnerCatalog } from './capabilities.js';
+import { prepareRuntimeStop, PromptAdmission } from './prompt-admission.js';
 import { and, eq, inArray } from 'drizzle-orm';
 import type { WisleCloudConfig } from '../../config.js';
 import type { SqliteDb } from '../../db/index.js';
@@ -14,6 +17,7 @@ import type {
 import { IdentityService, newId } from '../identity/service.js';
 import {
   DockerSandboxDriver,
+  getSandboxVolumeName,
   SANDBOX_INTERNAL_TOKEN_ENV,
   deriveSandboxInternalToken,
   type DockerSandboxDriverOptions,
@@ -139,7 +143,18 @@ export interface SandboxDriver {
     actorUserId: string,
     options?: { machineSize?: SandboxMachineSize; diskLimitGb?: number },
   ): Promise<SandboxInstanceDescriptor>;
+  withStoppedVolume?<T>(request: VolumeRequest, use: (endpoint: VolumeEndpoint) => Promise<T>): Promise<T>;
   closeAll?(): Promise<void>;
+}
+
+// A child process endpoint belongs only to the live handle. Preserve the
+// workspace and placement information across stops and process restarts.
+function detachedProcess(
+  previous: SandboxInstanceDescriptor,
+  state: 'starting' | 'stopped' | 'sleeping',
+): SandboxInstanceDescriptor {
+  const { pid, port, upstreamBaseUrl, ...space } = previous;
+  return { ...space, state };
 }
 
 interface ManagedRunnerEntry {
@@ -175,7 +190,9 @@ export class SelfHostedProcessSandboxDriver implements SandboxDriver {
       onDescriptorUpdate?: (descriptor: SandboxInstanceDescriptor) => void;
     } = {},
   ) {
-    this.spawnFactory = options.spawnFactory ?? createDefaultRunnerSpawnFactory();
+    this.spawnFactory = options.spawnFactory ?? createDefaultRunnerSpawnFactory(
+      config.sandboxHealthTimeoutMs, config.sandboxHealthIntervalMs,
+    );
     this.onDescriptorUpdate = options.onDescriptorUpdate;
     this.startIdleSweep();
   }
@@ -229,11 +246,7 @@ export class SelfHostedProcessSandboxDriver implements SandboxDriver {
       await handle.kill('SIGTERM');
     }
     entry.descriptor = {
-      ...entry.descriptor,
-      state: nextState,
-      port: undefined,
-      pid: undefined,
-      upstreamBaseUrl: undefined,
+      ...detachedProcess(entry.descriptor, nextState),
       lastActiveAtMs: Date.now(),
     };
     this.onDescriptorUpdate?.(entry.descriptor);
@@ -275,17 +288,21 @@ export class SelfHostedProcessSandboxDriver implements SandboxDriver {
       ...runnerSpec,
       env: {
         ...runnerSpec.env,
+        WISLE_RUNNER_CATALOG: runnerCatalog(this.config.defaultModels),
         [SANDBOX_INTERNAL_TOKEN_ENV]: deriveSandboxInternalToken(this.config, input.spaceId),
       },
     };
     const handle = await this.spawnFactory(spawnSpec);
     if (this.closed || entry.intentionallyStopping) {
       await handle.kill('SIGTERM');
-      return entry.descriptor;
+      throw new AppError({
+        code: 'RUNTIME_UNAVAILABLE', status: 503, message: 'Runtime stopped during startup', retryable: true,
+      });
     }
 
     const effectiveSpec: SelfHostedRunnerLaunchSpec = {
       ...runnerSpec,
+      cwd: handle.cwd ?? runnerSpec.cwd,
       port: handle.port,
       env: {
         ...runnerSpec.env,
@@ -449,12 +466,22 @@ export class SelfHostedProcessSandboxDriver implements SandboxDriver {
       entry.crashCount = 0;
     }
 
-    const startPromise = this.spawnIntoEntry(entry, input).finally(() => {
-      if (entry && entry.inFlightStart === startPromise) {
-        entry.inFlightStart = null;
-      }
-    });
-    entry.inFlightStart = startPromise;
+    const owner = entry;
+    const inactive = owner.descriptor.state === 'sleeping' ? 'sleeping' : 'stopped';
+    owner.descriptor = detachedProcess(owner.descriptor, 'starting');
+    const startPromise = this.spawnIntoEntry(owner, input)
+      .catch(error => {
+        if (!this.closed && !owner.intentionallyStopping && owner.inFlightStart === startPromise) {
+          owner.descriptor = detachedProcess(owner.descriptor, inactive);
+          this.onDescriptorUpdate?.(owner.descriptor);
+        }
+        throw error;
+      })
+      .finally(() => {
+        if (owner.inFlightStart === startPromise) owner.inFlightStart = null;
+      });
+    owner.inFlightStart = startPromise;
+    this.onDescriptorUpdate?.(owner.descriptor);
     return startPromise;
   }
 
@@ -598,6 +625,9 @@ export class SelfHostedProcessSandboxDriver implements SandboxDriver {
       if (handle) {
         stops.push(handle.kill('SIGTERM'));
       }
+      if (entry.inFlightStart) {
+        stops.push(entry.inFlightStart.then(() => {}, () => {}));
+      }
     }
     await Promise.all(stops);
     this.entries.clear();
@@ -605,6 +635,7 @@ export class SelfHostedProcessSandboxDriver implements SandboxDriver {
 }
 
 export class SpaceRuntimeService {
+  readonly prompts = new PromptAdmission();
   private readonly drivers: Record<ExecutionMode, SandboxDriver>;
   private readonly selfHostedDriver?: SelfHostedProcessSandboxDriver;
   private readonly dockerDriver?: DockerSandboxDriver;
@@ -1875,9 +1906,19 @@ export class SpaceRuntimeService {
       });
     }
     const mode = row.executionMode as ExecutionMode;
-    const stopped = await this.drivers[mode].stop(spaceId);
-    this.persistDescriptor(stopped);
-    return stopped;
+    return this.prompts.stop(spaceId, async () => {
+      // Only a live driver can identify the current upstream. Never send
+      // internal credentials to an address recovered from persistent state.
+      const live = mode === 'self_hosted_process'
+        ? this.selfHostedDriver?.getLiveDescriptor(spaceId) : this.dockerDriver?.getLiveDescriptor(spaceId);
+      if (live?.state === 'running' && live.upstreamBaseUrl) {
+        await prepareRuntimeStop(live.upstreamBaseUrl, spaceId, deriveSandboxInternalToken(this.config, spaceId));
+      }
+    }, async () => {
+      const stopped = await this.drivers[mode].stop(spaceId);
+      this.persistDescriptor(stopped);
+      return stopped;
+    });
   }
 
   resolveWakeExecutionMode(actorUserId: string, spaceId: string): ExecutionMode {
@@ -1890,6 +1931,10 @@ export class SpaceRuntimeService {
       .where(eq(spaceRuntimes.spaceId, spaceId))
       .get();
     return (row?.executionMode as ExecutionMode | undefined) ?? this.config.defaultExecutionMode;
+  }
+
+  private managedDriver(mode: ExecutionMode) {
+    return mode === 'self_hosted_process' ? this.selfHostedDriver : this.dockerDriver;
   }
 
   async wakeRuntime(actorUserId: string, spaceId: string): Promise<SandboxInstanceDescriptor> {
@@ -1909,6 +1954,12 @@ export class SpaceRuntimeService {
     }
     const mode = row.executionMode as ExecutionMode;
     this.assertExecutionModeAllowed(mode);
+    const managed = this.managedDriver(mode);
+    if (managed && !managed.getLiveDescriptor(spaceId)) {
+      // A persisted workspace can outlive the service process and its
+      // driver. Recreate it through the same launch and permission checks.
+      return this.startRuntime(actorUserId, spaceId, { mode, targetDeviceId: row.targetDeviceId });
+    }
     const { gateMachineSize, driverMachineSize, diskLimitGb } = this.resolveCloudRuntimeSpec(
       execCtx.space,
       execCtx.executionOwnerId,
@@ -1928,32 +1979,6 @@ export class SpaceRuntimeService {
         : () => {};
 
     try {
-      if (
-        mode === 'cloud_sandbox' &&
-        this.dockerDriver &&
-        driver === this.dockerDriver &&
-        !this.dockerDriver.getLiveDescriptor(spaceId)
-      ) {
-        let targetDeviceId = row.targetDeviceId ?? null;
-        try {
-          const parsed = JSON.parse(row.configJson) as Partial<SandboxInstanceDescriptor>;
-          if (parsed.targetDeviceId !== undefined) {
-            targetDeviceId = parsed.targetDeviceId;
-          }
-        } catch {
-          // Ignore malformed persisted configJson
-        }
-        const started = await this.dockerDriver.start({
-          spaceId,
-          executionOwnerId: execCtx.executionOwnerId,
-          actorUserId: execCtx.actorUserId,
-          targetDeviceId,
-          machineSize: driverMachineSize,
-          diskLimitGb,
-        });
-        this.persistDescriptor(started);
-        return started;
-      }
       const woken = await driver.wake(spaceId, execCtx.actorUserId, {
         machineSize: driverMachineSize,
         diskLimitGb,
@@ -1963,6 +1988,20 @@ export class SpaceRuntimeService {
     } finally {
       releaseInFlight();
     }
+  }
+
+  async withStoppedVolume<T>(
+    actorUserId: string, request: VolumeRequest, use: (endpoint: VolumeEndpoint) => Promise<T>,
+  ): Promise<T> {
+    if (this.reconcilePromise) await this.reconcilePromise;
+    const { spaceId } = request;
+    const { executionOwnerId } = this.identity.resolveExecutionContext(actorUserId, spaceId, { requireWrite: request.action !== 'preview' });
+    const driver = this.drivers.cloud_sandbox;
+    const descriptor = this.getRuntimeStatus(actorUserId, spaceId);
+    if (!driver.withStoppedVolume || descriptor.executionMode !== 'cloud_sandbox' ||
+        descriptor.executionOwnerId !== executionOwnerId || !['sleeping', 'stopped'].includes(descriptor.state) ||
+        descriptor.volumeId !== getSandboxVolumeName(spaceId)) throw volumeUnavailable();
+    return driver.withStoppedVolume(request, use);
   }
 
   getRuntimeStatus(actorUserId: string, spaceId: string): SandboxInstanceDescriptor {
@@ -1997,7 +2036,11 @@ export class SpaceRuntimeService {
         lastActiveAtMs: 0,
       };
     }
-    return JSON.parse(row.configJson) as SandboxInstanceDescriptor;
+    const saved = JSON.parse(row.configJson) as SandboxInstanceDescriptor;
+    if (row.executionMode === 'self_hosted_process' && this.selfHostedDriver && !liveSelfHosted) {
+      return detachedProcess(saved, saved.state === 'stopped' ? 'stopped' : 'sleeping');
+    }
+    return saved;
   }
 
   verifyRunningCloudUpstreamAccess(
@@ -2028,12 +2071,13 @@ export class SpaceRuntimeService {
   async ensureUpstreamForSpace(
     actorUserId: string,
     spaceId: string,
-    opts: { requireWrite?: boolean } = {},
+    opts: { requireWrite?: boolean; allowWake?: boolean } = {},
   ): Promise<SandboxInstanceDescriptor> {
     if (this.reconcilePromise) {
       await this.reconcilePromise;
     }
     const execCtx = this.identity.resolveExecutionContext(actorUserId, spaceId, opts);
+    if (opts.allowWake === false) return this.verifyRunningCloudUpstreamAccess(actorUserId, spaceId);
     const row = this.db
       .select()
       .from(spaceRuntimes)
@@ -2070,12 +2114,7 @@ export class SpaceRuntimeService {
       );
     }
 
-    const managedDriver =
-      row.executionMode === 'self_hosted_process'
-        ? this.selfHostedDriver
-        : row.executionMode === 'cloud_sandbox'
-          ? this.dockerDriver
-          : undefined;
+    const managedDriver = this.managedDriver(mode);
     if (managedDriver) {
       const current = managedDriver.getLiveDescriptor(spaceId);
       if (!current) {
@@ -2086,11 +2125,7 @@ export class SpaceRuntimeService {
             message: 'Viewer role cannot start a Space runtime',
           });
         }
-        const persisted = JSON.parse(row.configJson) as SandboxInstanceDescriptor;
-        return this.startRuntime(actorUserId, spaceId, {
-          mode,
-          targetDeviceId: persisted.targetDeviceId ?? null,
-        });
+        return this.wakeRuntime(actorUserId, spaceId);
       }
       if (current.state === 'sleeping') {
         if (execCtx.role === 'viewer') {
@@ -2162,6 +2197,7 @@ export class SpaceRuntimeService {
   }
 
   private persistDescriptor(descriptor: SandboxInstanceDescriptor): void {
+    if (descriptor.state === 'stopped' || descriptor.state === 'sleeping') this.prompts.inactive(descriptor.spaceId);
     const now = Date.now();
     const existing = this.db
       .select()

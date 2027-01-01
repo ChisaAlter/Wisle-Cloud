@@ -71,6 +71,7 @@ export const OWNER_LIVE_SHARE_RUN_METHODS: ReadonlySet<string> = new Set([
   'host.session.create',
   'host.session.ensureBlank',
   'host.session.rename',
+  'host.session.selectModel',
   'host.session.prompt',
   'host.session.cancel',
   'host.workspace.pinSession',

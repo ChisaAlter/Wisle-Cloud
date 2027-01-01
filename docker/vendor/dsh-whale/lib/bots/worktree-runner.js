@@ -16,6 +16,7 @@ import { parseAndValidateVerifyCommand, runVerifyCommand } from 'dsh-shared/veri
 import { validateWorkspaceBoundary } from 'dsh-shared/workspace-access';
 import { BOT_WORKER_MAX_CONCURRENCY } from '../../src/shared/bot-types.js';
 import { appendDecisionTsv, resolveWorktreePath, writeAtomicFile } from './fs-home.js';
+import { authorizeManagedRemovalTarget, isSymlinkPath, managedWorktreeRoots, resolveCanonicalPath } from './worktree-boundary.js';
 import { DEFAULT_SETTLED_WORKTREE_MS, sweepSettledWorktrees } from './worktree-sweep.js';
 
 const execFileAsync = promisify(execFile);
@@ -37,16 +38,6 @@ function isWithinBoundary(root, target) {
   if (normTarget === normRoot) return true;
   const prefix = normRoot.endsWith(path.sep) ? normRoot : `${normRoot}${path.sep}`;
   return normTarget.startsWith(prefix);
-}
-
-/** @param {string} rawPath */
-function resolveCanonicalPath(rawPath) {
-  const resolved = path.resolve(String(rawPath ?? ''));
-  try {
-    return fs.realpathSync.native(resolved);
-  } catch {
-    return resolved;
-  }
 }
 
 /**
@@ -182,14 +173,15 @@ export async function createIsolatedWorktree(params) {
 }
 
 /**
- * Safely remove an isolated worktree strictly inside `<metaRoot>/worktrees/`.
- * Unlinks symlinks without following them outside the boundary.
+ * Safely remove an isolated worktree inside managed worktree roots.
+ * Rejects symlinks, main repository paths, and unmanaged directories.
  * @param {{
  *   repoRoot?: string | null,
  *   metaRoot: string,
  *   dispatchId: string,
  *   worktreePath?: string | null,
  *   branchName?: string | null,
+ *   managedRoots?: string[],
  *   execGit?: typeof defaultExecGit,
  * }} params
  */
@@ -197,13 +189,9 @@ export async function removeIsolatedWorktree(params) {
   const { repoRoot = null, metaRoot, dispatchId, branchName = null } = params;
   const expectedPath = resolveWorktreePath(metaRoot, dispatchId);
   const targetPath = params.worktreePath ? path.resolve(params.worktreePath) : expectedPath;
-  const worktreesRoot = path.resolve(metaRoot, 'worktrees');
-
-  if (!isWithinBoundary(worktreesRoot, targetPath) || targetPath === worktreesRoot) {
-    throw Object.assign(new Error(`Refusing to remove worktree outside boundary: ${targetPath}`), {
-      code: 'path_traversal',
-    });
-  }
+  const managedRoots = Array.isArray(params.managedRoots) && params.managedRoots.length > 0
+    ? params.managedRoots
+    : managedWorktreeRoots(metaRoot);
 
   if (typeof params.execGit !== 'function') {
     const manager = createGitWorktreeManager();
@@ -211,6 +199,7 @@ export async function removeIsolatedWorktree(params) {
       repoPath: repoRoot || undefined,
       worktreePath: targetPath,
       branchName: branchName || undefined,
+      managedRoots,
       force: true,
     });
     if (!res.ok) {
@@ -218,6 +207,7 @@ export async function removeIsolatedWorktree(params) {
         ok: false,
         removed: false,
         retryable: res.retryable !== false,
+        ...(res.code ? { code: res.code } : {}),
         error: res.error || 'worktree_reclaim_failed',
         worktreePath: targetPath,
         branchName,
@@ -230,6 +220,11 @@ export async function removeIsolatedWorktree(params) {
       worktreePath: targetPath,
       branchName,
     };
+  }
+
+  const auth = authorizeManagedRemovalTarget(targetPath, repoRoot, managedRoots);
+  if (!auth.allowed) {
+    return { ok: false, removed: false, retryable: false, code: 'WORKTREE_NOT_MANAGED', error: auth.error, worktreePath: targetPath, branchName };
   }
 
   const execGit = params.execGit;
@@ -248,9 +243,10 @@ export async function removeIsolatedWorktree(params) {
     }
   }
   if (fs.existsSync(targetPath)) {
-    const stat = fs.lstatSync(targetPath);
-    if (stat.isSymbolicLink()) fs.unlinkSync(targetPath);
-    else await fs.promises.rm(targetPath, { recursive: true, force: true });
+    if (isSymlinkPath(targetPath)) {
+      return { ok: false, removed: false, retryable: false, code: 'WORKTREE_NOT_MANAGED', error: `Refusing to reclaim symbolic link target: "${targetPath}".`, worktreePath: targetPath, branchName };
+    }
+    await fs.promises.rm(targetPath, { recursive: true, force: true });
   }
   return { ok: !fs.existsSync(targetPath), removed: !fs.existsSync(targetPath), gitRemoved, worktreePath: targetPath, branchName };
 }
@@ -268,11 +264,11 @@ export function formatWorkerPrompt(args, effectiveCwd) {
 function formatWorktreeChangeSummary({ commitCount, hasNewCommits, dirtyFiles, branch }) {
   const parts = [];
   if (branch) parts.push(`branch=${branch}`);
-  if (hasNewCommits) parts.push(commitCount > 0 ? `${commitCount} new commit(s)` : 'HEAD moved from base');
+  if (hasNewCommits) parts.push(commitCount > 0 ? `${commitCount} 个新提交` : 'HEAD 已偏离基准提交');
   if (dirtyFiles.length > 0) {
     const preview = dirtyFiles.slice(0, 8).join(', ');
     const more = dirtyFiles.length > 8 ? ` (+${dirtyFiles.length - 8} more)` : '';
-    parts.push(`${dirtyFiles.length} uncommitted file(s): ${preview}${more}`);
+    parts.push(`${dirtyFiles.length} 个未提交文件：${preview}${more}`);
   }
   return parts.length > 0 ? parts.join('; ') : 'clean (no commits or file edits)';
 }
@@ -315,7 +311,7 @@ export async function inspectWorktreeDirectory(params) {
   const baseSha = params.baseSha ? String(params.baseSha).trim() : null;
   const execGit = typeof params.execGit === 'function' ? params.execGit : defaultExecGit;
   if (!worktreePath || !fs.existsSync(worktreePath)) {
-    return emptyWorktreeInspection({ worktreePath, baseSha, exists: false, summary: 'worktree directory not found', inspectionError: null });
+    return emptyWorktreeInspection({ worktreePath, baseSha, exists: false, summary: '未找到工作树目录', inspectionError: null });
   }
   try {
     const statusOut = await execGit(['status', '--porcelain'], { cwd: worktreePath });
@@ -347,14 +343,14 @@ export async function inspectWorktreeDirectory(params) {
     };
   } catch (error) {
     const msg = String(/** @type {any} */ (error)?.message ?? error);
-    return emptyWorktreeInspection({ worktreePath, baseSha, exists: true, summary: `git inspection failed: ${msg}`, inspectionError: msg });
+    return emptyWorktreeInspection({ worktreePath, baseSha, exists: true, summary: `Git 状态检查失败，请稍后重试。`, inspectionError: msg });
   }
 }
 
 /** @param {any} worktree */
 export function formatRetainedWorktreeNote(worktree) {
   if (!worktree?.retained || !worktree.worktreePath) return '';
-  return `\n已保留隔离 Worktree：\`${worktree.worktreePath}\`${worktree.summary ? `（${worktree.summary}）` : ''}`;
+  return `\n已保留隔离工作树：\`${worktree.worktreePath}\`${worktree.summary ? `（${worktree.summary}）` : ''}`;
 }
 
 /** @param {{ passed: boolean, verify: any, verifyCmd: string, verifyStatus?: string, turn: any, dispatchId: string, worktree: any }} info */
@@ -364,13 +360,13 @@ export function formatWorkerOutcomeComment({ passed, verify, verifyCmd, verifySt
   if (verifyStatus === 'not_run') return `验证未执行或缺少执行记录：${verifyCmd}。${turn?.error || ''}${worktreeNote}`;
   if (!passed) {
     const base = verify
-      ? `Worker 实证校验失败（exitCode=${verify.exitCode}，命令：\`${verifyCmd}\`）：\n${verify.tail || '(无输出)'}`
-      : `Worker 执行失败：${turn?.error || 'worker_turn_failed'}`;
+      ? `任务验证失败（退出码 ${verify.exitCode}，命令：\`${verifyCmd}\`）：\n${verify.tail || '(无输出)'}`
+      : '任务执行失败，请重试。';
     return `${base}${worktreeNote}`;
   }
   const base = verify
-    ? `Worker 实证校验通过（exitCode=0，命令：\`${verifyCmd}\`）。`
-    : `Worker 已完成执行（dispatchId=${dispatchId}）。`;
+    ? `任务验证通过（退出码 0，命令：\`${verifyCmd}\`）。`
+    : `任务已完成（执行编号：${dispatchId}）。`;
   return `${base}${worktreeNote}`;
 }
 
@@ -704,16 +700,31 @@ export function createWorktreeRunner(deps) {
     const tracked = persistence.get(dispatchId);
     if (!tracked) return { ok: true, removed: false, reason: 'not_tracked' };
     try {
+      const managedRoots = managedWorktreeRoots(metaRoot, tracked.worktreePath);
       const res = typeof execGit === 'function'
-        ? await removeIsolatedWorktree({ repoRoot: tracked.repoRoot, metaRoot, dispatchId, worktreePath: tracked.worktreePath, branchName: tracked.branchName, execGit })
-        : await gitManager.reclaim({ repoPath: tracked.repoRoot || undefined, worktreePath: tracked.worktreePath, branchName: tracked.branchName || undefined, force: true });
+        ? await removeIsolatedWorktree({
+          repoRoot: tracked.repoRoot, metaRoot, dispatchId,
+          worktreePath: tracked.worktreePath, branchName: tracked.branchName,
+          managedRoots, execGit,
+        })
+        : await gitManager.reclaim({
+          repoPath: tracked.repoRoot || undefined,
+          worktreePath: tracked.worktreePath,
+          branchName: tracked.branchName || undefined,
+          managedRoots,
+          force: true,
+        });
       if (res.ok) {
         persistence.markCleaned(dispatchId);
         return { ok: true, removed: true, branchDeleted: Boolean(res.branchDeleted), worktreePath: tracked.worktreePath, branchName: tracked.branchName };
       }
       const errMsg = res.error || 'worktree_reclaim_failed';
       persistence.markCleanupPending(dispatchId, errMsg);
-      return { ok: false, removed: false, retryable: res.retryable !== false, error: errMsg, dispatchId, worktreePath: tracked.worktreePath, branchName: tracked.branchName };
+      return {
+        ok: false, removed: false, retryable: res.retryable !== false,
+        ...(res.code ? { code: res.code } : {}),
+        error: errMsg, dispatchId, worktreePath: tracked.worktreePath, branchName: tracked.branchName,
+      };
     } catch (error) {
       const errMsg = String(/** @type {any} */ (error)?.message ?? error);
       persistence.markCleanupPending(dispatchId, errMsg);

@@ -1,0 +1,74 @@
+name: CI
+
+'on':
+  pull_request:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  node-checks:
+    name: Node checks and RPC contract
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Build
+        run: npm run build
+
+      - name: Run full vitest suite
+        run: npm test
+
+      - name: Validate Dockerfile.sandbox static invariants
+        run: node scripts/build-sandbox-image.mjs --dry-run
+
+      - name: Verify RPC contract and published controller signatures
+        run: node scripts/check-sandbox-contract.mjs
+
+  sandbox-image:
+    name: Local sandbox image build and probe (no push)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Build sandbox image locally (default local-only build)
+        run: node scripts/build-sandbox-image.mjs --tag wisle-sandbox-ci:local
+
+      - name: Run local network-isolated image acceptance probe
+        run: node scripts/sandbox-image-probe.mjs wisle-sandbox-ci:local

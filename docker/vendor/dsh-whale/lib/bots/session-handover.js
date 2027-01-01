@@ -3,7 +3,105 @@
  * background chat auto-closing, and Home/side chat reset orchestration.
  */
 import crypto from 'node:crypto';
+import { eventText, trimTo } from '../shared.js';
 import { isClosedStatus } from './items-validation.js';
+
+export const ACTIVE_LIVE_STATES = new Set(['working', 'permission', 'monitoring']);
+
+/** @param {any} event */
+function interactionIdOf(event) {
+  const raw = event?.data?.id ?? event?.data?.requestId ?? null;
+  return typeof raw === 'string' && raw.trim() ? raw.trim() : '';
+}
+
+/** @param {any} event @param {{ state: string, preview: string | null, pendingPermissionIds?: Set<string> | null }} prev @param {boolean} asked */
+function nextPermissionState(event, prev, asked) {
+  const id = interactionIdOf(event);
+  const nextIds = new Set(prev.pendingPermissionIds ?? []);
+  if (asked) {
+    if (id) nextIds.add(id);
+    return { state: 'permission', preview: prev.preview, pendingPermissionIds: nextIds.size > 0 ? nextIds : null };
+  }
+  if (id && nextIds.size > 0) nextIds.delete(id);
+  else nextIds.clear();
+  return {
+    state: nextIds.size > 0 ? 'permission' : 'working',
+    preview: prev.preview,
+    pendingPermissionIds: nextIds.size > 0 ? nextIds : null,
+  };
+}
+
+/** @param {any} event @param {{ state: string, preview: string | null, pendingPermissionIds?: Set<string> | null }} prev */
+export function nextLiveStateFromEvent(event, prev) {
+  const type = event?.type;
+  if (type === 'turn/start') return { state: 'working', preview: prev.preview, pendingPermissionIds: null };
+  if (type === 'approval/asked' || type === 'user-questions/asked') return nextPermissionState(event, prev, true);
+  if (type === 'approval/decided' || type === 'user-questions/answered') return nextPermissionState(event, prev, false);
+  if ((type === 'step/start' || type === 'step/end') && prev.state === 'permission') {
+    return { state: 'working', preview: prev.preview, pendingPermissionIds: null };
+  }
+  if (type === 'assistant/message') {
+    const text = eventText(event).trim();
+    return {
+      state: prev.state,
+      preview: text ? trimTo(text.replace(/\s+/gu, ' '), 180) : prev.preview,
+      pendingPermissionIds: prev.pendingPermissionIds ?? null,
+    };
+  }
+  if (type === 'turn/end') {
+    const kind = event?.data?.reason?.kind;
+    const state = kind === 'error' ? 'failed' : (kind === 'aborted' ? 'interrupted' : 'idle');
+    return { state, preview: prev.preview, pendingPermissionIds: null };
+  }
+  return null;
+}
+
+/** @param {string} state @param {any} chat @param {number} now */
+export function liveUpdatedAtForState(state, chat, now) {
+  if (state === 'failed' || state === 'interrupted') {
+    return Math.max(now, (Number(chat?.seenAt) || 0) + 1);
+  }
+  return now;
+}
+
+/** @param {{ liveBySession: Map<string, any>, botsStore: any, eventBus: any, sessionId: string, nextState?: string }} params */
+export function settleActiveLiveSession({ liveBySession, botsStore, eventBus, sessionId, nextState = 'idle' }) {
+  const sid = String(sessionId ?? '').trim();
+  if (!sid) return false;
+  const live = liveBySession.get(sid);
+  if (!live || !ACTIVE_LIVE_STATES.has(live.state)) return false;
+  const chat = botsStore?.getChat?.(sid) ?? null;
+  const botId = live.lastBotId || chat?.botId || null;
+  const updatedAt = liveUpdatedAtForState(nextState, chat, Date.now());
+  liveBySession.set(sid, { ...live, state: nextState, pendingPermissionIds: null, updatedAt, lastBotId: botId });
+  if (botId) eventBus?.emit?.({ botIds: [botId], kinds: ['status', 'chats'] });
+  return true;
+}
+
+/** @param {{ ctx: any, botsStore: any, eventBus: any, liveBySession: Map<string, any> }} deps */
+export function installLiveSessionLifecycleGuards({ ctx, botsStore, eventBus, liveBySession }) {
+  if (typeof ctx?.on !== 'function') return () => {};
+  const clear = (/** @type {string} */ sid) => {
+    settleActiveLiveSession({ liveBySession, botsStore, eventBus, sessionId: sid, nextState: 'idle' });
+  };
+  const disposers = [
+    ctx.on('agent/status', (/** @type {any} */ payload) => {
+      if (payload?.status !== 'idle') return;
+      clear(String(payload?.agent?.id ?? payload?.agent?.session?.id ?? payload?.sessionId ?? ''));
+    }, { global: true }),
+    ctx.on('agent/disposed', (/** @type {any} */ payload) => {
+      clear(String(payload?.agent?.id ?? payload?.agent?.session?.id ?? payload?.id ?? ''));
+    }, { global: true }),
+    ctx.on('session/disposed', (/** @type {any} */ session) => {
+      clear(String(session?.id ?? session ?? ''));
+    }, { global: true }),
+  ];
+  return () => {
+    for (const off of disposers) {
+      try { off?.(); } catch { /* Ignore lifecycle guard cleanup error. */ }
+    }
+  };
+}
 
 const freshSignal = () => new AbortController().signal;
 
@@ -318,7 +416,7 @@ export function createSessionHandoverOps(deps) {
       + itemRes.movedMailEvents;
 
     let noticeWritten = false;
-    const noticeText = String(options?.noticeText ?? '').trim() || '进行中的执行者与等待跟进的任务已移交至主对话。';
+    const noticeText = String(options?.noticeText ?? '').trim() || '进行中的任务和待跟进任务已移交至主会话。';
     if (totalMoved > 0 || options?.alwaysNotify === true) {
       await writeAndDeliverHandoverNotice({
         targetSid, fromSid, noticeText, reason: options?.reason ?? 'handover', workRes, itemRes, now,
@@ -518,6 +616,7 @@ export function createSessionHandoverOps(deps) {
  * bindings cleanly unless `forceStopWorkers: true`.
  * @param {{
  *   botsStore: any, workStore: any, eventBus: any,
+ *   liveBySession?: Map<string, any> | null,
  *   requireBot: (botId: string) => any,
  *   ensureControllerSession: (input: any) => Promise<any>,
  *   homeDirFor: (bot: any) => string,
@@ -530,7 +629,7 @@ export function createSessionHandoverOps(deps) {
  */
 export function createResetHomeChatHelper(deps) {
   const {
-    botsStore, workStore, eventBus, requireBot, ensureControllerSession,
+    botsStore, workStore, eventBus, liveBySession = null, requireBot, ensureControllerSession,
     homeDirFor, stopWork, cancelSession, startSideChat, handOverBotChatToHome, botOwnerHome,
   } = deps;
 
@@ -555,10 +654,11 @@ export function createResetHomeChatHelper(deps) {
       handover = await handOverBotChatToHome(bot.id, requestedSideId, { reason: 'chat_reset', now }).catch(() => null);
     }
     await cancelSession(requestedSideId);
+    liveBySession?.delete?.(requestedSideId);
     botsStore.closeChat(requestedSideId, now);
     /** @type {any} */
     const restarted = await startSideChat(bot.id, {
-      title: sideChat.title || `${bot.name} · 支线对话`,
+      title: sideChat.title || `${bot.name} · 支线会话`,
       kind: sideChat.kind === 'worker' ? 'side' : sideChat.kind,
       origin: sideChat.origin === 'home' ? 'side' : sideChat.origin,
     });
@@ -596,8 +696,13 @@ export function createResetHomeChatHelper(deps) {
       };
     }
     const nextSessionId = ensured.sessionId || requestedSessionId;
+    botsStore.upsertChat({
+      sessionId: nextSessionId, botId: bot.id, kind: 'home', origin: 'home',
+      title: '主会话', createdAt: now, updatedAt: now,
+    }, now);
     let handover = null;
     if (previousSessionId && previousSessionId !== nextSessionId) {
+      await cancelSession(previousSessionId);
       if (options?.forceStopWorkers === true) {
         await stopChatOpenWorkers(bot.id, previousSessionId);
       } else {
@@ -605,12 +710,9 @@ export function createResetHomeChatHelper(deps) {
           toSessionId: nextSessionId, reason: 'home_reset', now,
         }).catch(() => null);
       }
+      liveBySession?.delete?.(previousSessionId);
       botsStore.closeChat(previousSessionId, now);
     }
-    botsStore.upsertChat({
-      sessionId: nextSessionId, botId: bot.id, kind: 'home', origin: 'home',
-      title: 'Home Chat', createdAt: now, updatedAt: now,
-    }, now);
     botsStore.updateBot(bot.id, { chatSessionId: nextSessionId }, now);
     eventBus.emit({ botIds: [bot.id], kinds: ['chats', 'bot'] });
     return {

@@ -15,6 +15,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { isCordisContext, readCordisService, readOwnDescriptorProperty } from './bots/cordis-service.js';
 
 export const WHALE_PRESET_ID = 'whale-girl';
 export const BOT_PRESET_ID = 'dsh-bot';
@@ -29,12 +30,16 @@ function nonEmptyString(value) {
 
 /** @param {any} target */
 function extractPresetTarget(target) {
-  const isObj = Boolean(target && typeof target === 'object');
-  const directAgent = isObj && ('ctx' in target || 'session' in target) && !('header' in target) ? target : null;
-  const agent = target?.agent ?? directAgent;
-  const directSession = isObj && ('header' in target || typeof target.snapshotEvents === 'function') ? target : null;
-  const session = agent?.session ?? target?.session ?? directSession;
-  const directCtx = isObj && typeof target.get === 'function' ? target : null;
+  if (!target || typeof target !== 'object') return { session: null, agentCtx: null };
+  if (isCordisContext(target)) return { session: null, agentCtx: target };
+  const hasCtxOrSession = readOwnDescriptorProperty(target, 'ctx').found || readOwnDescriptorProperty(target, 'session').found;
+  const hasHeader = readOwnDescriptorProperty(target, 'header').found;
+  const directAgent = hasCtxOrSession && !hasHeader ? target : null;
+  const agent = readOwnDescriptorProperty(target, 'agent').value ?? directAgent;
+  const snapFn = readOwnDescriptorProperty(target, 'snapshotEvents').value;
+  const directSession = (hasHeader || typeof snapFn === 'function') ? target : null;
+  const session = agent?.session ?? readOwnDescriptorProperty(target, 'session').value ?? directSession;
+  const directCtx = typeof target.get === 'function' ? target : null;
   const agentCtx = agent?.ctx ?? directCtx;
   return { session, agentCtx };
 }
@@ -81,11 +86,12 @@ function replaySelectedPresetEvent(events) {
  */
 export function resolveLiveAgentPreset(target, hostCtx = null) {
   const { session, agentCtx } = extractPresetTarget(target);
-  const presets = agentCtx?.get?.('agentPresets') ?? hostCtx?.get?.('agentPresets') ?? hostCtx?.agentPresets ?? null;
+  const presets = readCordisService(agentCtx, 'agentPresets') ?? readCordisService(hostCtx, 'agentPresets');
   const fromRegistry = queryPresetRegistry(presets, agentCtx, session);
   if (fromRegistry) return fromRegistry;
-  const events = Array.isArray(target?.events)
-    ? target.events
+  const targetEvents = readOwnDescriptorProperty(target, 'events').value;
+  const events = Array.isArray(targetEvents)
+    ? targetEvents
     : (typeof session?.snapshotEvents === 'function' ? session.snapshotEvents() : null);
   return replaySelectedPresetEvent(events);
 }
@@ -184,7 +190,7 @@ function botStandardToolPlugins() {
     { id: 'tool-todo', name: '@deepseek-ai/dsh-tool-todo', config: { allowParallelInProgress: true } },
     { id: 'tool-web', name: '@deepseek-ai/dsh-tool-web', config: { fetch: true, searchTimeoutMs: 60000 } },
     { id: 'present', name: '@deepseek-ai/dsh-tool-present' },
-    { id: 'tool-office', name: '@deepseek-ai/dsh-tool-office' },
+    { id: 'tool-document', name: '@deepseek-ai/dsh-tool-document' },
   ];
 }
 
@@ -213,7 +219,6 @@ export function botPresetDefinition(homeDir, _options = {}) {
       { id: 'skill-filesystem', name: '@deepseek-ai/dsh-skill-filesystem', config: { includeDefaultRoots: true, customSkillDirs: botCustomSkillDirs(homeDir) } },
       { id: 'tool-skill', name: '@deepseek-ai/dsh-tool-skill' },
       { id: 'tool-ask-user', name: '@deepseek-ai/dsh-tool-ask-user' },
-      { id: 'tool-schedule', name: '@deepseek-ai/dsh-tool-schedule' },
       ...botStandardToolPlugins(),
       botCompactionGroup(),
       { id: 'bot-tools', name: 'dsh-whale/bot-tools' },
@@ -239,7 +244,6 @@ export function botWorkerPresetDefinition(homeDir, options = {}) {
       { id: 'tool-fs-search', name: '@deepseek-ai/dsh-tool-fs-search', config: { sampleOverCapGlobResults: false } },
       { id: 'skill-filesystem', name: '@deepseek-ai/dsh-skill-filesystem', config: { includeDefaultRoots: true, customSkillDirs: botCustomSkillDirs(homeDir) } },
       { id: 'tool-skill', name: '@deepseek-ai/dsh-tool-skill' },
-      { id: 'tool-ask-user', name: '@deepseek-ai/dsh-tool-ask-user' },
       ...botStandardToolPlugins(),
       botCompactionGroup(),
       { id: 'worker-tools', name: 'dsh-whale/worker-tools' },

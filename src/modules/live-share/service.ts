@@ -512,6 +512,7 @@ export class LiveShareService implements LiveShareGateway {
         method,
         params: strippedParams,
         timeoutMs: options.timeoutMs,
+        signal: options.signal,
       });
 
       const prefixedValue = prefixPeerEntityIds(rawValue, options.machineId, { mode: 'session' });

@@ -129,7 +129,7 @@ export class WhaleTodos {
 
   get(id) {
     const card = this.cards.get(id);
-    if (!card) throw new Error('找不到任务卡。');
+    if (!card) throw new Error('找不到该任务卡，请刷新列表。');
     return structuredClone(card);
   }
 
@@ -262,7 +262,7 @@ export class WhaleTodos {
 
   async create(input) {
     return this.serial(async () => {
-      if (this.closed) throw new Error('任务服务已停止。');
+      if (this.closed) throw new Error('后台任务已停止，请重新打开应用。');
       const now = Date.now();
       const id = `todo-${crypto.randomUUID()}`;
       const mode = input?.mode === 'readonly-brief' ? 'readonly-brief' : 'workspace-task';
@@ -304,7 +304,7 @@ export class WhaleTodos {
 
   async update(id, patch) {
     return this.serial(async () => {
-      if (this.closed) throw new Error('任务服务已停止。');
+      if (this.closed) throw new Error('后台任务已停止，请重新打开应用。');
       const card = this.get(id);
       const editableKeys = ['title', 'description', 'criteria', 'cwd', 'mode', 'dependsOn', 'files'];
       const editable = editableKeys.some((key) => Object.hasOwn(patch, key));
@@ -334,7 +334,7 @@ export class WhaleTodos {
 
   async transition(id, action) {
     const result = await this.serial(async () => {
-      if (this.closed) throw new Error('任务服务已停止。');
+      if (this.closed) throw new Error('后台任务已停止，请重新打开应用。');
       const card = this.get(id);
       if (isBusyCard(card)) throw new Error('任务仍在执行，请先停止并等待结束。');
       if (action === 'complete') {
@@ -352,7 +352,7 @@ export class WhaleTodos {
         this.emitChange('deleted', { id });
         return { deleted: true };
       }
-      throw new Error('未知任务操作。');
+      throw new Error('不支持的任务操作。');
     });
     if (action === 'complete') void this.maybeAutoAdvance('complete');
     return result;
@@ -377,7 +377,7 @@ export class WhaleTodos {
     if (picked?.provider && picked?.model) return picked;
     const fallback = (await controller?.modelCatalog?.())?.default;
     if (!fallback?.provider || !fallback?.model) {
-      throw new Error('没有可用模型，请先在设置或主对话中选择模型。');
+      throw new Error('没有可用模型，请先在设置或主会话中选择模型。');
     }
     return fallback;
   }
@@ -396,7 +396,7 @@ export class WhaleTodos {
 
   async start(id, { onlyWhenIdle = false } = {}) {
     const admitted = await this.serial(async () => {
-      if (this.closed) throw new Error('任务服务已停止。');
+      if (this.closed) throw new Error('后台任务已停止，请重新打开应用。');
       this.assertAdmissionOpen();
       if (onlyWhenIdle && this.list().some((item) => isBusyCard(item))) return null;
       const card = this.get(id);
@@ -467,7 +467,7 @@ export class WhaleTodos {
     const text = String(feedback ?? '').trim();
     if (!text) throw new Error('请输入追问或修订意见。');
     const admitted = await this.serial(async () => {
-      if (this.closed) throw new Error('任务服务已停止。');
+      if (this.closed) throw new Error('后台任务已停止，请重新打开应用。');
       this.assertAdmissionOpen();
       const card = this.get(id);
       if (card.mode !== 'workspace-task') throw new Error('仅工作区任务卡支持在原会话中追问修订。');
@@ -497,7 +497,7 @@ export class WhaleTodos {
         ...card,
         state: 'starting',
         activeRunId: runId,
-        phase: '正在续接原会话…',
+        phase: '正在继续原会话…',
         pendingInput: [],
         runs: [...(card.runs ?? []).slice(-49), run],
         generation,
@@ -670,7 +670,7 @@ export class WhaleTodos {
     if (this.closed || signal.aborted) throw new Error('任务启动已取消。');
     const current = this.cards.get(id);
     if (!current || current.generation !== generation || current.state !== 'starting') {
-      throw new Error('任务状态已变更，取消启动。');
+      throw new Error('任务状态已变更，已取消启动。');
     }
   }
 
@@ -710,7 +710,7 @@ export class WhaleTodos {
       ? (this.stops.has(cardId) ? 'stopping' : 'cancelled')
       : kind === 'aborted' ? 'cancelled' : kind === 'completed' ? 'review' : 'failed';
     const nextError = nextState === 'failed'
-      ? String(event.data?.reason?.error?.message ?? `执行结束：${kind}`).slice(0, 6000)
+      ? String(event.data?.reason?.error?.message ?? '任务异常结束，请查看关联会话。').slice(0, 6000)
       : '';
     if (nextState !== 'stopping') this.disposeDelegation(cardId);
     const updated = await this.put({
@@ -777,7 +777,7 @@ export async function mountWhaleTodos(ctx, options) {
     await service.importLegacyWhaleTasks();
   } catch (/** @type {any} */ error) {
     await domain?.close();
-    const unavailable = { available: false, error: `任务卡读取失败：${error.message}`, list: () => [], inspect: () => [] };
+    const unavailable = { available: false, error: '任务卡读取失败，请重试。', list: () => [], inspect: () => [] };
     ctx.provide('whaleTodos', unavailable);
     ctx.logger?.warn?.(unavailable.error);
     return unavailable;

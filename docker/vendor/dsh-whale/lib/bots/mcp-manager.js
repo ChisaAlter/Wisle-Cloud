@@ -13,6 +13,7 @@ import {
   botsRootDir,
   readBotToolCredentials,
 } from './fs-home.js';
+import { readCordisService } from './cordis-service.js';
 
 const ALLOWED_TRANSPORTS = new Set(['http', 'sse', 'streamable-http', 'stdio']);
 
@@ -50,6 +51,12 @@ function detectInlineSensitiveHeaders(server) {
   return Object.keys(server.headers).filter((k) => isSensitiveHeaderName(k) && String(server.headers[k] ?? '').trim() !== '');
 }
 
+/** @param {any} server */
+function detectInlineEnvKeys(server) {
+  if (!server?.env || typeof server.env !== 'object' || Array.isArray(server.env)) return [];
+  return Object.keys(server.env).filter((k) => String(server.env[k] ?? '').trim() !== '');
+}
+
 /** @param {string} botId @param {string | null} server @param {string} code @param {string} severity @param {string} message @param {number} checkedAt @param {Record<string, any>} [extra] */
 function makeProblem(botId, server, code, severity, message, checkedAt, extra = undefined) {
   return { botId, server, code, severity, message, checkedAt, ...(extra ?? {}) };
@@ -81,6 +88,17 @@ function validateServerCredentials(botId, name, server, creds, checkedAt) {
       'inline_credentials_detected',
       'error',
       `Inline sensitive headers (${leakedHeaders.join(', ')}) found in bot-tools.json; store credentials in _meta/bot-credentials`,
+      checkedAt,
+    ));
+  }
+  const leakedEnv = detectInlineEnvKeys(server);
+  if (leakedEnv.length > 0) {
+    problems.push(makeProblem(
+      botId,
+      name || null,
+      'inline_credentials_detected',
+      'error',
+      `Inline stdio env (${leakedEnv.join(', ')}) found in bot-tools.json; store credentials in _meta/bot-credentials`,
       checkedAt,
     ));
   }
@@ -170,19 +188,17 @@ function collectHostEntries(rawList, defaultSource, out) {
 function collectCtxHostMcpEntries(ctx, hostMap) {
   if (!ctx || typeof ctx !== 'object') return;
   try {
-    if (typeof ctx.mcpServersFile?.listManaged === 'function') {
-      collectHostEntries(ctx.mcpServersFile.listManaged(), 'host:mcpServersFile', hostMap);
-    }
-    const managedSvc = typeof ctx.get === 'function' ? ctx.get('mcpServersFile') : null;
+    const managedSvc = readCordisService(ctx, 'mcpServersFile');
     if (typeof managedSvc?.listManaged === 'function') {
       collectHostEntries(managedSvc.listManaged(), 'host:mcpServersFile', hostMap);
     }
-    const ctxHostList = typeof ctx.get === 'function' ? ctx.get('hostMcpServers') : ctx.hostMcpServers;
-    if (ctxHostList !== undefined) {
+    const ctxHostList = readCordisService(ctx, 'hostMcpServers');
+    if (ctxHostList !== null && ctxHostList !== undefined) {
       collectHostEntries(typeof ctxHostList === 'function' ? ctxHostList() : ctxHostList, 'host:ctx', hostMap);
     }
-    if (typeof ctx.listHostMcpServers === 'function') {
-      collectHostEntries(ctx.listHostMcpServers(), 'host:ctx', hostMap);
+    const listHostMcpServers = readCordisService(ctx, 'listHostMcpServers');
+    if (typeof listHostMcpServers === 'function') {
+      collectHostEntries(listHostMcpServers.call(ctx), 'host:ctx', hostMap);
     }
   } catch {
     /* Best-effort host MCP inspection; fall through to remaining sources. */
@@ -504,6 +520,11 @@ export function createMcpManager(deps) {
     return stripInternalFields(inspectBot(bot, checkedAt, options));
   }
 
+  /** @param {string} botId */
+  function clearBotState(botId) {
+    return runtimeState.delete(String(botId ?? '').trim());
+  }
+
   function close() {
     runtimeState.clear();
   }
@@ -512,6 +533,7 @@ export function createMcpManager(deps) {
     listBotToolsProblems,
     getBotMcpStatus,
     syncBotMcps,
+    clearBotState,
     close,
   };
 }

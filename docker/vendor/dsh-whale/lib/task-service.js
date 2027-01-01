@@ -52,16 +52,16 @@ export class WhaleTasks {
     const key = route && this.channelKey(route);
     if (!route || this.closed || !this.available || this.blockedOwners.has(key)
       || this.scope.get().imDefault !== true || this.store.owners.get(key)?.actor !== route.actor
-      || (epoch !== undefined && epoch !== (this.ownerEpochs.get(key) ?? 0))) throw Object.assign(new Error('原 IM 任务授权已撤销。'), { knownUnsent: true });
+      || (epoch !== undefined && epoch !== (this.ownerEpochs.get(key) ?? 0))) throw Object.assign(new Error('原 IM 任务授权已撤销，请重新授权。'), { knownUnsent: true });
   }
   assertImTask(task, epoch) {
-    if (task.origin.route?.actor !== task.origin.actor) throw Object.assign(new Error('原 IM 任务来源不匹配。'), { knownUnsent: true });
+    if (task.origin.route?.actor !== task.origin.actor) throw Object.assign(new Error('无法确认该任务来自原 IM 会话，请重新提交。'), { knownUnsent: true });
     this.assertImRoute(task.origin.route, epoch);
   }
   assertCurrent(id, generation) {
     const task = this.store.get(id);
-    if (!this.available) throw new Error(this.error || '后台任务服务不可用。');
-    if (this.closed || this.holds.has(id) || task.hold || task.generation !== generation || task.state !== 'running') throw new Error('任务不再获准执行。');
+    if (!this.available) throw new Error(this.error || '后台任务服务不可用，请稍后重试。');
+    if (this.closed || this.holds.has(id) || task.hold || task.generation !== generation || task.state !== 'running') throw new Error('任务状态已变化，无法继续执行，请刷新查看。');
     if (task.origin.route) this.assertImTask(task);
     return task;
   }
@@ -81,8 +81,8 @@ export class WhaleTasks {
         else if (persistedEnd?.data?.reason?.kind === 'completed' && !task.execution.terminal) {
           task.execution.terminal = { seq: persistedEnd.seq, kind: 'completed' };
           this.finishResult(task);
-        } else if (['running', 'queued'].includes(task.state)) { task.state = 'interrupted'; task.error = '应用已重启；请明确继续，未自动重新运行。'; }
-        for (const effect of task.effects) if (effect.state === 'sending') { effect.state = 'unknown'; effect.error = '发送时中断，未自动重发。'; }
+        } else if (['running', 'queued'].includes(task.state)) { task.state = 'interrupted'; task.error = '应用已重启，任务未自动继续。请在任务面板确认是否继续。'; }
+        for (const effect of task.effects) if (effect.state === 'sending') { effect.state = 'unknown'; effect.error = '结果发送被中断，未自动重发。请在任务面板检查。'; }
         return task;
       });
     }
@@ -101,7 +101,7 @@ export class WhaleTasks {
     const source = message.data.source;
     if (source.kind === 'dsh-im:inbound') {
       const origin = this.store.origins.get(source.eventId);
-      if (!origin || origin.kind !== 'im' || origin.sessionId !== exec.agent.id || origin.messageId !== message.data.id || origin.rpcId !== source.rpcId) throw new Error('IM 来源不匹配。');
+      if (!origin || origin.kind !== 'im' || origin.sessionId !== exec.agent.id || origin.messageId !== message.data.id || origin.rpcId !== source.rpcId) throw new Error('该操作不是来自原始 IM 会话，无法执行。');
       return origin.actor;
     }
     if (source.rpcId && /^(im|feishu|weixin|wecom|qq|slack|telegram|discord|whatsapp|dingtalk|office|whale-pulse)-/u.test(source.rpcId)) throw new Error('这个 IM 入口没有后台任务身份。');
@@ -113,7 +113,7 @@ export class WhaleTasks {
     const source = { actor: this.actorFor(exec), messageId: message.data.id, eventId: message.data.source.eventId ?? stableId('control', exec.agent.id, message.data.id) };
     return this.grantControl(id, action, source, () => {
       this.authorizeTask(id, exec, action);
-      if (this.currentHuman(exec).data.id !== source.messageId) throw new Error('任务控制来源已过期。');
+      if (this.currentHuman(exec).data.id !== source.messageId) throw new Error('该控制指令已过期，请重新发送。');
     });
   }
   authorizeTask(id, exec, action = 'status') {
@@ -123,14 +123,14 @@ export class WhaleTasks {
     const text = message.data.content.filter(block => block.type === 'text').map(block => block.text).join(' ').trim();
     let intent;
     if (/^\/task(?:\s|$)/u.test(text)) {
-      let command; try { command = JSON.parse(text.slice(5)); } catch { throw new Error('任务控制指令无效。'); }
+      let command; try { command = JSON.parse(text.slice(5)); } catch { throw new Error('任务控制指令无效，请检查后重新发送。'); }
       if (command.taskId === id && Object.keys(command).every(key => ['action', 'taskId'].includes(key))) intent = command.action;
     } else {
       const natural = /^(?:请\s*)?(停止|取消|继续|恢复|查询|查看|stop|cancel|resume|status)\s*(?:任务\s*)?(\S+?)\s*[。.!！]?$/iu.exec(text);
       if (natural?.[2] === id) intent = /^(停止|取消|stop|cancel)$/iu.test(natural[1]) ? 'stop'
         : /^(继续|恢复|resume)$/iu.test(natural[1]) ? 'resume' : 'status';
     }
-    if (!['status', 'stop', 'resume'].includes(action) || intent !== action) throw new Error('请在新消息中明确任务编号和对应的 status/stop/resume 指令。');
+    if (!['status', 'stop', 'resume'].includes(action) || intent !== action) throw new Error('请发送任务编号和操作（status、stop 或 resume）。');
     if (message.data.source.kind === 'dsh-im:inbound') {
       const origin = this.store.origins.get(message.data.source.eventId);
       if (origin.text !== text || !task.origin.route || ['channel', 'botId', 'incarnation', 'chatId'].some(key => origin.route?.[key] !== task.origin.route[key])) throw new Error('只能由原授权会话管理任务。');
@@ -143,16 +143,16 @@ export class WhaleTasks {
     const task = this.store.get(id);
     validate();
     if (!['status', 'stop', 'resume'].includes(action) || !source.eventId || !source.messageId
-      || (source.actor !== 'desktop-owner' && source.actor !== task.origin.actor)) throw new Error('任务控制来源无效。');
+      || (source.actor !== 'desktop-owner' && source.actor !== task.origin.actor)) throw new Error('无法确认该控制指令的来源，请在原会话中操作。');
     const prior = task.controlSources.find(row => row.eventId === source.eventId);
-    if (prior && (prior.action !== action || prior.messageId !== source.messageId || prior.actor !== source.actor)) throw new Error('任务控制事件不能更换动作或来源。');
+    if (prior && (prior.action !== action || prior.messageId !== source.messageId || prior.actor !== source.actor)) throw new Error('该控制操作与原请求不一致，请重新发送指令。');
     const token = Object.freeze({ ...source });
     this.controls.set(token, { id, action, revision: task.revision, generation: task.generation, epoch: this.controlEpochs.get(id) ?? 0, validate });
     return token;
   }
   assertControl(id, action, source) {
     const grant = source && this.controls.get(source); const task = this.store.get(id);
-    if (!grant || grant.id !== id || grant.action !== action || grant.revision !== task.revision || grant.generation !== task.generation || grant.epoch !== (this.controlEpochs.get(id) ?? 0)) throw new Error('任务控制授权不匹配或已过期。');
+    if (!grant || grant.id !== id || grant.action !== action || grant.revision !== task.revision || grant.generation !== task.generation || grant.epoch !== (this.controlEpochs.get(id) ?? 0)) throw new Error('该控制授权已失效，请重新发送指令。');
     grant.validate();
     return task;
   }
@@ -165,14 +165,14 @@ export class WhaleTasks {
     const start = events.findLast(e => e.type === 'turn/start');
     const messages = events.filter(e => e.type === 'user/message' && e.seq > (start?.seq ?? -1));
     const message = messages.findLast(e => /^\/task(?:\s|$)/u.test(e.data.content.filter(b => b.type === 'text').map(b => b.text).join('\n').trim()));
-    if (!message) throw new Error('本轮没有明确的 /task 委托。');
+    if (!message) throw new Error('本条消息没有明确的 /task 任务。');
     const source = message.data.source;
     const stored = source.eventId && this.store.origins.get(source.eventId);
     if (stored) {
-      if (stored.messageId !== message.data.id || stored.sessionId !== exec.agent.id || stored.rpcId !== source.rpcId) throw new Error('IM 委托来源不匹配。');
+      if (stored.messageId !== message.data.id || stored.sessionId !== exec.agent.id || stored.rpcId !== source.rpcId) throw new Error('IM 任务委托来源不匹配，请重新提交。');
       return copy(stored);
     }
-    if (source.kind !== 'user' || (source.rpcId && /^(im|feishu|weixin|wecom|qq|slack|telegram|discord|whatsapp|dingtalk|office|whale-pulse)-/u.test(source.rpcId))) throw new Error('这条消息没有可信的人类任务来源；请从主窗、桌宠或已绑定任务渠道提交。');
+    if (source.kind !== 'user' || (source.rpcId && /^(im|feishu|weixin|wecom|qq|slack|telegram|discord|whatsapp|dingtalk|office|whale-pulse)-/u.test(source.rpcId))) throw new Error('无法确认消息来源，请从桌面端、桌宠或已连接渠道提交。');
     parseTask(message.data.content.filter(b => b.type === 'text').map(b => b.text).join('\n'));
     const text = message.data.content.filter(b => b.type === 'text').map(b => b.text).join('\n');
     const origin = { eventId: stableId('desktop', exec.agent.id, message.data.id), sessionId: exec.agent.id,
@@ -182,25 +182,25 @@ export class WhaleTasks {
   }
   /** @param {any} origin */
   async assertAcceptPreconditions(origin) {
-    if (!this.available) throw new Error(this.error || '后台任务服务不可用。');
+    if (!this.available) throw new Error(this.error || '后台任务服务不可用，请稍后重试。');
     if (this.closed || this.active || this.list().some(task => ['queued', 'running', 'stopping'].includes(task.state))) throw new Error('已有后台整理任务，请等其结束或先停止。');
     if (this.store.tasks.size >= taskLimits.maxTasks) throw new Error('任务记录已达上限，请先导出或整理记录。');
     if (origin.kind !== 'im') return;
     const owner = this.store.owners.get(this.channelKey(origin.route));
-    if (!owner || owner.actor !== origin.actor) throw new Error('该 IM 用户尚未获得本机用户的后台任务授权。');
+    if (!owner || owner.actor !== origin.actor) throw new Error('该 IM 用户尚未获得你的后台任务授权。');
     const adapter = this.channels.get(this.channelKey(origin.route));
-    if (!adapter || await adapter.status(origin.route) !== 'ready') throw new Error('原渠道当前不能接收后台结果。');
+    if (!adapter || await adapter.status(origin.route) !== 'ready') throw new Error('原渠道当前无法接收任务结果，请检查 IM 连接后重试。');
   }
   async resolveAcceptModel() {
     const catalog = await this.ctx.sessionController.modelCatalog();
     const selected = this.scope.get();
     const model = selected.modelProvider && selected.modelModel ? { provider: selected.modelProvider, model: selected.modelModel } : catalog.default;
-    if (!model?.provider || !model?.model) throw new Error('没有可用模型。');
+    if (!model?.provider || !model?.model) throw new Error('没有可用模型，请先在设置中选择模型。');
     return { provider: model.provider, model: model.model };
   }
   async accept(origin) {
     const registered = this.store.origins.get(origin.eventId);
-    if (!registered || registered.messageId !== origin.messageId || registered.actor !== origin.actor || registered.text !== origin.text) throw new Error('委托未通过可信入口保存。');
+    if (!registered || registered.messageId !== origin.messageId || registered.actor !== origin.actor || registered.text !== origin.text) throw new Error('任务委托未能保存，请重新提交。');
     const command = parseTask(origin.text);
     return this.store.serial(async () => {
       const id = stableId('task', origin.eventId);
@@ -251,12 +251,12 @@ export class WhaleTasks {
           const current = this.assertCurrent(task.id, entry.generation);
           if (current.origin.route) {
             const adapter = this.channels.get(this.channelKey(current.origin.route));
-            if (!adapter || await adapter.status(current.origin.route) !== 'ready') throw new Error('原 IM 渠道不可用或授权已撤销，任务暂停执行。');
+            if (!adapter || await adapter.status(current.origin.route) !== 'ready') throw new Error('原 IM 渠道不可用或授权已撤销，请检查连接后继续。');
             this.assertCurrent(task.id, entry.generation);
           }
         },
         request: () => this.store.change(task.id, value => { this.assertCurrent(task.id, entry.generation);
-          if (value.execution.requests >= taskLimits.maxRequests) throw new Error('任务模型请求达到上限。'); value.execution.requests++; return value; }),
+          if (value.execution.requests >= taskLimits.maxRequests) throw new Error('任务模型请求次数已达上限，任务已停止。'); value.execution.requests++; return value; }),
         read: (inputId, bytes) => this.store.change(task.id, value => { this.assertCurrent(task.id, entry.generation);
           if (value.execution.readBytes + bytes > taskLimits.maxReadBytes) throw new Error('资料读取量达到上限。');
           value.execution.readBytes += bytes; if (inputId && bytes > 0 && !value.execution.readIds.includes(inputId)) value.execution.readIds.push(inputId); return value; }),
@@ -275,7 +275,7 @@ export class WhaleTasks {
         value.execution.terminal = terminal;
         const report = value.execution.report;
         if (!report || terminal.kind !== 'completed') {
-          value.state = 'failed'; value.error = report ? `执行结束：${terminal.kind}` : '执行结束但没有有效资料报告。';
+          value.state = 'failed'; value.error = report ? '任务异常结束，请查看关联会话。' : '执行结束但未生成有效报告，请重试。';
           this.failureResult(value);
         } else {
           this.finishResult(value);
@@ -293,7 +293,7 @@ export class WhaleTasks {
   }
   failureResult(value) {
     value.result = { id: `${value.execution?.id ?? value.id}-failure`, summary: '后台资料整理未完成，请在任务面板查看并决定是否继续。',
-      evidence: [], coveredCriteria: [], unmet: ['没有完成证据；详细错误请在桌面任务状态查看'], outcome: 'failed' };
+      evidence: [], coveredCriteria: [], unmet: ['没有完成证据，请到桌面端任务面板查看详细错误。'], outcome: 'failed' };
     this.resultEffects(value);
   }
   resultEffects(value) {
@@ -304,7 +304,7 @@ export class WhaleTasks {
   finishResult(value) {
     const report = value.execution.report;
     const missing = value.inputs.filter(input => !value.execution.readIds.includes(input.id) || !report.evidence.includes(input.id));
-    const unmet = [...report.unmet, ...missing.map(input => `缺少资料 ${input.name} 的读取与引用`),
+    const unmet = [...report.unmet, ...missing.map(input => `缺少资料 ${input.name} 的引用`),
       ...value.criteria.filter(criterion => !report.coveredCriteria.includes(criterion)).map(criterion => `未确认完成条件：${criterion}`)];
     value.state = report.outcome === 'completed' && !unmet.length && report.summary.trim()
       ? 'completed' : report.outcome === 'needs_user' ? 'needs_user' : 'failed';
@@ -328,29 +328,33 @@ export class WhaleTasks {
     await this.store.change(id, value => ({ ...value, state: 'cancelled' }));
     return this.view(this.store.get(old.id));
   }
+  /** @param {any} task @param {any} origin */
+  assertResumableTask(task, origin) {
+    if (origin.actor !== task.origin.actor && origin.actor !== 'desktop-owner') throw new Error('不能继续其他用户的任务。');
+    if (!['interrupted', 'needs_user', 'failed', 'cancelled', 'unknown'].includes(task.state)) throw new Error('当前任务状态不支持继续，请重新打开任务查看。');
+    if (task.history.length >= 10) throw new Error('任务已达十次继续上限，请重新明确委托。');
+  }
   async resume(id, origin) {
     return this.store.serial(async () => {
-      if (this.closed || !this.available) throw new Error('后台任务服务不可用。');
+      if (this.closed || !this.available) throw new Error('后台任务服务不可用，请稍后重试。');
       const task = this.assertControl(id, 'resume', origin);
       const epoch = task.origin.route ? (this.ownerEpochs.get(this.channelKey(task.origin.route)) ?? 0) : undefined;
       if (origin.eventId && task.controlSources.some(row => row.eventId === origin.eventId && row.action === 'resume')) return this.view(task);
-      if (this.delivering.has(id)) throw new Error('任务投递尚未结束，请等待停止完成。');
+      if (this.delivering.has(id)) throw new Error('任务结果仍在发送，请等待停止完成。');
       if (this.active || this.list().some(value => ['queued', 'running', 'stopping'].includes(value.state))) throw new Error('已有运行中的任务。');
       if (task.origin.route) {
         const owner = this.store.owners.get(this.channelKey(task.origin.route));
         const adapter = this.channels.get(this.channelKey(task.origin.route));
         this.assertImTask(task, epoch);
-        if (owner?.actor !== task.origin.actor || !adapter || await adapter.status(task.origin.route) !== 'ready') throw new Error('原任务 IM 授权或路线不可用。');
+        if (owner?.actor !== task.origin.actor || !adapter || await adapter.status(task.origin.route) !== 'ready') throw new Error('原任务 IM 授权不可用，请重新连接后再继续。');
         this.assertImTask(this.store.get(id), epoch);
       }
       this.assertControl(id, 'resume', origin);
-      if (origin.actor !== task.origin.actor && origin.actor !== 'desktop-owner') throw new Error('不能继续其他用户的任务。');
-      if (!['interrupted', 'needs_user', 'failed', 'cancelled', 'unknown'].includes(task.state)) throw new Error('此状态不能继续。');
-      if (task.history.length >= 10) throw new Error('任务已达十次继续上限，请重新明确委托。');
+      this.assertResumableTask(task, origin);
       await this.store.change(id, value => {
         this.assertControl(id, 'resume', origin);
         if (value.origin.route) this.assertImTask(value, epoch);
-        if (value.revision !== task.revision || value.generation !== task.generation) throw new Error('任务控制来源已过期。');
+        if (value.revision !== task.revision || value.generation !== task.generation) throw new Error('该控制指令已过期，请重新发送。');
         return { ...value,
           controlSources: [...value.controlSources, { action: 'resume', eventId: origin.eventId, messageId: origin.messageId, actor: origin.actor, at: this.now() }].slice(-30),
           history: [...value.history, { revision: value.revision, generation: value.generation,
@@ -367,10 +371,10 @@ export class WhaleTasks {
   deliveryAdmission(id, effect, snapshot, adapter, epoch) {
     const task = this.store.get(id); const current = task.effects.find(row => row.id === effect.id);
     if (this.closed || !this.available || this.holds.has(id) || task.hold || task.revision !== snapshot.revision || task.generation !== snapshot.generation
-      || !current || current.state !== 'sending' || current.content !== effect.content || current.target !== effect.target) throw Object.assign(new Error('任务投递已失效。'), { knownUnsent: true });
+      || !current || current.state !== 'sending' || current.content !== effect.content || current.target !== effect.target) throw Object.assign(new Error('任务结果发送已失效，请重新执行任务。'), { knownUnsent: true });
     if (effect.target === 'im') {
       this.assertImTask(task, epoch);
-      if (this.channels.get(this.channelKey(task.origin.route)) !== adapter || JSON.stringify(task.origin.route) !== JSON.stringify(snapshot.origin.route)) throw Object.assign(new Error('原任务投递路线已变化。'), { knownUnsent: true });
+      if (this.channels.get(this.channelKey(task.origin.route)) !== adapter || JSON.stringify(task.origin.route) !== JSON.stringify(snapshot.origin.route)) throw Object.assign(new Error('原任务发送路线已变化，请重新执行任务。'), { knownUnsent: true });
     }
   }
   async deliverAll() { for (const task of this.list()) await this.deliver(task.id); }
@@ -397,10 +401,10 @@ export class WhaleTasks {
           task = this.store.get(id);
           if (this.holds.has(id) || task.hold || task.revision !== snapshot.revision || task.generation !== snapshot.generation) continue;
           try { this.assertImTask(task, epoch); } catch (error) { await this.failEffect(id, effect.id, error.message); continue; }
-          if (adapter && this.channels.get(this.channelKey(route)) !== adapter) { await this.failEffect(id, effect.id, '原渠道适配器已更换。'); continue; }
-          if (status === 'revoked' || status === 'expired') { await this.failEffect(id, effect.id, '原渠道授权已失效。'); continue; }
+          if (adapter && this.channels.get(this.channelKey(route)) !== adapter) { await this.failEffect(id, effect.id, '原 IM 渠道配置已变更，无法发送结果，请重新提交。'); continue; }
+          if (status === 'revoked' || status === 'expired') { await this.failEffect(id, effect.id, '原渠道授权已失效，请在桌面端重新连接。'); continue; }
           if (status !== 'ready') {
-            await this.store.change(id, value => { const row = value.effects.find(row => row.id === effect.id); row.error = '原渠道暂时离线，保留待送。'; row.nextAt = this.now() + 15000; return value; });
+            await this.store.change(id, value => { const row = value.effects.find(row => row.id === effect.id); row.error = '原渠道暂时离线，结果将在恢复后发送。'; row.nextAt = this.now() + 15000; return value; });
             this.retryLater(id); continue;
           }
         }
@@ -439,18 +443,18 @@ export class WhaleTasks {
     const resolved = await this.ctx.sessionController.resolveAgent(id);
     if ('error' in resolved) throw resolved.error;
     const agent = resolved.agent;
-    if (this.closed || this.holds.has(task.id) || this.store.get(task.id).hold) throw Object.assign(new Error('任务已停止投递。'), { knownUnsent: true });
+    if (this.closed || this.holds.has(task.id) || this.store.get(task.id).hold) throw Object.assign(new Error('任务结果已停止发送。'), { knownUnsent: true });
     if (!agent.session.snapshotEvents().some(event => event.type === 'user/message' && event.data.source?.effectId === effect.id)) {
-      agent.session.append('user/message', Object.freeze({ ...createUserMessage({ source: { kind: 'dsh-whale:result', form: 'notice', summary: `资料整理 ${task.state}`, effectId: effect.id },
+      agent.session.append('user/message', Object.freeze({ ...createUserMessage({ source: { kind: 'dsh-whale:result', form: 'notice', summary: '资料整理任务状态已更新', effectId: effect.id },
         content: [{ type: 'text', text: effect.content }] }), id: effect.id }), { surfaceOp: 'append' });
     }
-    if (!await this.ctx.sessions.flush(agent.session)) throw new Error('主会话没有确认持久化。');
+    if (!await this.ctx.sessions.flush(agent.session)) throw new Error('主会话未能保存，请重试。');
     return { outcome: 'sent', providerMessageIds: [effect.id] };
   }
   async recordInbound(origin, displayText) {
     const stored = this.store.origins.get(origin.eventId);
     if (stored && (stored.actor !== origin.actor || stored.messageId !== origin.messageId
-      || stored.route?.chatId !== origin.route?.chatId)) throw new Error('重复事件来源发生变化。');
+      || stored.route?.chatId !== origin.route?.chatId)) throw new Error('重复事件的来源发生变化，无法处理。');
     if (!stored) await this.store.origins.put(origin.eventId, origin);
     const resolved = await this.ctx.sessionController.resolveAgent(origin.sessionId);
     if ('error' in resolved) throw resolved.error;
@@ -460,7 +464,7 @@ export class WhaleTasks {
         source: { kind: origin.kind === 'im' ? 'dsh-im:inbound' : 'dsh-whale:desktop-task', form: 'notice', summary: origin.kind === 'im' ? 'IM 用户提交后台资料整理' : '桌面用户提交后台资料整理', rpcId: origin.rpcId, eventId: origin.eventId },
         content: [{ type: 'text', text: displayText }] }), id: origin.messageId }), { surfaceOp: 'append' });
     }
-    if (!await this.ctx.sessions.flush(agent.session)) throw new Error('IM 委托未确认持久化。');
+    if (!await this.ctx.sessions.flush(agent.session)) throw new Error('IM 任务委托未能保存，请重新提交。');
   }
   close() { return this.closing ??= this.dispose(); }
   async dispose() {
@@ -487,7 +491,7 @@ export async function mountWhaleTasks(ctx, options) {
     if (!ownedSession(exec.agent)) return;
     const task = service?.list().find(task => task.execution?.sessionId === exec.agent?.id);
     const bound = service?.workerAgents.get(exec.agent.id);
-    if (!service?.available || !task || !bound || bound.agent !== exec.agent || bound.generation !== task.generation) return '此任务执行未由受限适配器启动；请在鲸鱼娘任务面板明确继续。';
+    if (!service?.available || !task || !bound || bound.agent !== exec.agent || bound.generation !== task.generation) return '此任务非本应用启动，请在鲸鱼娘任务面板继续。';
     try { service.assertCurrent(task.id, bound.generation); } catch (error) { return error.message; }
     if (!['task_read_input', 'task_search_inputs', 'task_report'].includes(exec.name)) return '后台资料任务不允许这个工具。';
   });

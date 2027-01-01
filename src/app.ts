@@ -1,3 +1,4 @@
+import { cloudFeatures } from './modules/runtime/capabilities.js';
 import { existsSync } from 'node:fs';
 import type { Server as HttpServer, IncomingMessage } from 'node:http';
 import { dirname, join } from 'node:path';
@@ -16,7 +17,8 @@ import { SpaceDriveService } from './modules/account-sync/drive-service.js';
 import { AccountProfileSyncService } from './modules/account-sync/profile-service.js';
 import { createAccountSyncRoutes } from './modules/account-sync/routes.js';
 import { AccountE2eeVaultService } from './modules/account-sync/vault-service.js';
-import { createRequireAuthMiddleware } from './modules/auth/middleware.js';
+import { assertNoTokenInQuery, createRequireAuthMiddleware } from './modules/auth/middleware.js';
+import { DataPlaneTokenService } from './modules/auth/data-plane-token.js';
 import { AdminAuditService } from './modules/admin/audit.js';
 import { createRequireAdminMiddleware } from './modules/admin/auth.js';
 import { AdminQueryService } from './modules/admin/queries.js';
@@ -28,6 +30,8 @@ import { AuthService, type GithubCodeExchanger } from './modules/auth/service.js
 import { createBillingRoutes } from './modules/billing/routes.js';
 import { BillingService } from './modules/billing/service.js';
 import { SubscriptionService } from './modules/billing/subscription-service.js';
+import { createCreditsRoutes } from './modules/credits/routes.js';
+import { CreditsService } from './modules/credits/service.js';
 import { FailoverAndImGatewayService } from './modules/bots/failover-gateway.js';
 import { BotPlacementService } from './modules/bots/placement-service.js';
 import { createBotRoutes } from './modules/bots/routes.js';
@@ -39,12 +43,16 @@ import {
 } from './modules/credentials/mcp-oauth.js';
 import { createCredentialRoutes } from './modules/credentials/routes.js';
 import { createRunnerCredentialRoutes } from './modules/credentials/runner-routes.js';
+import { createDeviceAgentRunnerRoutes } from './modules/devices/device-agent-routes.js';
+import { DeviceAgentService } from './modules/devices/device-agent-service.js';
 import {
   CredentialsService,
   type UpstreamCredentialRevoker,
   type UpstreamOAuthRefresher,
 } from './modules/credentials/service.js';
 import type { DeviceTunnelRegistryOptions } from './modules/devices/registry.js';
+import { createModelRoutes } from './modules/models/routes.js';
+import { ModelRelay } from './modules/models/relay.js';
 import { createDeviceRoutes } from './modules/devices/routes.js';
 import { DevicesService } from './modules/devices/service.js';
 import {
@@ -90,7 +98,7 @@ import { createDefaultLandingRoutes } from './modules/site/default-landing.js';
 import { createSwitchRoutes } from './modules/switches/routes.js';
 import { ExecutionSwitchService } from './modules/switches/service.js';
 import { AppError } from './shared/errors.js';
-import { errorJson, getRequestId, type AppEnv } from './shared/http.js';
+import { errorJson, getRequestId, okJson, type AppEnv } from './shared/http.js';
 import type { OutboundHttpPolicy } from './shared/outbound-http.js';
 import {
   FixedWindowRateLimiter,
@@ -123,9 +131,11 @@ export interface WisleCloudAppContext {
   services: {
     identity: IdentityService;
     auth: AuthService;
+    dataPlaneTokens: DataPlaneTokenService;
     externalOAuth: ExternalOAuthService;
     billing: BillingService;
     subscription: SubscriptionService;
+    credits: CreditsService;
     credentials: CredentialsService;
     mcpOAuth: McpOAuthService;
     devices: DevicesService;
@@ -151,6 +161,7 @@ export interface WisleCloudAppContext {
     adminQueries: AdminQueryService;
     federation: FederationService;
     rateLimiter: FixedWindowRateLimiter;
+    deviceAgent: DeviceAgentService;
   };
   attachWebSockets(server: HttpServer): { close(): Promise<void> };
   close(): Promise<void>;
@@ -194,6 +205,9 @@ export function createWisleCloudApp(options: CreateAppOptions = {}): WisleCloudA
   const auth = new AuthService(config, serviceDb, identity, options.githubExchanger, {
     rateLimiter,
   });
+  const dataPlaneTokens = new DataPlaneTokenService(config, serviceDb, identity, {
+    now: options.now,
+  });
   const federation = new FederationService(config, serviceDb, identity, {
     now: options.now,
   });
@@ -203,6 +217,9 @@ export function createWisleCloudApp(options: CreateAppOptions = {}): WisleCloudA
   });
   const billing = new BillingService(config, serviceDb, identity);
   const subscription = new SubscriptionService(config, serviceDb, identity, billing, {
+    now: options.now,
+  });
+  const credits = new CreditsService(config, serviceDb, identity, subscription, {
     now: options.now,
   });
   billing.setSubscriptionService(subscription);
@@ -229,6 +246,7 @@ export function createWisleCloudApp(options: CreateAppOptions = {}): WisleCloudA
     now: options.now,
   });
   devices.setLiveShare(liveShare);
+  const deviceAgent = new DeviceAgentService({ devicesService: devices, liveShare, now: options.now });
   const resolveVerifiedAccountHubSpaceId = (uid: string) =>
     identity.resolveVerifiedAccountHubSpaceId(uid);
   const accountProfileSync = new AccountProfileSyncService(serviceDb, {
@@ -353,6 +371,7 @@ export function createWisleCloudApp(options: CreateAppOptions = {}): WisleCloudA
     liveShare,
     resolveVerifiedAccountHubSpaceId,
     config,
+    dataPlaneTokens,
   });
   const metrics = new CloudMetricsRegistry();
   const outcomeJournalDir =
@@ -477,15 +496,25 @@ export function createWisleCloudApp(options: CreateAppOptions = {}): WisleCloudA
   });
 
   let stopWakeLoop: (() => void) | null = null;
+  let creditExpiryTimer: NodeJS.Timeout | null = null;
   let authGcTimer: NodeJS.Timeout | null = null;
   if (dbHandle.dialect === 'sqlite') {
     stopWakeLoop = botWakeScheduler.startBackgroundLoop(config.wakeSchedulerIntervalMs);
+    creditExpiryTimer = setInterval(() => {
+      try {
+        credits.sweepExpiredHolds(options.now?.() ?? Date.now());
+      } catch (error) {
+        console.error('Credit hold expiry sweep failed', error);
+      }
+    }, 30_000);
+    creditExpiryTimer.unref();
     if (config.authGcIntervalMs > 0) {
       authGcTimer = setInterval(() => {
         try {
           const nowMs = options.now ? options.now() : Date.now();
           auth.pruneExpiredRecords(nowMs);
           identity.pruneExpiredInvitations(nowMs);
+          dataPlaneTokens.pruneExpiredJtis(nowMs);
         } catch {
           // Isolate periodic GC errors so background timer never crashes the process
         }
@@ -494,8 +523,11 @@ export function createWisleCloudApp(options: CreateAppOptions = {}): WisleCloudA
     }
   }
 
-  const requireAuth = createRequireAuthMiddleware(auth);
-  const requireRunnerAuth = createRequireAuthMiddleware(auth, { requireRunnerOnly: true });
+  const requireAuth = createRequireAuthMiddleware(auth, { identityService: identity });
+  const requireRunnerAuth = createRequireAuthMiddleware(auth, {
+    requireRunnerOnly: true,
+    identityService: identity,
+  });
   const app = new Hono<AppEnv>();
 
   app.use('*', metrics.createHttpMiddleware());
@@ -507,6 +539,10 @@ export function createWisleCloudApp(options: CreateAppOptions = {}): WisleCloudA
       (rawIncomingUrl.startsWith('/spaces/') || rawIncomingUrl.startsWith('/api/v1/spaces/'))
     ) {
       assertNoPathTraversal(rawIncomingUrl);
+    }
+    const pathname = new URL(c.req.url).pathname;
+    if (pathname.startsWith('/api/') || pathname.startsWith('/spaces/')) {
+      assertNoTokenInQuery(c.req.url);
     }
     await next();
   });
@@ -547,12 +583,28 @@ export function createWisleCloudApp(options: CreateAppOptions = {}): WisleCloudA
       liveShare,
       resolveVerifiedAccountHubSpaceId,
       config,
+      dataPlaneTokens,
       requireAuth,
       maxProxyBodyBytes: config.maxProxyBodyBytes,
     }),
   );
 
   const v1 = new Hono<AppEnv>();
+  v1.get('/capabilities', (c) => {
+    const features = cloudFeatures();
+    return okJson(c, {
+      protocolVersion: '2.0',
+      serverId: config.serverId,
+      serverMode: config.serverMode,
+      minClientVersion: config.minClientVersion,
+      isolationClass:
+        config.defaultExecutionMode === 'cloud_sandbox' ? 'docker' : 'process',
+      features,
+      supportedFeatures: Object.entries(features).filter(([, on]) => on).map(([key]) => key),
+      sessionReadMode: 'legacyFollow',
+      defaultModels: config.defaultModels,
+    });
+  });
   v1.route(
     '/',
     createAuthRoutes(auth, identity, requireAuth, externalOAuth, config, {
@@ -561,6 +613,13 @@ export function createWisleCloudApp(options: CreateAppOptions = {}): WisleCloudA
     }),
   );
   v1.route('/site', createPublicSiteRoutes(siteConfig));
+  v1.route(
+    '/credits',
+    createCreditsRoutes({
+      creditsService: credits,
+      requireAuth,
+    }),
+  );
   v1.route(
     '/billing',
     createBillingRoutes(billing, requireAuth, {
@@ -591,6 +650,11 @@ export function createWisleCloudApp(options: CreateAppOptions = {}): WisleCloudA
       onSubscriptionUpdated: broadcastSubscriptionUpdated,
     }),
   );
+  if (dbHandle.dialect === 'sqlite') {
+    const db = dbHandle.rawSqlite;
+    devices.modelRelay = new ModelRelay(devices.registry, config, options.now);
+    v1.route('/spaces', createModelRoutes(db, config.credentialsMasterKey, identity, requireAuth, devices.modelRelay));
+  }
   v1.route('/spaces', createIdentityRoutes(identity, requireAuth, subscription));
   v1.route(
     '/spaces',
@@ -612,6 +676,7 @@ export function createWisleCloudApp(options: CreateAppOptions = {}): WisleCloudA
   v1.route('/credentials', credentialsRouter);
   v1.route('/model-routes', modelRoutesRouter);
   v1.route('/runner', createRunnerCredentialRoutes(credentials, requireRunnerAuth));
+  v1.route('/runner', createDeviceAgentRunnerRoutes({ deviceAgent, requireAuth: requireRunnerAuth }));
   v1.route('/mcp-oauth', createMcpOAuthRoutes(mcpOAuth, requireAuth, config));
   v1.route('/devices', createDeviceRoutes(devices, requireAuth));
   v1.route('/linked-servers', createLinkedServersRoutes(federation, requireAuth, config));
@@ -642,6 +707,7 @@ export function createWisleCloudApp(options: CreateAppOptions = {}): WisleCloudA
   v1.route(
     '/spaces',
     createRuntimeRoutes({
+      switchService: switches,
       runtimeService: runtime,
       handoffService: handoff,
       confirmationService: confirmation,
@@ -652,7 +718,9 @@ export function createWisleCloudApp(options: CreateAppOptions = {}): WisleCloudA
       botPlacements,
       workspaceLocationService,
       identityService: identity,
+      dataPlaneTokens,
       db: serviceDb,
+      now: options.now,
       config,
       maxBundleBytes: config.maxBundleBytes,
       requireAuth,
@@ -718,6 +786,7 @@ export function createWisleCloudApp(options: CreateAppOptions = {}): WisleCloudA
     };
 
     const selectWisleProtocol = (protocols: Set<string>): string | false => {
+      if (protocols.has('wisle.v2')) return 'wisle.v2';
       if (protocols.has('wisle.v1')) return 'wisle.v1';
       return false;
     };
@@ -832,13 +901,16 @@ export function createWisleCloudApp(options: CreateAppOptions = {}): WisleCloudA
     services: {
       identity,
       auth,
+      dataPlaneTokens,
       externalOAuth,
       billing,
       subscription,
+      credits,
       credentials,
       mcpOAuth,
       devices,
       liveShare,
+      deviceAgent,
       accountProfileSync,
       spaceDrive,
       accountE2eeVault,
@@ -867,6 +939,7 @@ export function createWisleCloudApp(options: CreateAppOptions = {}): WisleCloudA
         stopWakeLoop();
         stopWakeLoop = null;
       }
+      if (creditExpiryTimer) clearInterval(creditExpiryTimer);
       if (authGcTimer) {
         clearInterval(authGcTimer);
         authGcTimer = null;

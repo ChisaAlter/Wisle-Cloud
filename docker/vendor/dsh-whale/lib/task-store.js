@@ -39,7 +39,7 @@ export const digest = value => crypto.createHash('sha256').update(value).digest(
 export class TaskStore {
   constructor(domain, onChange = null) { this.domain = domain; this.tasks = domain.table('tasks'); this.origins = domain.table('origins'); this.owners = domain.table('owners'); this.chain = Promise.resolve(); this.onChange = typeof onChange === 'function' ? onChange : null; }
   serial(fn) { const next = this.chain.then(fn); this.chain = next.catch(() => { /* The original operation is returned; a failed write must not poison the next queued write. */ }); return next; }
-  get(id) { const value = this.tasks.get(id); if (!value) throw new Error('找不到任务。'); return copy(value); }
+  get(id) { const value = this.tasks.get(id); if (!value) throw new Error('找不到该任务，请刷新后重试。'); return copy(value); }
   list() { return [...this.tasks.entries()].map(([, value]) => copy(value)); }
   async put(value) { const parsed = taskSchema.parse(value); await this.tasks.put(parsed.id, parsed); try { this.onChange?.(parsed.id); } catch { /* Observer isolation. */ } return copy(parsed); }
   async change(id, fn) { const updated = await this.tasks.update(id, current => taskSchema.parse(fn(copy(current)))); try { this.onChange?.(id); } catch { /* Observer isolation. */ } return updated; }
@@ -49,7 +49,7 @@ export class TaskStore {
 /** Explicit human syntax keeps task scope out of model-generated arguments. */
 export function parseTask(text) {
   const match = /^\/task\s+(\{[\s\S]*\})\s*$/u.exec(text.trim());
-  if (!match) throw new Error('后台整理请明确发送 /task {"goal":"整理重点","files":["绝对文件路径"]}；IM 仅可使用本条消息附带的资料。');
+  if (!match) throw new Error('请发送 /task {"goal":"整理重点","files":["绝对文件路径"]}；IM 仅限本条消息附件。');
   const value = JSON.parse(match[1]);
   return z.object({ goal: z.string().trim().min(1).max(1000), files: z.array(z.string().min(1).max(512)).min(1).max(8),
     criteria: z.array(z.string().trim().min(1).max(300)).min(1).max(10).default(['给出有来源引用的资料摘要']) }).strict().parse(value);
@@ -61,9 +61,9 @@ export const taskLimits = Object.freeze({ maxInputBytes: 100000, maxTotalInputBy
 
 export function resultText(task) {
   const result = task.result;
-  const boundedSummary = result.summary.length > 3000 ? `${result.summary.slice(0, 3000)}\n（完整摘要见主窗任务记录）` : result.summary;
-  return [`资料整理 ${task.id}`, `状态：${task.state}`, boundedSummary,
+  const boundedSummary = result.summary.length > 3000 ? `${result.summary.slice(0, 3000)}\n（完整摘要见桌面端任务记录）` : result.summary;
+  return [`资料整理 ${task.id}`, '任务状态已更新', boundedSummary,
     `来源：${result.evidence.map(ref => task.inputs.find(input => input.id === ref)?.name ?? ref).join('、') || '无已核对引用'}`,
-    ...(result.unmet.length ? [`未满足：${result.unmet.join('；')}`] : []),
-    '完整记录保留在鲸鱼娘任务状态中。'].join('\n\n');
+    ...(result.unmet.length ? [`未满足条件：${result.unmet.join('；')}`] : []),
+    '完整记录保留在鲸鱼娘任务面板中。'].join('\n\n');
 }

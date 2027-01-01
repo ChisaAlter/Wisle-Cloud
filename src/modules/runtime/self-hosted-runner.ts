@@ -1,9 +1,11 @@
 import { spawn, type ChildProcess } from 'node:child_process';
-import { existsSync, mkdirSync } from 'node:fs';
-import { createServer as createNetServer, Socket as NetSocket } from 'node:net';
+import { once } from 'node:events';
+import { existsSync, mkdirSync, realpathSync } from 'node:fs';
+import { createServer as createNetServer } from 'node:net';
+import { probeRuntimeHealth } from './capabilities.js';
 import { dirname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import type { WisleCloudConfig } from '../../config.js';
+import { DEFAULT_SANDBOX_HEALTH_TIMEOUT_MS, type WisleCloudConfig } from '../../config.js';
 import { AppError } from '../../shared/errors.js';
 
 const SAFE_SPACE_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
@@ -56,6 +58,7 @@ export interface SelfHostedRunnerLaunchSpec {
 
 export interface RunnerProcessHandle {
   pid?: number;
+  cwd?: string;
   port: number;
   upstreamBaseUrl: string;
   onExit(listener: (code: number | null, signal: NodeJS.Signals | null) => void): void;
@@ -274,7 +277,8 @@ function findOrCreateRunnerSession(payload) {
     asOfSeq: 1,
     blank: false,
     workspaceId: typeof input.workspaceId === 'string' ? input.workspaceId : undefined,
-    cwd: typeof input.cwd === 'string' ? input.cwd : undefined,
+    cwd: typeof input.cwd === 'string' && input.cwd ? input.cwd
+      : workspaces.find((w) => w.workspaceId === input.workspaceId)?.path || dshHome,
     agentPreset: typeof input.agentPreset === 'string' ? input.agentPreset : undefined,
   };
   sessions.push(record);
@@ -329,6 +333,7 @@ function materializeRunnerSession(payload) {
       time: typeof e.time === 'number' && Number.isFinite(e.time) ? e.time : createdAt,
       data: e.data ?? {},
       ...(e.surfaceOp !== undefined ? { surfaceOp: e.surfaceOp } : {}),
+      ...(e.sourceEventSeqs !== undefined ? { sourceEventSeqs: e.sourceEventSeqs } : {}),
       ...(e.ignorable !== undefined ? { ignorable: Boolean(e.ignorable) } : {}),
     }))
     .sort((a, b) => a.seq - b.seq);
@@ -424,6 +429,9 @@ function buildControlProjections() {
 }
 
 function dispatchHarnessRpc(method, payload) {
+  if (method === 'models/catalog' && process.env.WISLE_RUNNER_CATALOG) {
+    return { handled: true, value: JSON.parse(process.env.WISLE_RUNNER_CATALOG) };
+  }
   const input = payload && typeof payload === 'object' ? payload : {};
   if (method === 'session/list') {
     return {
@@ -572,6 +580,11 @@ function decodeWsFrames(buffer, onFrame) {
 
 const server = http.createServer((req, res) => {
   const url = new URL(req.url || '/', 'http://127.0.0.1');
+  if (req.method === 'GET' && url.pathname === '/api/models/catalog' && process.env.WISLE_RUNNER_CATALOG) {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(process.env.WISLE_RUNNER_CATALOG);
+    return;
+  }
   if (url.pathname === '/healthz') {
     res.writeHead(200, { 'content-type': 'application/json' });
     res.end(JSON.stringify({
@@ -863,11 +876,13 @@ process.on('SIGINT', shutdown);
 server.listen(port, '127.0.0.1');
 `;
 
-async function waitForPortReady(
+async function waitForRunnerReady(
   port: number,
+  spaceId: string,
   child: ChildProcess,
   getStderr: () => string,
-  timeoutMs = 5000,
+  timeoutMs: number,
+  intervalMs: number,
 ): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   let exited = false;
@@ -886,27 +901,10 @@ async function waitForPortReady(
           `Space runner exited prematurely (code=${exitCode}): ${getStderr() || 'no stderr'}`,
         );
       }
-      const connected = await new Promise<boolean>((resolveConn) => {
-        const sock = new NetSocket();
-        sock.setTimeout(150);
-        sock.once('connect', () => {
-          sock.destroy();
-          resolveConn(true);
-        });
-        sock.once('timeout', () => {
-          sock.destroy();
-          resolveConn(false);
-        });
-        sock.once('error', () => {
-          sock.destroy();
-          resolveConn(false);
-        });
-        sock.connect(port, '127.0.0.1');
-      });
-      if (connected) {
-        return;
-      }
-      await new Promise((r) => setTimeout(r, 15));
+      const remaining = Math.max(1, deadline - Date.now());
+      const signal = AbortSignal.timeout(Math.min(1000, remaining));
+      if (await probeRuntimeHealth(`http://127.0.0.1:${port}`, fetch, signal, spaceId) && !exited) return;
+      await new Promise((r) => setTimeout(r, Math.min(intervalMs, Math.max(0, deadline - Date.now()))));
     }
     throw new Error(`Timed out waiting for Space runner on 127.0.0.1:${port}`);
   } finally {
@@ -914,10 +912,11 @@ async function waitForPortReady(
   }
 }
 
-export function createDefaultRunnerSpawnFactory(): RunnerSpawnFactory {
+export function createDefaultRunnerSpawnFactory(startupTimeoutMs = DEFAULT_SANDBOX_HEALTH_TIMEOUT_MS, intervalMs = 100): RunnerSpawnFactory {
   return async (spec) => {
     mkdirSync(spec.dshHomeDir, { recursive: true });
     mkdirSync(spec.cwd, { recursive: true });
+    const cwd = realpathSync.native(spec.cwd);
 
     const port = spec.port > 0 ? spec.port : await allocateLoopbackPort();
     const env: Record<string, string> = {
@@ -936,12 +935,16 @@ export function createDefaultRunnerSpawnFactory(): RunnerSpawnFactory {
       : ['--input-type=module', '-e', BUILT_IN_RUNNER_SCRIPT];
 
     const child = spawn(command, args, {
-      cwd: spec.cwd,
+      cwd,
       env,
-      stdio: ['ignore', 'pipe', 'pipe'],
+      // The runtime can write continuously. An unread stdout pipe blocks it.
+      stdio: ['ignore', 'ignore', 'pipe'],
       windowsHide: true,
     });
 
+    // A missing executable emits error without exit. Never wait for an exit
+    // from a child that the OS could not start.
+    await once(child, 'spawn');
     let stderrBuf = '';
     child.stderr?.on('data', (chunk: Buffer) => {
       if (stderrBuf.length < 8192) {
@@ -966,7 +969,7 @@ export function createDefaultRunnerSpawnFactory(): RunnerSpawnFactory {
     });
 
     try {
-      await waitForPortReady(port, child, () => stderrBuf);
+      await waitForRunnerReady(port, spec.spaceId, child, () => stderrBuf, startupTimeoutMs, intervalMs);
     } catch (err) {
       if (!exited) {
         try {
@@ -981,6 +984,7 @@ export function createDefaultRunnerSpawnFactory(): RunnerSpawnFactory {
 
     return {
       pid: child.pid,
+      cwd,
       port,
       upstreamBaseUrl: `http://127.0.0.1:${port}`,
       onExit(listener) {

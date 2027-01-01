@@ -7,18 +7,10 @@
  */
 import path from 'node:path';
 import { mapBotPermissionModeToHarnessPreset } from '../../src/shared/index.js';
-import { BOT_PRESET_ID, BOT_WORKER_PRESET_ID } from '../preset.js';
+import { BOT_PRESET_ID } from '../preset.js';
+import { getOrCreateBotAgentLifecycleGate } from './agent-lifecycle-gate.js';
 import { botsRootDir } from './fs-home.js';
-
-/** @param {any} ctx @param {string} key */
-function getCtxService(ctx, key) {
-  if (!ctx) return null;
-  if (typeof ctx.get === 'function') {
-    const val = ctx.get(key);
-    if (val !== undefined && val !== null) return val;
-  }
-  return ctx[key] ?? null;
-}
+import { readCordisService } from './cordis-service.js';
 
 /** @param {any} service */
 function availablePresetNames(service) {
@@ -60,7 +52,7 @@ function mapHarnessPresetToBotMode(preset) {
  * @returns {string | null}
  */
 export function resolveHarnessPermissionPreset(mode, ctx = null, { fallbackDefault = false } = {}) {
-  const service = getCtxService(ctx, 'permissionPresets');
+  const service = readCordisService(ctx, 'permissionPresets');
   const mapped = mapBotPermissionModeToHarnessPreset(mode, availablePresetNames(service));
   if (mapped) return mapped;
   if (!fallbackDefault) return null;
@@ -76,7 +68,7 @@ export function resolveHarnessPermissionPreset(mode, ctx = null, { fallbackDefau
  * @returns {{ mode: string, isDefault: boolean, harnessPreset: string, sourceLabel: string }}
  */
 export function resolveEffectiveBotPermission(bot, ctx = null) {
-  const service = getCtxService(ctx, 'permissionPresets');
+  const service = readCordisService(ctx, 'permissionPresets');
   const rawDefault = service && typeof service.defaultPreset === 'string'
     ? service.defaultPreset.trim()
     : (service && typeof service.default === 'string' ? service.default.trim() : '');
@@ -105,12 +97,12 @@ export function resolveEffectiveBotPermission(bot, ctx = null) {
 function resolveLiveSession(ctx, sessionId, explicitSession = null) {
   if (explicitSession) return explicitSession;
   if (!sessionId) return null;
-  const sessions = getCtxService(ctx, 'sessions');
+  const sessions = readCordisService(ctx, 'sessions');
   if (sessions && typeof sessions.get === 'function') {
     const found = sessions.get(sessionId);
     if (found) return found;
   }
-  const agents = getCtxService(ctx, 'agents');
+  const agents = readCordisService(ctx, 'agents');
   if (agents && typeof agents.get === 'function') {
     const agent = agents.get(sessionId);
     return agent ? (agent.session ?? null) : null;
@@ -132,7 +124,7 @@ function applyViaLiveSession(ctx, service, liveSession, sessionId, preset) {
 
 /** @param {any} ctx @param {any} service @param {any} liveSession @param {string} sessionId @param {string} preset */
 function applyViaSetPreset(ctx, service, liveSession, sessionId, preset) {
-  const sessions = getCtxService(ctx, 'sessions');
+  const sessions = readCordisService(ctx, 'sessions');
   if (sessions && typeof sessions.get === 'function' && !liveSession) {
     return { applied: false, preset, deferred: true };
   }
@@ -157,10 +149,13 @@ function applyViaSetPreset(ctx, service, liveSession, sessionId, preset) {
  * }} params
  */
 export function applySessionPermissionPreset({ ctx, sessionId, mode, session = null, fallbackDefault = false }) {
-  const service = getCtxService(ctx, 'permissionPresets');
+  const service = readCordisService(ctx, 'permissionPresets');
   const preset = resolveHarnessPermissionPreset(mode, ctx, { fallbackDefault });
   if (!preset || !service) return { applied: false, preset };
   const liveSession = resolveLiveSession(ctx, sessionId, session);
+  if (liveSession?.header?.origin === 'subagent') {
+    return { applied: false, preset, skipped: 'subagent' };
+  }
   if (liveSession && typeof service.set === 'function') {
     return applyViaLiveSession(ctx, service, liveSession, sessionId, preset);
   }
@@ -211,15 +206,6 @@ function resolveBotModeForSession(botsStore, sid, header, dshHome) {
   };
 }
 
-/** @param {any} payload */
-function extractAgentInfo(payload) {
-  const agent = payload && payload.agent ? payload.agent : payload;
-  const session = agent ? (agent.session ?? null) : null;
-  const sid = String((agent && agent.id) || (session && session.id) || '').trim();
-  const header = session ? (session.header ?? null) : null;
-  return { session, sid, header };
-}
-
 /**
  * Keep lazily restored or newly activated Bot agents synchronized with the Bot's
  * current `permissionMode` (restoring Harness `defaultPreset` when `permissionMode`
@@ -230,17 +216,19 @@ function extractAgentInfo(payload) {
  */
 export function installAgentPermissionSync({ ctx, botsStore = null, dshHome = '', getRuntime = null }) {
   if (typeof ctx?.on !== 'function') return () => {};
-  const off = ctx.on('agent/created', (/** @type {any} */ payload) => {
-    const { session, sid, header } = extractAgentInfo(payload);
-    if (!sid) return;
-    const isBotPreset = header?.agentPreset === BOT_PRESET_ID || header?.agentPreset === BOT_WORKER_PRESET_ID;
+  const gate = getOrCreateBotAgentLifecycleGate(ctx);
+  if (!gate) return () => {};
+  if (botsStore) gate.bindBotsStore(botsStore);
+  const off = gate.registerHandler('permission-sync', ({ session, sid, header, isBotPreset }) => {
+    if (!sid || header?.origin === 'subagent') return;
     const runtime = typeof getRuntime === 'function' ? getRuntime({ forceForBotPreset: isBotPreset }) : null;
     const store = runtime?.botsStore ?? botsStore;
     if (!store) return;
+    gate.bindBotsStore(store, runtime?.eventBus ?? null);
     const resolved = resolveBotModeForSession(store, sid, header, runtime?.dshHome ?? dshHome);
     if (!resolved) return;
     applySessionPermissionPreset({ ctx, sessionId: sid, mode: resolved.mode, session, fallbackDefault: true });
-  }, { global: true });
+  });
   return () => {
     try { off?.(); } catch { /* Best-effort agent permission sync teardown. */ }
   };
@@ -254,7 +242,7 @@ export async function syncHomeChatPresentation({ controller, sessionId, owner, t
   if (!sessionId || !title || typeof controller?.setPresentation !== 'function') return false;
   try {
     await controller.setPresentation(
-      { sessionId, presentation: { owner, title } },
+      { sessionId, presentation: { owner, title, rightbar: 'none' } },
       signal ?? new AbortController().signal,
     );
     return true;

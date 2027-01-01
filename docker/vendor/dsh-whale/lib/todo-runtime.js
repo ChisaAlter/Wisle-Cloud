@@ -86,7 +86,7 @@ export function validateCardDependsOn(cardsTable, id, deps) {
   const stack = [...unique];
   while (stack.length) {
     const cur = stack.pop();
-    if (cur === id) throw new Error('前置依赖不能形成循环。');
+    if (cur === id) throw new Error('前置依赖不能循环引用。');
     if (visited.has(cur)) continue;
     visited.add(cur);
     const row = cardsTable.get(cur);
@@ -141,7 +141,7 @@ function evaluateReadonlyOutcome(execution, inputs, terminal) {
     return {
       nextState,
       summary: '',
-      errorMsg: nextState === 'failed' ? '只读资料整理未生成有效报告。' : '',
+      errorMsg: nextState === 'failed' ? '资料整理未生成有效报告，请重试。' : '',
       evidence: [],
     };
   }
@@ -158,7 +158,7 @@ function evaluateReadonlyOutcome(execution, inputs, terminal) {
   return {
     nextState: 'failed',
     summary,
-    errorMsg: unmet.join('；').slice(0, 6000) || '资料报告缺少充分证据。',
+    errorMsg: unmet.join('；').slice(0, 6000) || '资料报告缺少充分证据，请补充资料后重试。',
     evidence,
   };
 }
@@ -234,7 +234,7 @@ export async function launchReadonlyBriefTask(service, admitted, controller, sig
         ...current,
         state: 'running',
         sessionId,
-        phase: '正在受限只读分析资料…',
+        phase: '正在分析资料（只读）…',
         runs: patchRun(current, current.activeRunId, { sessionId, state: 'running' }),
       });
     });
@@ -243,7 +243,7 @@ export async function launchReadonlyBriefTask(service, admitted, controller, sig
     const assertCurrent = () => {
       const current = service.cards.get(admitted.id);
       if (service.closed || signal.aborted || !current || current.generation !== generation || !isBusyCard(current) || current.state === 'stopping') {
-        throw new Error('任务不再获准执行。');
+        throw new Error('任务状态已变化，无法继续执行，请刷新查看。');
       }
     };
 
@@ -314,7 +314,7 @@ async function handleNonStoppingLiveEvent(service, current, event) {
   if (event.type === 'tool/call') {
     if (current.state === 'waiting_approval' || current.state === 'waiting_input') return;
     const name = String((event.data && event.data.name) || '').trim();
-    if (name) await service.put({ ...current, phase: `调用工具 ${name}` });
+    if (name) await service.put({ ...current, phase: `正在使用工具 ${name}` });
     return;
   }
   if (event.type === 'approval/asked' || event.type === 'approval/decided') {
@@ -368,12 +368,12 @@ function resolveRecoveredTurnOutcome(scopedEvents, baseSeq) {
   if (!validTurn) return null;
   const kind = end.data?.reason?.kind;
   const state = kind === 'completed' ? 'review' : kind === 'aborted' ? 'cancelled' : 'failed';
-  return { state, error: state === 'failed' ? '执行未完成，请查看关联对话。' : '' };
+  return { state, error: state === 'failed' ? '执行未完成，请查看关联会话。' : '' };
 }
 
 function inspectRecoveredEvents(card, events, wasStopping) {
   let state = wasStopping ? 'cancelled' : 'interrupted';
-  let error = wasStopping ? '' : '应用曾中断；检查关联对话后重新打开任务，不会自动重发。';
+  let error = wasStopping ? '' : '应用曾中断。请检查关联会话后重新打开，不会自动重发。';
   const activeRun = Array.isArray(card.runs) ? card.runs.find((r) => r.runId === card.activeRunId) : null;
   const baseSeq = Number(activeRun?.baseSeq) || 0;
   const scopedEvents = baseSeq > 0 ? events.filter((ev) => Number(ev?.seq ?? 0) >= baseSeq) : events;
@@ -394,7 +394,7 @@ export async function recoverManagedCard(service, card) {
   let recovered = {
     state: wasStopping ? 'cancelled' : 'interrupted',
     summary: card.summary,
-    error: wasStopping ? '' : '应用曾中断；检查关联对话后重新打开任务，不会自动重发。',
+    error: wasStopping ? '' : '应用曾中断。请检查关联会话后重新打开，不会自动重发。',
     deliverables: card.deliverables ?? [],
   };
   const querySvc = card.sessionId ? service.ctx.get?.('sessionQuery') : null;
@@ -404,7 +404,7 @@ export async function recoverManagedCard(service, card) {
       observation = await querySvc.observeSession(card.sessionId);
       recovered = inspectRecoveredEvents(card, observation.events, wasStopping);
     } catch (/** @type {any} */ failure) {
-      if (!wasStopping) recovered.error = `恢复读取失败：${failure.message}`.slice(0, 6000);
+      if (!wasStopping) recovered.error = '恢复任务失败，请重试。';
     } finally {
       observation?.[Symbol.dispose]?.();
     }
@@ -482,7 +482,7 @@ async function markCardCancelled(service, id) {
 
 export async function stopManagedCard(service, id) {
   const card = await service.serial(async () => {
-    if (service.closed) throw new Error('任务服务已停止。');
+    if (service.closed) throw new Error('后台任务已停止，请重新打开应用。');
     const value = service.get(id);
     if (!isBusyCard(value)) {
       return service.put({ ...value, state: 'cancelled', phase: '', pendingInput: [], error: '' });
@@ -521,8 +521,8 @@ export async function stopManagedCard(service, id) {
         await service.put({
           ...current,
           state: 'stopping',
-          phase: '停止未确认',
-          error: `停止未确认，请重试或检查关联对话：${error.message}`.slice(0, 6000),
+          phase: '停止尚未确认',
+          error: '停止未确认，请重试或检查会话。',
         });
       }
     });
@@ -532,7 +532,7 @@ export async function stopManagedCard(service, id) {
 
 export async function closeWhaleTodosService(service) {
   service.closed = true;
-  service.closeController.abort(new Error('任务服务已停止。'));
+  service.closeController.abort(new Error('后台任务已停止，请重新打开应用。'));
   for (const id of [...service.delegationDisposers.keys()]) service.disposeDelegation(id);
   for (const ro of service.readonlyWorkers.values()) {
     try { ro.worker.cancel(); } catch { /* Best-effort cancel. */ }
@@ -557,11 +557,11 @@ export async function closeWhaleTodosService(service) {
         state: cancelled ? 'cancelled' : 'interrupted',
         phase: '',
         pendingInput: [],
-        error: cancelled ? '' : '应用已停止，检查关联对话后可重新打开任务。',
+        error: cancelled ? '' : '应用已停止，检查关联会话后可重新打开任务。',
       });
     }));
     const failures = results.filter((result) => result.status === 'rejected').map((result) => result.reason);
-    if (failures.length) throw new AggregateError(failures, '任务停止未全部确认');
+    if (failures.length) throw new AggregateError(failures, '部分任务尚未确认停止');
   } finally {
     for (const handle of service.directHandles.values()) {
       try { await handle?.dispose?.(); } catch { /* Ignore dispose errors on shutdown. */ }

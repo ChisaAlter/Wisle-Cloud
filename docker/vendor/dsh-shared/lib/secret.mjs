@@ -22,7 +22,7 @@ const candidates = [
 const target = candidates.find((candidate) => existsSync(candidate));
 if (!target) {
   throw new Error(
-    `dsh-shared: 无法定位 src/shared/secret.js，已检查：\n  ${candidates.join('\n  ')}`,
+    '组件文件缺失，请重新安装 Wisle。',
   );
 }
 const secret = createRequire(import.meta.url)(target);

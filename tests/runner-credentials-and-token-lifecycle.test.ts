@@ -1486,7 +1486,13 @@ describe('Runner Credential Auth, Team Space Credentials & Space-Owned Token Lif
           authentication: { register: () => () => {} },
           fetch: { register: () => () => {} },
         },
-        get: (key: string) => (key === 'credentials' ? credsService : {}),
+        get(key: string) {
+          if (key === 'credentials') return credsService;
+          if (key === 'appReady') return {
+            onReady(listener: () => void) { listener(); return () => {}; },
+          };
+          return undefined;
+        },
         inject: (_deps: string[], fn: (c: any) => void) => fn({ credentials: credsService }),
         effect: () => {},
       };

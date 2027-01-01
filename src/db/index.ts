@@ -53,6 +53,22 @@ export {
 } from './pg-migrations.js';
 
 const SQLITE_BOOTSTRAP_SQL = `
+CREATE TABLE IF NOT EXISTS model_sharing (
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  space_id TEXT NOT NULL REFERENCES spaces(id) ON DELETE CASCADE,
+  enabled INTEGER NOT NULL,
+  PRIMARY KEY(user_id, space_id)
+);
+CREATE TABLE IF NOT EXISTS space_models (
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  space_id TEXT NOT NULL REFERENCES spaces(id) ON DELETE CASCADE,
+  id TEXT NOT NULL,
+  version INTEGER NOT NULL,
+  metadata TEXT,
+  credential TEXT,
+  PRIMARY KEY(user_id, space_id, id),
+  UNIQUE(user_id, space_id, version)
+);
 CREATE TABLE IF NOT EXISTS users (
   id TEXT PRIMARY KEY NOT NULL,
   username TEXT NOT NULL,
@@ -62,6 +78,7 @@ CREATE TABLE IF NOT EXISTS users (
   password_hash TEXT,
   auth_provider TEXT NOT NULL,
   external_subject TEXT,
+  tenant_id TEXT,
   auth_epoch INTEGER NOT NULL DEFAULT 1,
   created_at_ms INTEGER NOT NULL,
   updated_at_ms INTEGER NOT NULL
@@ -75,6 +92,7 @@ CREATE TABLE IF NOT EXISTS spaces (
   name TEXT NOT NULL,
   kind TEXT NOT NULL,
   owner_user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  tenant_id TEXT,
   max_members INTEGER NOT NULL DEFAULT 10,
   block_server_fallback INTEGER NOT NULL DEFAULT 0,
   sandbox_machine_size TEXT,
@@ -180,6 +198,8 @@ CREATE TABLE IF NOT EXISTS devices (
   client_version TEXT NOT NULL,
   protocol_version TEXT NOT NULL,
   secret_hash TEXT NOT NULL,
+  ed25519_public_key TEXT,
+  key_fingerprint TEXT,
   capabilities_json TEXT NOT NULL,
   trust_mode TEXT NOT NULL DEFAULT 'enforce',
   seal_intact INTEGER NOT NULL DEFAULT 1,
@@ -242,6 +262,7 @@ CREATE TABLE IF NOT EXISTS space_sessions (
   lease_epoch INTEGER NOT NULL DEFAULT 1,
   current_root_digest TEXT,
   target_cwd TEXT,
+  is_scratch INTEGER NOT NULL DEFAULT 0,
   created_at_ms INTEGER NOT NULL,
   updated_at_ms INTEGER NOT NULL
 );
@@ -253,6 +274,7 @@ CREATE TABLE IF NOT EXISTS space_session_events (
   type TEXT NOT NULL,
   data_json TEXT NOT NULL,
   surface_op_json TEXT,
+  source_event_seqs_json TEXT,
   ignorable INTEGER NOT NULL DEFAULT 0,
   created_at_ms INTEGER NOT NULL
 );
@@ -687,6 +709,10 @@ CREATE TABLE IF NOT EXISTS execution_switches (
   watermarks_json TEXT,
   state TEXT NOT NULL,
   verified_receipt_json TEXT,
+  activation_status TEXT,
+  bot_state_status TEXT,
+  activated_at_ms INTEGER,
+  server_epoch INTEGER,
   error_code TEXT,
   error_message TEXT,
   created_at_ms INTEGER NOT NULL,
@@ -694,6 +720,13 @@ CREATE TABLE IF NOT EXISTS execution_switches (
 );
 CREATE INDEX IF NOT EXISTS execution_switches_space_resource_idx ON execution_switches(space_id, resource_kind, resource_id);
 CREATE INDEX IF NOT EXISTS execution_switches_space_state_idx ON execution_switches(space_id, state, updated_at_ms);
+
+CREATE TABLE IF NOT EXISTS session_transfer_fences (
+  space_id TEXT NOT NULL REFERENCES spaces(id) ON DELETE CASCADE,
+  session_id TEXT NOT NULL,
+  operation_id TEXT NOT NULL UNIQUE REFERENCES execution_switches(operation_id) ON DELETE CASCADE,
+  PRIMARY KEY (space_id, session_id)
+);
 
 CREATE TABLE IF NOT EXISTS bot_placements (
   space_id TEXT NOT NULL REFERENCES spaces(id) ON DELETE CASCADE,
@@ -974,17 +1007,177 @@ CREATE TABLE IF NOT EXISTS space_invitations (
 CREATE UNIQUE INDEX IF NOT EXISTS space_invitations_code_hash_uq ON space_invitations(code_hash);
 CREATE INDEX IF NOT EXISTS space_invitations_space_created_idx ON space_invitations(space_id, created_at_ms);
 
+CREATE TABLE IF NOT EXISTS space_session_catalog (
+  space_id TEXT NOT NULL REFERENCES spaces(id) ON DELETE CASCADE,
+  session_id TEXT NOT NULL,
+  title TEXT NOT NULL,
+  workspace_id TEXT,
+  cwd TEXT,
+  blank INTEGER NOT NULL,
+  is_scratch INTEGER NOT NULL,
+  updated_at_ms INTEGER NOT NULL,
+  PRIMARY KEY (space_id, session_id)
+);
+
+CREATE TABLE IF NOT EXISTS space_sidebar_state (
+  space_id TEXT PRIMARY KEY REFERENCES spaces(id) ON DELETE CASCADE,
+  pinned_ids_json TEXT NOT NULL DEFAULT '[]',
+  archived_ids_json TEXT NOT NULL DEFAULT '[]',
+  scratch_cwd TEXT
+);
+
 CREATE TABLE IF NOT EXISTS space_workspaces (
   space_id TEXT NOT NULL REFERENCES spaces(id) ON DELETE CASCADE,
   workspace_id TEXT NOT NULL,
   title TEXT NOT NULL,
   path TEXT NOT NULL,
   git_remote_key TEXT,
+  session_ids_json TEXT NOT NULL DEFAULT '[]',
   created_at_ms INTEGER NOT NULL,
   updated_at_ms INTEGER NOT NULL,
   PRIMARY KEY (space_id, workspace_id)
 );
 CREATE INDEX IF NOT EXISTS space_workspaces_space_updated_idx ON space_workspaces(space_id, updated_at_ms);
+
+CREATE TABLE IF NOT EXISTS data_plane_token_jtis (
+  jti TEXT PRIMARY KEY NOT NULL,
+  tenant_id TEXT NOT NULL,
+  space_id TEXT NOT NULL REFERENCES spaces(id) ON DELETE CASCADE,
+  actor_user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  audience TEXT NOT NULL,
+  endpoint TEXT NOT NULL,
+  single_use INTEGER NOT NULL DEFAULT 0,
+  operation_id TEXT,
+  issued_at_ms INTEGER NOT NULL,
+  expires_at_ms INTEGER NOT NULL,
+  consumed_at_ms INTEGER,
+  revoked_at_ms INTEGER
+);
+CREATE INDEX IF NOT EXISTS data_plane_token_jtis_expires_idx ON data_plane_token_jtis(expires_at_ms);
+CREATE INDEX IF NOT EXISTS data_plane_token_jtis_space_idx ON data_plane_token_jtis(space_id, tenant_id);
+
+CREATE TABLE IF NOT EXISTS device_auth_challenges (
+  challenge_id TEXT PRIMARY KEY NOT NULL,
+  device_id TEXT NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
+  nonce TEXT NOT NULL,
+  expires_at_ms INTEGER NOT NULL,
+  consumed_at_ms INTEGER,
+  created_at_ms INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS device_auth_challenges_device_idx ON device_auth_challenges(device_id, expires_at_ms);
+
+CREATE TABLE IF NOT EXISTS credit_accounts (
+  id TEXT PRIMARY KEY NOT NULL,
+  tenant_id TEXT NOT NULL,
+  account_kind TEXT NOT NULL,
+  cycle_id TEXT,
+  cycle_reset_at_ms INTEGER,
+  balance_milli_credits INTEGER NOT NULL DEFAULT 0
+    CHECK (account_kind NOT IN ('cycle_grant', 'prepaid_wallet', 'escrow_hold') OR balance_milli_credits >= 0),
+  version INTEGER NOT NULL DEFAULT 1,
+  created_at_ms INTEGER NOT NULL,
+  updated_at_ms INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS credit_accounts_tenant_kind_idx ON credit_accounts(tenant_id, account_kind);
+
+CREATE TABLE IF NOT EXISTS credit_journal_entries (
+  id TEXT PRIMARY KEY NOT NULL,
+  tenant_id TEXT NOT NULL,
+  space_id TEXT,
+  entry_kind TEXT NOT NULL,
+  hold_id TEXT,
+  idempotency_key TEXT,
+  description TEXT NOT NULL DEFAULT '',
+  metadata_json TEXT NOT NULL DEFAULT '{}',
+  created_at_ms INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS credit_journal_entries_tenant_created_idx ON credit_journal_entries(tenant_id, created_at_ms);
+CREATE INDEX IF NOT EXISTS credit_journal_entries_hold_idx ON credit_journal_entries(hold_id);
+CREATE TRIGGER IF NOT EXISTS credit_journal_entries_no_update
+BEFORE UPDATE ON credit_journal_entries
+BEGIN
+  SELECT RAISE(ABORT, 'credit_journal_entries is append-only');
+END;
+CREATE TRIGGER IF NOT EXISTS credit_journal_entries_no_delete
+BEFORE DELETE ON credit_journal_entries
+BEGIN
+  SELECT RAISE(ABORT, 'credit_journal_entries is append-only');
+END;
+
+CREATE TABLE IF NOT EXISTS credit_postings (
+  id TEXT PRIMARY KEY NOT NULL,
+  journal_entry_id TEXT NOT NULL REFERENCES credit_journal_entries(id) ON DELETE RESTRICT,
+  account_id TEXT NOT NULL REFERENCES credit_accounts(id) ON DELETE RESTRICT,
+  tenant_id TEXT NOT NULL,
+  amount_signed INTEGER NOT NULL CHECK (amount_signed != 0),
+  balance_after INTEGER NOT NULL,
+  created_at_ms INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS credit_postings_entry_idx ON credit_postings(journal_entry_id);
+CREATE INDEX IF NOT EXISTS credit_postings_account_created_idx ON credit_postings(account_id, created_at_ms);
+CREATE INDEX IF NOT EXISTS credit_postings_tenant_created_idx ON credit_postings(tenant_id, created_at_ms);
+CREATE TRIGGER IF NOT EXISTS credit_postings_no_update
+BEFORE UPDATE ON credit_postings
+BEGIN
+  SELECT RAISE(ABORT, 'credit_postings is append-only');
+END;
+CREATE TRIGGER IF NOT EXISTS credit_postings_no_delete
+BEFORE DELETE ON credit_postings
+BEGIN
+  SELECT RAISE(ABORT, 'credit_postings is append-only');
+END;
+
+CREATE TABLE IF NOT EXISTS credit_holds (
+  id TEXT PRIMARY KEY NOT NULL,
+  tenant_id TEXT NOT NULL,
+  actor_user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  space_id TEXT,
+  operation_id TEXT,
+  cycle_id TEXT NOT NULL,
+  cycle_reset_at_ms INTEGER NOT NULL,
+  amount_milli_credits INTEGER NOT NULL CHECK (amount_milli_credits > 0),
+  settled_milli_credits INTEGER NOT NULL DEFAULT 0,
+  refunded_milli_credits INTEGER NOT NULL DEFAULT 0,
+  overrun_milli_credits INTEGER NOT NULL DEFAULT 0,
+  hold_sources_json TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'HELD',
+  version INTEGER NOT NULL DEFAULT 1,
+  refund_receipt_id TEXT,
+  reason TEXT,
+  expires_at_ms INTEGER NOT NULL,
+  created_at_ms INTEGER NOT NULL,
+  updated_at_ms INTEGER NOT NULL,
+  finalized_at_ms INTEGER
+);
+CREATE INDEX IF NOT EXISTS credit_holds_tenant_status_idx ON credit_holds(tenant_id, status, created_at_ms);
+CREATE INDEX IF NOT EXISTS credit_holds_expiry_idx ON credit_holds(status, expires_at_ms);
+
+CREATE TABLE IF NOT EXISTS credit_idempotency_keys (
+  scope TEXT NOT NULL,
+  tenant_id TEXT NOT NULL,
+  idempotency_key TEXT NOT NULL,
+  request_hash TEXT NOT NULL,
+  status_code INTEGER NOT NULL,
+  response_json TEXT NOT NULL,
+  created_at_ms INTEGER NOT NULL,
+  PRIMARY KEY (scope, tenant_id, idempotency_key)
+);
+
+CREATE TABLE IF NOT EXISTS credit_redemption_codes (
+  id TEXT PRIMARY KEY NOT NULL,
+  code_hash TEXT NOT NULL,
+  code_hint TEXT NOT NULL,
+  amount_milli_credits INTEGER NOT NULL CHECK (amount_milli_credits > 0),
+  bucket_kind TEXT NOT NULL DEFAULT 'prepaid_wallet',
+  plan_id TEXT,
+  redeemed_by_tenant_id TEXT,
+  redeemed_by_user_id TEXT,
+  redeemed_at_ms INTEGER,
+  expires_at_ms INTEGER,
+  disabled INTEGER NOT NULL DEFAULT 0,
+  created_at_ms INTEGER NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS credit_redemption_codes_hash_uq ON credit_redemption_codes(code_hash);
 `;
 
 function ensureSqliteColumns(rawSqlite: Database.Database): void {
@@ -994,6 +1187,9 @@ function ensureSqliteColumns(rawSqlite: Database.Database): void {
   }
   if (!userColumns.some((col) => col.name === 'auth_epoch')) {
     rawSqlite.exec('ALTER TABLE users ADD COLUMN auth_epoch INTEGER NOT NULL DEFAULT 1');
+  }
+  if (!userColumns.some((col) => col.name === 'tenant_id')) {
+    rawSqlite.exec('ALTER TABLE users ADD COLUMN tenant_id TEXT');
   }
   const deviceColumns = rawSqlite
     .prepare('PRAGMA table_info(devices)')
@@ -1008,6 +1204,8 @@ function ensureSqliteColumns(rawSqlite: Database.Database): void {
       ],
       ['hostname', 'TEXT'],
       ['alias', 'TEXT'],
+      ['ed25519_public_key', 'TEXT'],
+      ['key_fingerprint', 'TEXT'],
     ];
     for (const [colName, colDef] of missingDeviceCols) {
       if (!deviceColumns.some((col) => col.name === colName)) {
@@ -1038,6 +1236,9 @@ function ensureSqliteColumns(rawSqlite: Database.Database): void {
   const spaceColumns = rawSqlite.prepare('PRAGMA table_info(spaces)').all() as Array<{ name?: string }>;
   if (!spaceColumns.some((col) => col.name === 'sandbox_machine_size')) {
     rawSqlite.exec('ALTER TABLE spaces ADD COLUMN sandbox_machine_size TEXT');
+  }
+  if (!spaceColumns.some((col) => col.name === 'tenant_id')) {
+    rawSqlite.exec('ALTER TABLE spaces ADD COLUMN tenant_id TEXT');
   }
   const subColumns = rawSqlite
     .prepare('PRAGMA table_info(subscriptions)')
@@ -1087,6 +1288,18 @@ function ensureSqliteColumns(rawSqlite: Database.Database): void {
       rawSqlite.exec(`ALTER TABLE ${tableName} ADD COLUMN auth_verified_email TEXT`);
     }
   }
+  const catalogColumns = rawSqlite.prepare('PRAGMA table_info(space_session_catalog)').all() as Array<{ name: string }>;
+  if (catalogColumns.length && !catalogColumns.some(column => column.name === 'cwd')) {
+    rawSqlite.exec('ALTER TABLE space_session_catalog ADD COLUMN cwd TEXT');
+  }
+  const workspaceColumns = rawSqlite.prepare('PRAGMA table_info(space_workspaces)').all() as Array<{ name: string }>;
+  if (workspaceColumns.length && !workspaceColumns.some(column => column.name === 'session_ids_json')) {
+    rawSqlite.exec("ALTER TABLE space_workspaces ADD COLUMN session_ids_json TEXT NOT NULL DEFAULT '[]'");
+  }
+  const eventColumns = rawSqlite.prepare('PRAGMA table_info(space_session_events)').all() as Array<{ name: string }>;
+  if (eventColumns.length && !eventColumns.some(column => column.name === 'source_event_seqs_json')) {
+    rawSqlite.exec('ALTER TABLE space_session_events ADD COLUMN source_event_seqs_json TEXT');
+  }
   const sessionColumns = rawSqlite
     .prepare('PRAGMA table_info(space_sessions)')
     .all() as Array<{ name?: string }>;
@@ -1103,6 +1316,7 @@ function ensureSqliteColumns(rawSqlite: Database.Database): void {
       ['lease_epoch', 'INTEGER NOT NULL DEFAULT 1'],
       ['current_root_digest', 'TEXT'],
       ['target_cwd', 'TEXT'],
+      ['is_scratch', 'INTEGER NOT NULL DEFAULT 0'],
     ];
     for (const [colName, colDef] of missingSessionCols) {
       if (!sessionColumns.some((col) => col.name === colName)) {
@@ -1113,8 +1327,19 @@ function ensureSqliteColumns(rawSqlite: Database.Database): void {
   const switchColumns = rawSqlite
     .prepare('PRAGMA table_info(execution_switches)')
     .all() as Array<{ name?: string }>;
-  if (switchColumns.length > 0 && !switchColumns.some((col) => col.name === 'watermarks_json')) {
-    rawSqlite.exec('ALTER TABLE execution_switches ADD COLUMN watermarks_json TEXT');
+  if (switchColumns.length > 0) {
+    const missingSwitchCols: Array<[string, string]> = [
+      ['watermarks_json', 'TEXT'],
+      ['activation_status', 'TEXT'],
+      ['bot_state_status', 'TEXT'],
+      ['activated_at_ms', 'INTEGER'],
+      ['server_epoch', 'INTEGER'],
+    ];
+    for (const [colName, colDef] of missingSwitchCols) {
+      if (!switchColumns.some((col) => col.name === colName)) {
+        rawSqlite.exec(`ALTER TABLE execution_switches ADD COLUMN ${colName} ${colDef}`);
+      }
+    }
   }
   const botPlacementColumns = rawSqlite
     .prepare('PRAGMA table_info(bot_placements)')

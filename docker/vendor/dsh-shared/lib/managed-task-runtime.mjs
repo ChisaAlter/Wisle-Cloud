@@ -87,7 +87,7 @@ export function beginDesktopAdmission(ctx, label, opts = {}) {
   const admission = ctx?.get?.('desktopTaskAdmission');
   if (!admission) {
     if (opts.requireService) {
-      throw new Error(opts.unavailableMessage || '桌面任务准入服务不可用。');
+      throw new Error(opts.unavailableMessage || '桌面任务服务不可用，请稍后重试。');
     }
     return {
       admission: null,
@@ -97,7 +97,7 @@ export function beginDesktopAdmission(ctx, label, opts = {}) {
     };
   }
   if (typeof admission.check === 'function' && !admission.check()) {
-    const err = new Error(opts.lockedMessage || '桌面任务准入已锁定。');
+    const err = new Error(opts.lockedMessage || '桌面任务已暂停，请稍后重试。');
     err.code = 'ADMISSION_LOCKED';
     throw err;
   }
@@ -218,7 +218,7 @@ export async function drainAgentAndJobs(ctx, sessionId, options = {}) {
  * conversation (after verifying direct parent lineage).
  * @param {{ ctx: any, agent: any, owner: any, label?: string, validate?: (req: any) => any }} opts
  */
-export function createDelegatedApprovalRouter({ ctx, agent, owner, label = '受管任务', validate }) {
+export function createDelegatedApprovalRouter({ ctx, agent, owner, label = '后台任务', validate }) {
   const approval = (typeof ctx?.get === 'function' ? ctx.get('approval') : null) || ctx?.approval || null;
   if (!approval || !agent || !owner || typeof approval.bindDelegatedRequester !== 'function') {
     return null;

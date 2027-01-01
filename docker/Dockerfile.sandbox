@@ -13,7 +13,7 @@ RUN groupadd --gid 10001 wisle \
 WORKDIR /opt/wisle/harness
 
 RUN printf '{"name":"wisle-sandbox-harness","version":"1.0.0","private":true}\n' > /opt/wisle/harness/package.json \
-  && npm install --omit=dev --no-audit --no-fund @deepseek-ai/dsh@0.2.3-alpha.3 \
+  && npm install --omit=dev --no-audit --no-fund @deepseek-ai/dsh@0.3.0-rc.4 \
   && npm cache clean --force
 
 COPY --chown=wisle:wisle docker/vendor/ /opt/wisle/vendor/
@@ -36,7 +36,14 @@ RUN node --input-type=module -e "\
     throw new Error('Unexpected dsh-bot preset ids'); \
   } \
   req.resolve('@deepseek-ai/dsh-tools'); \
-"
+  const { verifySandboxRuntime } = await import('./node_modules/wisle-sandbox-plugin/verify-runtime.mjs'); \
+  await verifySandboxRuntime(); \
+  const assert = (await import('node:assert/strict')).default; \
+  const { writeRpcManifest, verifyRpcManifestAgainstContract, readRpcHealthInfoSync } = await import('./node_modules/wisle-sandbox-plugin/rpc-manifest.mjs'); \
+  const { path: manifestPath, manifest } = await writeRpcManifest({ pathOrUrl: '/opt/wisle/harness/rpc-manifest.json' }); \
+  const sessionRpc = verifyRpcManifestAgainstContract(manifest); \
+  assert.deepEqual(readRpcHealthInfoSync(manifestPath).sessionRpc, sessionRpc); \
+" && chown wisle:wisle /opt/wisle/harness/rpc-manifest.json
 
 ENV HOME=/home/wisle \
     DSH_HOME=/home/wisle/.dsh \
@@ -53,5 +60,8 @@ EXPOSE 8788
 
 USER wisle
 WORKDIR /home/wisle/.dsh/workspace
+
+# Build-time boot probe of the real non-root sandbox runtime and manifest capabilities
+RUN node /opt/wisle/harness/node_modules/wisle-sandbox-plugin/image-probe.mjs --self-check
 
 ENTRYPOINT ["/usr/bin/tini", "--", "node", "/opt/wisle/sandbox-entrypoint.mjs"]

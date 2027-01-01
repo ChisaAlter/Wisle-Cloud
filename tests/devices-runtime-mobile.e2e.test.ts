@@ -276,22 +276,35 @@ describe('Wisle-Cloud Devices Tunnel, Runtime, Handoff, Confirmation & Mobile Ga
         surfaceOp: 'append',
       });
 
-      const histPromise = nextWsJson(
-        mobileWs,
-        (m) => m.type === 'dshd.host.rpc.response' && m.payload?.requestId === 'rpc_hist',
-      );
-      mobileWs.send(
-        JSON.stringify({
-          type: 'dshd.host.rpc.request',
-          requestId: 'rpc_hist',
-          method: 'session.history',
-          payload: { sessionId },
-        }),
-      );
-      const histResp = await histPromise;
-      expect(histResp.payload.ok).toBe(true);
-      const eventTypes = histResp.payload.value.events.map((e: any) => e.type);
-      expect(eventTypes).toEqual(['user/message', 'assistant/message']);
+      let historyId = 0;
+      const history = async (payload: Record<string, unknown>) => {
+        const requestId = `rpc_hist_${++historyId}`;
+        const response = nextWsJson(
+          mobileWs, (m) => m.type === 'dshd.host.rpc.response' && m.payload?.requestId === requestId,
+        );
+        mobileWs.send(JSON.stringify({ type: 'dshd.host.rpc.request', requestId, method: 'session.history', payload }));
+        return (await response).payload;
+      };
+      const all = await history({ sessionId });
+      expect(all.ok).toBe(true);
+      expect(all.value.events.map((e: { type: string }) => e.type)).toEqual(['user/message', 'assistant/message']);
+      expect(all.value.hasMore).toBe(false);
+      expect(all.value).not.toHaveProperty('records');
+      const tail = await history({ sessionId, maxMessages: 1 });
+      expect(tail.value).toEqual({ events: [all.value.events[1]], hasMore: true });
+      const beforeSeq = tail.value.events[0].seq;
+      const head = await history({ sessionId, beforeSeq, maxMessages: 1 });
+      expect(head.value).toEqual({ events: [all.value.events[0]], hasMore: false });
+      expect((await history({ sessionId, afterSeq: 0, throughSeq: beforeSeq })).value)
+        .toEqual({ events: [all.value.events[1]], hasMore: false });
+      expect((await history({ args: { request: {
+        address: { kind: 'session', sessionId }, throughSeq: 1, maxMessages: 1,
+      } } })).value).toEqual(head.value);
+      expect((await history({ sessionId, beforeSeq: 0 })).value).toEqual({ events: [], hasMore: false });
+      expect((await history({ sessionId, throughSeq: -1 })).value).toEqual({ events: [], hasMore: false });
+      for (const invalid of [{ maxMessages: 0 }, { beforeSeq: -1 }, { throughSeq: 1.5 }]) {
+        expect(await history({ sessionId, ...invalid })).toMatchObject({ ok: false, code: 'VALIDATION_ERROR' });
+      }
 
       // Cloud confirmation -> pushed to mux -> answered via mobile respond RPC
       const approvalAskedPromise = nextWsJson(

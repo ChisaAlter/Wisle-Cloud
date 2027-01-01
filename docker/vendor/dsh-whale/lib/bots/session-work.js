@@ -8,7 +8,8 @@ import path from 'node:path';
 import { orderBotChats } from '../../src/shared/index.js';
 import { isClosedStatus } from './items-validation.js';
 import { isSilentTurnEndReason } from './runtime-live-wiring.js';
-import { createSessionHandoverOps } from './session-handover.js';
+import { ACTIVE_LIVE_STATES, createSessionHandoverOps } from './session-handover.js';
+import { getOrCreateBotAgentLifecycleGate } from './agent-lifecycle-gate.js';
 
 const LEGACY_WORKER_MATCH_BEFORE_MS = 5_000;
 const LEGACY_WORKER_MATCH_AFTER_MS = 60_000;
@@ -19,7 +20,7 @@ const EXT_TO_IMAGE_MEDIA_TYPE = /** @type {Record<string, string>} */ ({ '.png':
 /** @param {any} bot @param {(b: any) => string} homeDirFor @param {Record<string, any>} options @param {number} now @param {{ ownerChat: string, defaultPreset: string }} defaults */
 export function buildSideChatSpec(bot, homeDirFor, options, now, { ownerChat, defaultPreset }) {
   const sessionId = options.sessionId || `bot-chat-${bot.id.slice(0, 8)}-${crypto.randomUUID().slice(0, 8)}`;
-  const title = String(options.title ?? '').trim() || `${bot.name} · 支线对话`;
+  const title = String(options.title ?? '').trim() || `${bot.name} · 支线会话`;
   return {
     sessionId,
     title,
@@ -142,21 +143,43 @@ export function createSessionWorkOps(deps) {
   }
 
   /** @param {any} w @param {any} linkedChat */
-  function projectWorker(w, linkedChat) {
-    const base = {
-      id: w.id,
-      dispatchId: w.dispatchId,
-      taskId: w.taskId,
-      ...(linkedChat?.sessionId ? { sessionId: linkedChat.sessionId } : {}),
-      ...(linkedChat?.title ? { title: linkedChat.title } : {}),
-    };
-    if (!w.closedAt) {
-      return {
-        ...base, state: w.executionState ?? 'running', createdAt: w.createdAt,
-        ...(w.executionState ? { parkedReason: w.parkedReason, parkedDeadline: w.parkedDeadline, machineKind: w.machineKind } : {}),
-      };
+  function buildWorkerIdentityFields(w, linkedChat) {
+    /** @type {Record<string, any>} */
+    const out = { id: w.id, dispatchId: w.dispatchId, taskId: w.taskId };
+    const entries = [
+      ['sessionId', linkedChat?.sessionId || w.workerSessionId],
+      ['title', linkedChat?.title || w.title],
+      ['statusText', w.summary],
+      ['workspaceId', w.repoRoot || w.cwd],
+      ['worktreePath', w.worktreePath],
+      ['repoRoot', w.repoRoot],
+      ['branch', w.branchName],
+    ];
+    for (const [key, val] of entries) {
+      if (val) out[key] = val;
     }
-    return { ...base, state: w.closeReason === 'start_failed' ? 'failed' : 'done', closedAt: w.closedAt };
+    const startedAt = Number.isFinite(w.startedAt) ? w.startedAt : w.createdAt;
+    if (Number.isFinite(startedAt)) out.startedAt = startedAt;
+    if (Number.isFinite(w.updatedAt)) out.updatedAt = w.updatedAt;
+    return out;
+  }
+
+  /** @param {any} w @param {any} linkedChat */
+  function projectWorker(w, linkedChat) {
+    const base = buildWorkerIdentityFields(w, linkedChat);
+    if (!w.closedAt) {
+      const parked = w.executionState
+        ? { parkedReason: w.parkedReason, parkedDeadline: w.parkedDeadline, machineKind: w.machineKind }
+        : {};
+      return { ...base, state: w.executionState ?? 'running', createdAt: w.createdAt, ...parked };
+    }
+    const settledAt = Number.isFinite(w.settledAt) ? w.settledAt : w.closedAt;
+    return {
+      ...base,
+      state: w.closeReason === 'start_failed' ? 'failed' : 'done',
+      closedAt: w.closedAt,
+      ...(Number.isFinite(settledAt) ? { settledAt } : {}),
+    };
   }
 
   /** @param {any[]} workers @param {ReturnType<typeof linkWorkersAndChats> | null} linkCtx */
@@ -194,6 +217,7 @@ export function createSessionWorkOps(deps) {
   /** @param {any} chat @param {any} live @param {any} linkedWork */
   function resolveChatDotState(chat, live, linkedWork) {
     const raw = live?.state ?? 'idle';
+    if (chat?.closedAt && ACTIVE_LIVE_STATES.has(raw)) return 'idle';
     const base = (raw === 'failed' || raw === 'interrupted') && !isChatUnread(chat, live) ? 'idle' : raw;
     return base === 'idle' && linkedWork && !linkedWork.closedAt ? 'working' : base;
   }
@@ -532,13 +556,21 @@ export function pruneStaleItemMailFromInbox(liveAgent, itemsStore) {
   return removed;
 }
 
-/** @param {{ ctx: any, botsStore: any, itemsStore: any }} deps */
-export function installStaleInboxMailPruner({ ctx, botsStore, itemsStore }) {
+/** @param {{ ctx: any, botsStore: any, itemsStore: any, eventBus?: any }} deps */
+export function installStaleInboxMailPruner({ ctx, botsStore, itemsStore, eventBus = null }) {
+  const gate = getOrCreateBotAgentLifecycleGate(ctx);
+  if (gate && botsStore) {
+    gate.bindBotsStore(botsStore, eventBus);
+  }
   /** @param {string} sid */
-  const isBotSession = (sid) => Boolean(sid && (botsStore.getChat(sid) || botsStore.listBots().some((/** @type {any} */ bot) => bot.chatSessionId === sid)));
-  /** @param {any} agent */
-  const pruneAgent = (agent) => {
-    if (!isBotSession(String(agent?.id ?? ''))) return 0;
+  const isBotSession = (sid) => {
+    if (!sid) return false;
+    if (gate) return gate.isKnownBotSession(sid);
+    return Boolean(botsStore.getChat(sid) || botsStore.listBots().some((/** @type {any} */ bot) => bot.chatSessionId === sid));
+  };
+  /** @param {any} agent @param {boolean} [knownBot] */
+  const pruneAgent = (agent, knownBot = false) => {
+    if (!knownBot && !isBotSession(String(agent?.id ?? ''))) return 0;
     try { return pruneStaleItemMailFromInbox(agent, itemsStore); } catch { return 0; }
   };
   const pruneAll = () => {
@@ -548,8 +580,8 @@ export function installStaleInboxMailPruner({ ctx, botsStore, itemsStore }) {
     for (const agent of agentsMap.values()) removed += pruneAgent(agent);
     return removed;
   };
-  const off = typeof ctx?.on === 'function'
-    ? ctx.on('agent/created', (/** @type {any} */ payload) => { pruneAgent(payload?.agent ?? payload); }, { global: true })
+  const off = gate && typeof ctx?.on === 'function'
+    ? gate.registerHandler('stale-inbox-pruner', ({ agent }) => { pruneAgent(agent, true); })
     : null;
   pruneAll();
   return { pruneAll, dispose: () => { try { off?.(); } catch { /* Ignore cleanup error. */ } } };

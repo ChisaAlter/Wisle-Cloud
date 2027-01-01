@@ -7,6 +7,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { BotsDisabledError } from '../../src/shared/index.js';
 import { STALE_LEASE_EPOCH, assertBotLeaseActive, getBotPlacementMeta } from './fencing-guard.js';
+import { readCordisService } from './cordis-service.js';
 
 const MAX_RPC_BODY_BYTES = 4 * 1024 * 1024;
 const MAX_WEBHOOK_BODY_BYTES = 1 * 1024 * 1024;
@@ -26,7 +27,7 @@ const ALLOWED_WHEN_DISABLED = new Set([
   'bots.voice.state',
 ]);
 
-const READ_ONLY_RPC_METHODS = new Set([
+export const READ_ONLY_RPC_METHODS = new Set([
   'bots.list',
   'bots.get',
   'bots.writableDirs.validate',
@@ -68,13 +69,15 @@ const READ_ONLY_RPC_METHODS = new Set([
   'bots.skillProjects.scan',
   'bots.items.list',
   'bots.items.show',
-  'bots.items.get',
-  'bots.items.needsYou',
-  'bots.items.events',
-  'bots.items.links',
-  'bots.items.reviews',
+  'bots.items.owner.list',
+  'bots.items.owner.show',
+  'bots.items.detail',
   'bots.work.list',
   'bots.work.diff',
+  'bots.taskDeck.standing.list',
+  'bots.taskDeck.standing.detail',
+  'bots.taskDeck.task.detail',
+  'bots.taskDeck.work.diff',
   'bots.upNext.list',
   'bots.groups.list',
   'bots.groups.read',
@@ -101,37 +104,97 @@ function trimmedId(v) {
   return typeof v === 'string' && v.trim() ? v.trim() : '';
 }
 
+/** @param {any} runtime @param {unknown} rawUid @param {Set<string>} botIds */
+function addItemOwnerByUid(runtime, rawUid, botIds) {
+  const uid = trimmedId(rawUid);
+  if (!uid) return;
+  const owner = trimmedId(runtime.itemsStore?.get?.(uid)?.ownerBotId);
+  if (owner) botIds.add(owner);
+}
+
+/** @param {any} runtime @param {Record<string, any>} p @param {Set<string>} botIds */
+function collectItemOrWorkOwnerBotIds(runtime, p, botIds) {
+  addItemOwnerByUid(runtime, p.uid || p.itemUid || p.id, botIds);
+  if (Array.isArray(p.uids)) {
+    for (const rawUid of p.uids) addItemOwnerByUid(runtime, rawUid, botIds);
+  }
+  if (Array.isArray(p.items)) {
+    for (const entry of p.items) addItemOwnerByUid(runtime, entry?.uid ?? entry?.id, botIds);
+  }
+  if (botIds.size === 0) {
+    const workRef = trimmedId(p.workId) || trimmedId(p.dispatchId);
+    if (workRef) {
+      const work = runtime.workStore?.getWorkById?.(workRef) ?? runtime.workStore?.getWorkByDispatch?.(workRef);
+      const owner = trimmedId(work?.botId);
+      if (owner) botIds.add(owner);
+    }
+  }
+}
+
+/** @param {any} runtime @param {Record<string, any>} p @param {Set<string>} botIds */
+function collectGroupMemberBotIds(runtime, p, botIds) {
+  if (Array.isArray(p.botIds)) {
+    for (const rawId of p.botIds) {
+      const id = trimmedId(rawId);
+      if (id) botIds.add(id);
+    }
+  }
+  const groupId = trimmedId(p.groupId) || trimmedId(p.id);
+  if (groupId) {
+    const group = runtime.groupsStore?.getGroup?.(groupId);
+    for (const rawId of group?.botIds ?? []) {
+      const id = trimmedId(rawId);
+      if (id) botIds.add(id);
+    }
+  }
+}
+
 /** @param {any} runtime @param {string} method @param {Record<string, any>} p */
-function resolveResourceOwnerBotId(runtime, method, p) {
-  if (method.startsWith('bots.automations.')) {
-    const autoId = trimmedId(p.id);
-    return autoId ? trimmedId(runtime.workStore?.getAutomation?.(autoId)?.botId) : '';
+function resolveResourceOwnerBotIds(runtime, method, p) {
+  /** @type {Set<string>} */
+  const botIds = new Set();
+  if (method.startsWith('bots.groups.')) {
+    collectGroupMemberBotIds(runtime, p, botIds);
+    return [...botIds];
+  }
+  if (method.startsWith('bots.automations.') || method === 'bots.sendRunAgain') {
+    const autoId = trimmedId(p.automationId) || trimmedId(p.id);
+    const owner = autoId ? trimmedId(runtime.workStore?.getAutomation?.(autoId)?.botId) : '';
+    if (owner) botIds.add(owner);
+    return [...botIds];
   }
   if (method.startsWith('bots.items.') || method.startsWith('bots.work.')) {
-    const uid = trimmedId(p.uid) || trimmedId(p.itemUid) || trimmedId(p.id);
-    const fromItem = uid ? trimmedId(runtime.itemsStore?.get?.(uid)?.ownerBotId) : '';
-    if (fromItem) return fromItem;
-    const dispatchId = trimmedId(p.dispatchId);
-    return dispatchId ? trimmedId(runtime.workStore?.getWorkByDispatch?.(dispatchId)?.botId) : '';
+    collectItemOrWorkOwnerBotIds(runtime, p, botIds);
+    return [...botIds];
   }
-  return '';
+  return [];
+}
+
+/** @param {any} runtime @param {string} method @param {any} params */
+function resolveTargetBotIdsForRpc(runtime, method, params) {
+  const p = params && typeof params === 'object' ? params : {};
+  /** @type {Set<string>} */
+  const out = new Set();
+  const direct = trimmedId(p.botId) || trimmedId(p.ownerBotId);
+  if (direct) out.add(direct);
+  for (const owner of resolveResourceOwnerBotIds(runtime, method, p)) {
+    out.add(owner);
+  }
+  if (out.size > 0) return [...out];
+  const sid = trimmedId(p.sessionId) || trimmedId(p.chatId);
+  const fromChat = sid ? trimmedId(runtime.botsStore?.getChat?.(sid)?.botId) : '';
+  if (fromChat) return [fromChat];
+  const candidateId = trimmedId(p.id);
+  if (candidateId && !NON_BOT_ID_PREFIXES.some((prefix) => method.startsWith(prefix)) && runtime.botsStore?.getBot?.(candidateId)) {
+    return [candidateId];
+  }
+  return [];
 }
 
 /** @param {any} runtime @param {string} method @param {any} params */
 function resolveTargetBotIdForRpc(runtime, method, params) {
-  const p = params && typeof params === 'object' ? params : {};
-  const direct = trimmedId(p.botId) || trimmedId(p.ownerBotId);
-  if (direct) return direct;
-  const fromResource = resolveResourceOwnerBotId(runtime, method, p);
-  if (fromResource) return fromResource;
-  const sid = trimmedId(p.sessionId) || trimmedId(p.chatId);
-  const fromChat = sid ? trimmedId(runtime.botsStore?.getChat?.(sid)?.botId) : '';
-  if (fromChat) return fromChat;
-  const candidateId = trimmedId(p.id);
-  if (candidateId && !NON_BOT_ID_PREFIXES.some((prefix) => method.startsWith(prefix)) && runtime.botsStore?.getBot?.(candidateId)) {
-    return candidateId;
-  }
-  return null;
+  const ids = resolveTargetBotIdsForRpc(runtime, method, params);
+  return ids.length === 1 ? ids[0] : (ids[0] ?? null);
 }
 
 /** @param {any} req @param {any} params */
@@ -143,6 +206,32 @@ function parseExpectedPlacementEpoch(req, params) {
   if (raw === undefined || raw === null || raw === '') return undefined;
   const n = Number(raw);
   return Number.isFinite(n) ? n : raw;
+}
+
+/** @param {Record<string, any>} data @param {any} placement */
+function deriveStaleHostState(data, placement) {
+  if (data.hostState !== undefined) return data.hostState;
+  if (placement?.hostState !== undefined) return placement.hostState;
+  if (data.retired === true) return 'retired';
+  return data.frozenOperationId ? 'frozen' : undefined;
+}
+
+/** @param {any} rawData */
+function normalizeStaleLeaseErrorData(rawData) {
+  const data = rawData && typeof rawData === 'object' ? { ...rawData } : {};
+  const placement = data.placement && typeof data.placement === 'object' ? data.placement : null;
+  const authoritativeEpoch = data.authoritativeEpoch ?? data.currentEpoch ?? placement?.leaseEpoch;
+  const activeHostKind = data.activeHostKind ?? placement?.activeHostKind;
+  const activeHostId = data.activeHostId ?? placement?.activeHostId;
+  const hostState = deriveStaleHostState(data, placement);
+  if (authoritativeEpoch !== undefined) {
+    data.authoritativeEpoch = authoritativeEpoch;
+    data.currentEpoch ??= authoritativeEpoch;
+  }
+  if (activeHostKind !== undefined) data.activeHostKind = activeHostKind;
+  if (activeHostId !== undefined) data.activeHostId = activeHostId;
+  if (hostState !== undefined) data.hostState = hostState;
+  return data;
 }
 
 /** @param {string} filename */
@@ -361,7 +450,7 @@ export function buildBotsHttpHandler(runtime, table, options = {}) {
     }
     let admittedPeer = peer;
     if (admittedPeer === undefined) {
-      const connection = runtime.ctx?.get?.('connection') ?? runtime.ctx?.connection;
+      const connection = readCordisService(runtime.ctx, 'connection');
       if (connection && typeof connection.admit === 'function') {
         const admission = connection.admit(req);
         if (admission && typeof admission === 'object' && 'rejection' in admission) {
@@ -386,19 +475,21 @@ export function buildBotsHttpHandler(runtime, table, options = {}) {
     }
     const safeParams = params ?? {};
     if (runtime.db && !READ_ONLY_RPC_METHODS.has(method)) {
-      const targetBotId = resolveTargetBotIdForRpc(runtime, method, safeParams);
-      if (targetBotId) {
+      const targetBotIds = resolveTargetBotIdsForRpc(runtime, method, safeParams);
+      if (targetBotIds.length > 0) {
         const expectedEpoch = requestMeta?.placementEpoch !== undefined
           ? requestMeta.placementEpoch
           : (safeParams.placementEpoch ?? safeParams.leaseEpoch);
-        assertBotLeaseActive(runtime.db, targetBotId, expectedEpoch);
+        for (const targetBotId of targetBotIds) {
+          assertBotLeaseActive(runtime.db, targetBotId, expectedEpoch);
+        }
       }
     }
     return table[method](safeParams);
   }
 
-  /** @param {string} filename @param {any} res */
-  function serveMascotAsset(filename, res) {
+  /** @param {string} filename @param {any} res @param {string} [method] */
+  function serveMascotAsset(filename, res, method = 'GET') {
     if (!MASCOT_FILE_RE.test(filename)) {
       res.writeHead(404);
       res.end('not found');
@@ -416,7 +507,7 @@ export function buildBotsHttpHandler(runtime, table, options = {}) {
       'cache-control': 'public, max-age=86400, immutable',
       'content-length': data.byteLength,
     });
-    res.end(data);
+    res.end(method === 'HEAD' ? undefined : data);
   }
 
   /** @param {any} res @param {any} method @param {any} params @param {any} result */
@@ -441,18 +532,26 @@ export function buildBotsHttpHandler(runtime, table, options = {}) {
   function sendRpcError(res, error) {
     const err = /** @type {any} */ (error);
     const code = String(err?.code ?? 'internal_error');
-    const status = code === STALE_LEASE_EPOCH ? 409 : 200;
+    const isStaleLease = code === STALE_LEASE_EPOCH;
+    const status = isStaleLease ? 409 : 200;
+    const normalizedData = isStaleLease
+      ? normalizeStaleLeaseErrorData(err?.data ?? err?.details)
+      : err?.data;
     /** @type {Record<string, string>} */
     const extraHeaders = {};
-    if (code === STALE_LEASE_EPOCH && err?.data?.currentEpoch !== undefined) {
-      extraHeaders['x-wisle-placement-epoch'] = String(err.data.currentEpoch);
+    const authoritativeEpoch = normalizedData?.authoritativeEpoch ?? normalizedData?.currentEpoch;
+    if (isStaleLease && authoritativeEpoch !== undefined) {
+      extraHeaders['x-wisle-placement-epoch'] = String(authoritativeEpoch);
     }
     sendJson(res, status, {
       ok: false,
       error: {
         code,
         message: String(err?.message ?? error),
-        ...(err?.data !== undefined ? { data: err.data } : {}),
+        ...(normalizedData !== undefined ? { data: normalizedData } : {}),
+        ...(isStaleLease
+          ? { details: normalizedData }
+          : (err?.details !== undefined ? { details: err.details } : {})),
       },
     }, extraHeaders);
   }
@@ -487,8 +586,8 @@ export function buildBotsHttpHandler(runtime, table, options = {}) {
   /** @param {any} req @param {any} res @param {any} [peer] */
   async function handler(req, res, peer) {
     const pathname = new URL(req.url ?? '/', 'http://dsh.internal').pathname;
-    if (req.method === 'GET' && pathname.startsWith('/dsh-bots/assets/mascots/')) {
-      serveMascotAsset(pathname.slice('/dsh-bots/assets/mascots/'.length), res);
+    if ((req.method === 'GET' || req.method === 'HEAD') && pathname.startsWith('/dsh-bots/assets/mascots/')) {
+      serveMascotAsset(pathname.slice('/dsh-bots/assets/mascots/'.length), res, req.method);
       return;
     }
     if (req.method === 'POST' && pathname.startsWith(WEBHOOKS_PREFIX)) {

@@ -1,4 +1,6 @@
 import { execFile } from 'node:child_process';
+import { trackPromptPublication } from './prompt-publication.mjs';
+import { readRpcHealthInfoSync } from './rpc-manifest.mjs';
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import {
   chmodSync,
@@ -217,7 +219,7 @@ function sendJson(res, status, body) {
   res.end(payload);
 }
 
-async function readNodeRequestJson(req, maxBytes = MAX_BODY_BYTES) {
+export async function readNodeRequestJson(req, maxBytes = MAX_BODY_BYTES) {
   const chunks = [];
   let total = 0;
   for await (const chunk of req) {
@@ -401,7 +403,7 @@ function atomicWriteFile(filePath, data) {
   mkdirSync(dirname(filePath), { recursive: true });
   const tmpPath = `${filePath}.tmp.${process.pid}.${randomUUID()}`;
   try {
-    writeFileSync(tmpPath, data);
+    writeFileSync(tmpPath, data, { mode: 0o600, flush: true });
     renameSync(tmpPath, filePath);
   } catch (err) {
     try {
@@ -413,29 +415,10 @@ function atomicWriteFile(filePath, data) {
   }
 }
 
-function atomicMoveFile(srcPath, destPath) {
-  mkdirSync(dirname(destPath), { recursive: true });
-  try {
-    renameSync(srcPath, destPath);
-  } catch (err) {
-    if (err && typeof err === 'object' && err.code === 'EXDEV') {
-      const tmpPath = `${destPath}.tmp.${process.pid}.${randomUUID()}`;
-      try {
-        copyFileSync(srcPath, tmpPath);
-        renameSync(tmpPath, destPath);
-        rmSync(srcPath, { force: true });
-      } catch (copyErr) {
-        try {
-          rmSync(tmpPath, { force: true });
-        } catch {
-          // Ignore temp cleanup
-        }
-        throw copyErr;
-      }
-      return;
-    }
-    throw err;
-  }
+// Keep the verified input intact until the activation receipt is durable.
+// Retrying after a crash or failed observation reads exactly the same bytes.
+function publishStagedFile(srcPath, destPath) {
+  atomicWriteFile(destPath, readFileSync(srcPath));
 }
 
 function sha256Hex(buf) {
@@ -960,7 +943,7 @@ function promoteStagedWorkspaceToLive(dshHome, workspaceRoot, stagingWorkspaceDi
     keepRelPathSet.add(relPath);
     const srcPath = assertNoSymlinkUnder(stagingWorkspaceDir, join(stagingWorkspaceDir, ...relPath.split('/')));
     const destPath = assertNoSymlinkUnder(targetDir, join(targetDir, ...relPath.split('/')));
-    atomicMoveFile(srcPath, destPath);
+    publishStagedFile(srcPath, destPath);
     if (process.platform !== 'win32' && (item.mode === 0o755 || item.mode === 0o644)) {
       try {
         chmodSync(destPath, item.mode);
@@ -999,6 +982,37 @@ function isProjectWorkspaceDir(workspaceRoot, rawCwd) {
     return { valid: false };
   }
   return { valid: true, slug: rel, resolvedCwd: cwdReal };
+}
+
+// The project manifest is written after verifying the promoted tree. Native
+// Harness and the embedded runner use the same identity, including on replay.
+export function publishedProject(dshHome, cwd) {
+  const project = isProjectWorkspaceDir(join(dshHome, 'workspace'), cwd);
+  if (!project.valid) return null;
+  const metadata = readJsonFileIfExists(assertNoSymlinkUnder(
+    dshHome, join(dshHome, WORKSPACE_META_ROOT_DIR, project.slug + '.json'),
+  ));
+  if (!metadata) return null;
+  if (metadata.workspaceSlug !== project.slug || metadata.specVersion !== 1) {
+    throw new SandboxPluginError(409, 'VERIFICATION_FAILED', 'Workspace metadata mismatch');
+  }
+  return { path: project.resolvedCwd, title: metadata.projectName || project.slug };
+}
+
+export async function publishProjectSession(registry, dshHome, receipt) {
+  if (receipt.staged || !receipt.workspaceSynced) return receipt;
+  const project = publishedProject(dshHome, receipt.cwd);
+  if (!project || !registry?.resolveByPath || !registry.create) {
+    throw new SandboxPluginError(503, 'WORKSPACE_UNAVAILABLE', 'Cannot publish the verified workspace');
+  }
+  const entry = await registry.resolveByPath(project.path) ?? await registry.create(project.path);
+  if (!entry.sessionIds.includes(receipt.rawSessionId)) await entry.attachSession(receipt.rawSessionId);
+  if (!entry.sessionIds.includes(receipt.rawSessionId) || !entry.id) {
+    throw new SandboxPluginError(409, 'VERIFICATION_FAILED', 'Workspace could not adopt the activated session');
+  }
+  // Registry membership is authoritative. A path or a staging id is not
+  // enough to reconstruct it from native session/list after a restart.
+  return { ...receipt, workspaceId: entry.id };
 }
 
 export function packWorkspaceDirectory(targetDir, { projectName, workspaceSlug }) {
@@ -1305,14 +1319,16 @@ function attachmentShaFromObj(obj) {
 function recordAttachmentMetadata(obj, found) {
   const sha = attachmentShaFromObj(obj);
   if (!sha) return;
-  const kind = obj.kind === 'file' || obj.type === 'file' ? 'file' : 'image';
+  const kind = obj.kind === 'file' || obj.type === 'file' ||
+    (obj.attachmentId && obj.name && !obj.mediaType && obj.kind !== 'image') ? 'file' : 'image';
   const prev = found.get(sha);
   const originalName = typeof obj.originalName === 'string'
     ? obj.originalName
-    : (typeof obj.filename === 'string' ? obj.filename : prev?.originalName);
+    : (typeof obj.name === 'string' ? obj.name : obj.filename ?? prev?.originalName);
   found.set(sha, {
     sha256: sha,
     kind: prev?.kind === 'file' ? 'file' : kind,
+    required: Boolean(prev?.required || obj.attachmentId || obj.kind === 'file' || obj.kind === 'image'),
     mediaType: typeof obj.mediaType === 'string' ? obj.mediaType : prev?.mediaType,
     originalName,
     width: positiveIntOr(obj.width, prev?.width),
@@ -1420,6 +1436,7 @@ function buildJsonlPayloadBuffer(sessionId, resolvedCwd, body) {
       time: typeof e.time === 'number' && Number.isFinite(e.time) ? Math.trunc(e.time) : createdAt,
       data: e.data ?? {},
       ...(e.surfaceOp !== undefined ? { surfaceOp: e.surfaceOp } : {}),
+      ...(e.sourceEventSeqs !== undefined ? { sourceEventSeqs: e.sourceEventSeqs } : {}),
       ...(e.ignorable !== undefined ? { ignorable: Boolean(e.ignorable) } : {}),
     });
   }
@@ -1444,7 +1461,11 @@ function buildJsonlPayloadBuffer(sessionId, resolvedCwd, body) {
         typeof evt.data.title === 'string' &&
         evt.data.title.trim().length > 0),
   );
-  if (!hasTitleEvent && title) {
+  // A staged switch commits the exact sealed log. A generated title would advance the watermark.
+  if (body?.sealedEventCount !== undefined && body.sealedEventCount !== normalizedEvents.length) {
+    throw new SandboxPluginError(422, 'VERIFICATION_FAILED', 'The sealed event count does not match');
+  }
+  if (body?.sealedEventCount === undefined && !hasTitleEvent && title) {
     const nextSeq = normalizedEvents.length > 0 ? normalizedEvents[normalizedEvents.length - 1].seq + 1 : 0;
     normalizedEvents.push({
       seq: nextSeq,
@@ -1557,6 +1578,107 @@ function getFreezePath(dshHome, sessionId) {
   return assertNoSymlinkUnder(dshHome, join(dshHome, FROZEN_ROOT_DIR, `${sessionId}.json`));
 }
 
+export function storeRunnerUpload(dshHome, sessionId, bytes, name, mediaType) {
+  assertSessionWritable(dshHome, sessionId);
+  if (!bytes.length || bytes.length > MAX_SINGLE_ATTACHMENT_BYTES ||
+      (mediaType && !['image/jpeg', 'image/png', 'image/webp', 'image/gif'].includes(mediaType))) {
+    throw new SandboxPluginError(400, 'VALIDATION_ERROR', 'Unsupported file');
+  }
+  const sha = sha256Hex(bytes);
+  const dir = mediaType ? 'objects' : 'file-objects';
+  const file = assertNoSymlinkUnder(dshHome, join(dshHome, 'attachments', 'v1', dir, sha.slice(0, 2), sha));
+  atomicWriteFile(file, bytes);
+  const ref = { attachmentId: 'sha256:' + sha, bytes: bytes.length,
+    name: basename(String(name || 'attachment').replace(/\\/g, '/')).replace(/\0/g, '').slice(0, 255),
+    ...(mediaType ? { mediaType } : {}) };
+  return { receiptId: randomUUID(), ...(mediaType ? { image: ref } : { file: ref }) };
+}
+
+// Control requests and timeout compensation share a queue per volume. This
+// prevents late async observations from re-freezing an already aborted source.
+const pendingChanges = new Map();
+const publishingSessions = new Set();
+function changeVolume(home, task) {
+  const previous = pendingChanges.get(home) ?? Promise.resolve();
+  const result = previous.then(task, task);
+  pendingChanges.set(home, result);
+  return result.finally(() => {
+    if (pendingChanges.get(home) === result) pendingChanges.delete(home);
+  });
+}
+
+function installSessionGuard(ctx, dshHome) {
+  function assertWritable({ entityKind, entityId }) {
+    if (entityKind === 'session') assertSessionWritable(dshHome, entityId);
+  }
+  ctx.provide?.('entityPlacement', { assertWritable });
+  ctx.on?.('agent/pre-step', ({ agent }, next) => {
+    try {
+      assertSessionWritable(dshHome, agent.id);
+    } catch {
+      return { kind: 'reject', reason: 'session/writer-held' };
+    }
+    return next();
+  });
+}
+
+async function quiesceSession(ctx, id) {
+  const active = await ctx.waterfall?.('workspace/session-activity', { sessionId: id }, async () => []);
+  if (active?.length || ctx.get('agents')?.get(id)?.status === 'running') {
+    throw new SandboxPluginError(409, 'SESSION_BUSY', 'Finish the current turn before switching');
+  }
+  await ctx.get('sessionPersistence')?.flush();
+}
+
+export function assertSessionWritable(dshHome, sessionId) {
+  const marker = getFreezePath(dshHome, assertSafeId(sessionId, 'sessionId'));
+  if (publishingSessions.has(marker) || existsSync(marker)) {
+    throw new SandboxPluginError(409, 'session/writer-held', 'Session is frozen for a transfer');
+  }
+}
+
+// The embedded runner writes exactly the file read by live export and
+// stopped-volume recovery. runner-state.json only indexes these logs.
+export function openRunnerJournal(dshHome, record, { existingOnly = false } = {}) {
+  const id = assertSafeId(record.sessionId, 'sessionId');
+  const cwd = record.cwd || join(dshHome, 'workspace');
+  const existing = findActiveSessionFileOnDisk(dshHome, id, cwd);
+  if (existing) return parseAndVerifySessionJsonl(readFileSync(existing), {
+    expectedSessionId: id, ...(existingOnly && record.cwd ? { expectedCwd: record.cwd } : {}),
+  });
+  if (existingOnly) throw new SandboxPluginError(409, 'VERIFICATION_FAILED', 'Activated journal is missing');
+  assertSessionWritable(dshHome, id);
+  const target = assertNoSymlinkUnder(dshHome, join(dshHome, 'sessions', projectKey(cwd),
+    encodeSegment(id), 'session.v4.jsonl'));
+  const header = {
+    type: 'session', version: 4, id, cwd,
+    createdAt: record.createdAt ?? record.updatedAt ?? Date.now(),
+    isSeeded: Boolean(record.isSeeded), delegationDepth: record.delegationDepth ?? 0,
+    ...(record.agentPreset ? { agentPreset: record.agentPreset } : {}),
+  };
+  const events = record.events ?? [];
+  const bytes = Buffer.from([header, ...events].map((row) => JSON.stringify(row)).join('\n') + '\n');
+  const log = parseAndVerifySessionJsonl(bytes, { expectedSessionId: id });
+  atomicWriteFile(target, bytes);
+  return log;
+}
+
+export function appendRunnerEvents(dshHome, record, batch) {
+  const id = record.sessionId;
+  assertSessionWritable(dshHome, id);
+  const file = findActiveSessionFileOnDisk(dshHome, id, record.cwd);
+  if (!file) throw new SandboxPluginError(404, 'session/not-found', 'Missing durable session');
+  const { header, events } = parseAndVerifySessionJsonl(readFileSync(file), { expectedSessionId: id });
+  if (!batch.length || (events.at(-1)?.seq ?? -1) + 1 !== events.length ||
+      batch.some((event, offset) => event.seq !== events.length + offset)) {
+    throw new SandboxPluginError(409, 'session/writer-held', 'Session changed during write');
+  }
+  events.push(...batch);
+  const text = [header, ...events].map((row) => JSON.stringify(row)).join('\n') + '\n';
+  atomicWriteFile(file, encodeSessionDiskBuffer(text, file.endsWith('.zstd') ? 'zstd' : 'none'));
+  return events;
+}
+
 function getActiveMetaPath(dshHome, sessionId) {
   return assertNoSymlinkUnder(dshHome, join(dshHome, ACTIVE_ROOT_DIR, `${sessionId}.json`));
 }
@@ -1604,7 +1726,11 @@ function findActiveSessionFileOnDisk(dshHome, sessionId, preferredCwd = '') {
  * Upgradeable, idempotent, strictly-verified materialization handler
  * supporting both isolated staging (`staging: true`) and direct active writes.
  */
-export async function handleMaterializeSession({
+export function handleMaterializeSession(options) {
+  return changeVolume(options.dshHome, () => stageSession(options));
+}
+
+async function stageSession({
   dshHome,
   workspaceRoot,
   configuredSpaceId = '',
@@ -1669,7 +1795,11 @@ export async function handleMaterializeSession({
     ? workspaceTargetDir
     : resolveSessionCwd(dshHome, workspaceRoot, body);
   const preparedAttachments = prepareAndVerifyInputAttachments(body);
-  const jsonlBuffer = buildJsonlPayloadBuffer(rawSessionId, resolvedCwd, body);
+  const prior = operationId ? readJsonFileIfExists(getReceiptPath(dshHome, operationId)) : null;
+  const inputCreatedAt = prior?.inputCreatedAt ?? Date.now();
+  const jsonlBuffer = buildJsonlPayloadBuffer(rawSessionId, resolvedCwd, {
+    ...body, createdAtMs: body.createdAtMs > 0 ? body.createdAtMs : inputCreatedAt,
+  });
   const preComputed = computeContentDigest(
     rawSessionId,
     jsonlBuffer,
@@ -1682,12 +1812,15 @@ export async function handleMaterializeSession({
       `Content digest mismatch: expected ${expectedContentDigest}, computed ${preComputed.contentDigest}`,
     );
   }
+  // The on-disk contentDigest covers compressed bytes. Verify retries against
+  // the uncompressed request and its workspace, independent of disk encoding.
+  const inputDigest = sha256Hex(Buffer.from(JSON.stringify([preComputed.contentDigest,
+    decodedWorkspace?.workspaceDigest, decodedWorkspace?.workspaceSlug, targetMode, expectedOwnerTag, botHomeRel])));
   const effectiveRootDigest = requestedRootDigest || preComputed.contentDigest;
 
   // Idempotency check keyed by (operationId, rootDigest, targetInstanceId)
   if (operationId) {
-    const receiptPath = getReceiptPath(dshHome, operationId);
-    const existingReceipt = readJsonFileIfExists(receiptPath);
+    const existingReceipt = prior;
     if (existingReceipt && existingReceipt.operationId === operationId) {
       if (!sha256EqualHex(existingReceipt.rootDigest, effectiveRootDigest)) {
         throw new SandboxPluginError(
@@ -1703,31 +1836,36 @@ export async function handleMaterializeSession({
           `operationId ${operationId} already recorded for targetInstanceId ${existingReceipt.targetInstanceId}`,
         );
       }
-      if (existingReceipt.staged && !existingReceipt.activated && !existingReceipt.discarded) {
+      if (existingReceipt.discarded || existingReceipt.rawSessionId !== rawSessionId ||
+          (existingReceipt.inputDigest && !sha256EqualHex(existingReceipt.inputDigest, inputDigest))) {
+        throw new SandboxPluginError(409, 'IDEMPOTENCY_DIGEST_MISMATCH', 'Session staging identity changed');
+      }
+      if (existingReceipt.staged && !existingReceipt.activated) {
         const stagingDir = getStagingDir(dshHome, operationId);
-        const manifest = readJsonFileIfExists(join(stagingDir, 'manifest.json'));
-        if (manifest) {
-          const recheck = verifySessionDiskArtifacts({
-            sessionPath: assertNoSymlinkUnder(dshHome, join(stagingDir, manifest.jsonlRelPath)),
-            expectedSessionId: manifest.rawSessionId,
-            expectedCwd: manifest.cwd,
-            attachmentChecks: (manifest.attachments || []).map((a) => ({
-              sha256: a.sha256,
-              kind: a.kind,
-              filePath: assertNoSymlinkUnder(dshHome, join(stagingDir, a.stagedRelPath)),
-            })),
-          });
-          if (!sha256EqualHex(recheck.contentDigest, manifest.contentDigest)) {
-            throw new SandboxPluginError(
-              422,
-              'VERIFICATION_FAILED',
-              `Staged files for operationId ${operationId} failed integrity recheck`,
-            );
-          }
-          if (manifest.workspace) {
-            const stagedWorkspaceDir = assertNoSymlinkUnder(dshHome, join(stagingDir, 'workspace'));
-            verifyWorkspaceFilesOnDisk(stagedWorkspaceDir, manifest.workspace);
-          }
+        const manifest = readJsonFileIfExists(assertNoSymlinkUnder(dshHome, join(stagingDir, 'manifest.json')));
+        if (!manifest || !sha256EqualHex(manifest.contentDigest, existingReceipt.contentDigest)) {
+          throw new SandboxPluginError(409, 'STAGING_NOT_FOUND', 'Staged session is missing or invalid');
+        }
+        const recheck = verifySessionDiskArtifacts({
+          sessionPath: assertNoSymlinkUnder(dshHome, join(stagingDir, manifest.jsonlRelPath)),
+          expectedSessionId: manifest.rawSessionId,
+          expectedCwd: manifest.cwd,
+          attachmentChecks: (manifest.attachments || []).map((a) => ({
+            sha256: a.sha256,
+            kind: a.kind,
+            filePath: assertNoSymlinkUnder(dshHome, join(stagingDir, a.stagedRelPath)),
+          })),
+        });
+        if (!sha256EqualHex(recheck.contentDigest, manifest.contentDigest)) {
+          throw new SandboxPluginError(
+            422,
+            'VERIFICATION_FAILED',
+            `Staged files for operationId ${operationId} failed integrity recheck`,
+          );
+        }
+        if (manifest.workspace) {
+          const stagedWorkspaceDir = assertNoSymlinkUnder(dshHome, join(stagingDir, 'workspace'));
+          verifyWorkspaceFilesOnDisk(stagedWorkspaceDir, manifest.workspace);
         }
       }
       return {
@@ -1868,6 +2006,7 @@ export async function handleMaterializeSession({
           {
             operationId,
             rootDigest: effectiveRootDigest,
+            inputDigest, inputCreatedAt,
             contentDigest: verified.contentDigest,
             targetInstanceId,
             targetMode,
@@ -1992,6 +2131,7 @@ export async function handleMaterializeSession({
           {
             operationId,
             rootDigest: effectiveRootDigest,
+            inputDigest, inputCreatedAt,
             contentDigest: verified.contentDigest,
             targetInstanceId,
             targetMode,
@@ -2032,7 +2172,23 @@ export async function handleMaterializeSession({
  * Export the live Harness session directly from `<dshHome>/sessions/` + verified
  * `<dshHome>/attachments/v1/` blobs, optionally installing a durable freeze marker.
  */
-export async function handleExportActiveSession({
+export function handleExportActiveSession(options) {
+  const { dshHome, body, ctx } = options;
+  if (!body?.freezeOperationId) return exportJournal(options);
+  return changeVolume(dshHome, async () => {
+    const id = assertSafeId(body.sessionId ?? body.rawSessionId, 'sessionId');
+    const lock = getFreezePath(dshHome, id);
+    publishingSessions.add(lock);
+    try {
+      if (ctx) await quiesceSession(ctx, id);
+      return await exportJournal(options);
+    } finally {
+      publishingSessions.delete(lock);
+    }
+  });
+}
+
+async function exportJournal({
   dshHome,
   workspaceRoot = join(dshHome, 'workspace'),
   sessionQuery = null,
@@ -2123,7 +2279,10 @@ export async function handleExportActiveSession({
     const chosenPath = existsSync(primaryPath)
       ? primaryPath
       : (existsSync(secondaryPath) ? secondaryPath : null);
-    if (!chosenPath) continue;
+    if (!chosenPath) {
+      if (ref.required) throw new SandboxPluginError(422, 'ATTACHMENT_MISSING', 'Referenced attachment unavailable');
+      continue;
+    }
 
     const bytes = readFileSync(chosenPath);
     if (bytes.byteLength > MAX_SINGLE_ATTACHMENT_BYTES) {
@@ -2260,7 +2419,11 @@ export async function handleExportActiveSession({
  * `<dshHome>/attachments/v1/`, re-verify via `sessionQuery.observeSession`,
  * record active `leaseEpoch` & `rootDigest`, and clean up staging.
  */
-export async function handleActivateSession({
+export function handleActivateSession(options) {
+  return changeVolume(options.dshHome, () => activateSession(options));
+}
+
+async function activateSession({
   dshHome,
   workspaceRoot = join(dshHome, 'workspace'),
   sessionQuery = null,
@@ -2305,10 +2468,14 @@ export async function handleActivateSession({
         `operationId ${operationId} was activated with leaseEpoch ${existingReceipt.leaseEpoch}`,
       );
     }
-    return {
-      ...existingReceipt.activationReceipt,
-      idempotentReplay: true,
-    };
+    const { rawSessionId, cwd } = existingReceipt.activationReceipt;
+    const meta = readJsonFileIfExists(getActiveMetaPath(dshHome, rawSessionId));
+    if (meta?.operationId !== operationId || meta.leaseEpoch !== leaseEpoch) {
+      throw new SandboxPluginError(409, 'STALE_LEASE_EPOCH', 'Session is no longer owned by this operation');
+    }
+    openRunnerJournal(dshHome, { sessionId: rawSessionId, cwd }, { existingOnly: true });
+    await observeSessionStrict(sessionQuery, rawSessionId);
+    return { ...existingReceipt.activationReceipt, idempotentReplay: true };
   }
 
   const stagingDir = getStagingDir(dshHome, operationId);
@@ -2335,13 +2502,21 @@ export async function handleActivateSession({
   // Enforce monotonic leaseEpoch per active session
   const activeMetaPath = getActiveMetaPath(dshHome, manifest.rawSessionId);
   const prevActive = readJsonFileIfExists(activeMetaPath);
-  if (prevActive && typeof prevActive.leaseEpoch === 'number' && leaseEpoch < prevActive.leaseEpoch) {
+  if (prevActive && (leaseEpoch < prevActive.leaseEpoch ||
+      (leaseEpoch === prevActive.leaseEpoch && prevActive.operationId !== operationId))) {
     throw new SandboxPluginError(
       409,
       'STALE_LEASE_EPOCH',
       `Incoming leaseEpoch ${leaseEpoch} is older than active leaseEpoch ${prevActive.leaseEpoch}`,
     );
   }
+
+  if (existingReceipt?.discarded || !existingReceipt?.staged ||
+      existingReceipt.rawSessionId !== manifest.rawSessionId ||
+      !sha256EqualHex(existingReceipt.contentDigest, manifest.contentDigest)) {
+    throw new SandboxPluginError(409, 'STAGING_NOT_FOUND', 'No verified staging receipt');
+  }
+  assertSessionWritable(dshHome, manifest.rawSessionId);
 
   // Re-verify staging artifacts from disk before atomic promotion
   const stagedSessionPath = assertNoSymlinkUnder(dshHome, join(stagingDir, manifest.jsonlRelPath));
@@ -2378,20 +2553,23 @@ export async function handleActivateSession({
   const promotedAttachmentChecks = [];
   const newlyPlacedAttachments = [];
   let sessionBackupPath = null;
+  let sessionPublished = false;
+  const lock = getFreezePath(dshHome, manifest.rawSessionId);
+  publishingSessions.add(lock);
 
   try {
-    // Move staged attachments into official <dshHome>/attachments/v1/
+    // Publish staged attachments into official <dshHome>/attachments/v1/
     for (const att of stagingAttachments) {
       const srcPath = assertNoSymlinkUnder(dshHome, join(stagingDir, att.stagedRelPath));
       const destPath = assertNoSymlinkUnder(dshHome, join(dshHome, att.finalRelPath));
       if (existsSync(destPath)) {
         const existingBytes = readFileSync(destPath);
         if (!sha256EqualHex(sha256Hex(existingBytes), att.sha256)) {
-          atomicMoveFile(srcPath, destPath);
+          publishStagedFile(srcPath, destPath);
           newlyPlacedAttachments.push(destPath);
         }
       } else {
-        atomicMoveFile(srcPath, destPath);
+        publishStagedFile(srcPath, destPath);
         newlyPlacedAttachments.push(destPath);
       }
       promotedAttachmentChecks.push({
@@ -2406,7 +2584,8 @@ export async function handleActivateSession({
       sessionBackupPath = `${finalSessionPath}.bak.${process.pid}.${randomUUID()}`;
       copyFileSync(finalSessionPath, sessionBackupPath);
     }
-    atomicMoveFile(stagedSessionPath, finalSessionPath);
+    publishStagedFile(stagedSessionPath, finalSessionPath);
+    sessionPublished = true;
 
     const postPromoteCheck = verifySessionDiskArtifacts({
       sessionPath: finalSessionPath,
@@ -2424,16 +2603,7 @@ export async function handleActivateSession({
 
     await observeSessionStrict(sessionQuery, manifest.rawSessionId);
 
-    if (sessionBackupPath) {
-      try {
-        rmSync(sessionBackupPath, { force: true });
-      } catch {
-        // Ignore backup cleanup error
-      }
-      sessionBackupPath = null;
-    }
-
-    // Record active generation metadata & clear any prior freeze marker for this session
+    // Record the exact generation accepted by the new writer.
     atomicWriteFile(
       activeMetaPath,
       JSON.stringify(
@@ -2451,13 +2621,6 @@ export async function handleActivateSession({
         2,
       ),
     );
-    const freezePath = getFreezePath(dshHome, manifest.rawSessionId);
-    if (existsSync(freezePath)) {
-      rmSync(freezePath, { force: true });
-    }
-
-    // Remove staging directory once active promotion is verified
-    rmSync(stagingDir, { recursive: true, force: true });
 
     const activationReceipt = {
       ok: true,
@@ -2515,6 +2678,12 @@ export async function handleActivateSession({
       ),
     );
 
+    // Cleanup is safe only after the receipt is durable. Failure to remove
+    // temporary files must never roll back a committed destination.
+    try {
+      if (sessionBackupPath) rmSync(sessionBackupPath, { force: true });
+      rmSync(stagingDir, { recursive: true, force: true });
+    } catch { /* replay can prune committed staging */ }
     return activationReceipt;
   } catch (err) {
     if (sessionBackupPath && existsSync(sessionBackupPath)) {
@@ -2523,7 +2692,7 @@ export async function handleActivateSession({
       } catch {
         // Ignore rollback failure
       }
-    } else if (existsSync(finalSessionPath) && !existsSync(stagedSessionPath)) {
+    } else if (sessionPublished) {
       try {
         rmSync(finalSessionPath, { force: true });
       } catch {
@@ -2538,6 +2707,8 @@ export async function handleActivateSession({
       }
     }
     throw err;
+  } finally {
+    publishingSessions.delete(lock);
   }
 }
 
@@ -2605,8 +2776,7 @@ export function handleDiscardStaging({ dshHome, body }) {
     const existingFreeze = readJsonFileIfExists(freezePath);
     if (existingFreeze) {
       if (
-        expectedFreezeOpId &&
-        existingFreeze.freezeOperationId !== expectedFreezeOpId
+        existingFreeze.freezeOperationId !== (expectedFreezeOpId || operationId)
       ) {
         throw new SandboxPluginError(
           409,
@@ -2925,6 +3095,62 @@ export async function handleBotWakeRun({
  * Validates `botHomeRel` containment and per-file SHA-256 into isolated
  * `<dshHome>/.wisle-bot-staging/<operationId>/` without touching live `<botHome>`.
  */
+// The existing file-only protocol remains available for older switch clients.
+// Portable transfers additionally validate and stage the native Whale domain.
+function botDatabase(dshHome) {
+  return assertNoSymlinkUnder(dshHome, join(dshHome, 'data', 'bots', 'bots.db'));
+}
+
+export async function stageBotTransfer({ dshHome, body }) {
+  if (!body.whaleDomain) return handleBotStateStage({ dshHome, body });
+  const botId = assertSafeId(body.botId, 'botId');
+  const targetSessionId = assertSafeId(body.targetSessionId, 'targetSessionId');
+  const { normalizedRel: botHomeRel } = validateSafeBotHomeRel(dshHome, body.botHomeRel, { createDir: false });
+  botDatabase(dshHome);
+  const { verifyDomain } = await import('./bot-domain.mjs');
+  const domain = { ...body.whaleDomain, files: body.files.map((entry) => ({
+    ...entry, bytes: Buffer.byteLength(entry.contentBase64, 'base64'),
+  })) };
+  verifyDomain({ dshHome, botId, targetSessionId, botHomeRel, domain, leaseEpoch: body.leaseEpoch });
+  return handleBotStateStage({ dshHome, body });
+}
+
+export async function exportBotTransfer({ dshHome, body }) {
+  if (!body.portable) return handleBotStateExport({ dshHome, body });
+  const botId = assertSafeId(body.botId, 'botId');
+  const operationId = assertSafeId(body.operationId, 'operationId');
+  const { normalizedRel: botHomeRel } = validateSafeBotHomeRel(dshHome, body.botHomeRel, { createDir: false });
+  if (!existsSync(botDatabase(dshHome))) throw new SandboxPluginError(404, 'BOT_MISSING', 'Missing Whale database');
+  const { freeze } = await import('./bot-domain.mjs');
+  const domain = await freeze({ dshHome, botId, operationId, botHomeRel, expectedLeaseEpoch: body.expectedLeaseEpoch });
+  return {
+    ok: true, botId, botHomeRel, operationId, leaseEpoch: domain.sourceEpoch,
+    botStateDigest: domain.botStateDigest, fileCount: domain.files.length, files: domain.files,
+    whaleDomain: { ...domain, files: undefined },
+  };
+}
+
+export function discardTransfer(options) {
+  return changeVolume(options.dshHome, () => releaseTransfer(options));
+}
+
+async function releaseTransfer({ dshHome, body }) {
+  if (body.operationId) {
+    const op = assertSafeId(body.operationId, 'operationId');
+    const path = getBotReceiptPath(dshHome, op);
+    const receipt = readJsonFileIfExists(path);
+    if (!receipt?.activated) {
+      rmSync(getBotStagingDir(dshHome, op), { recursive: true, force: true });
+      if (receipt) rmSync(path, { force: true });
+    }
+    if (existsSync(botDatabase(dshHome))) {
+      const { unfreeze } = await import('./bot-domain.mjs');
+      await unfreeze(dshHome, op);
+    }
+  }
+  return handleDiscardStaging({ dshHome, body });
+}
+
 export function handleBotStateStage({ dshHome, body }) {
   const operationId = assertSafeId(body?.operationId, 'operationId');
   const botId = assertSafeId(body?.botId, 'botId');
@@ -3005,7 +3231,9 @@ export function handleBotStateStage({ dshHome, body }) {
         `Bot state operationId ${operationId} already recorded with a different rootDigest`,
       );
     }
-    if (existingReceipt.botId !== botId || existingReceipt.botHomeRel !== botHomeRel) {
+    if (existingReceipt.botId !== botId || existingReceipt.botHomeRel !== botHomeRel ||
+        existingReceipt.receipt?.domainDigest !== body.whaleDomain?.botStateDigest ||
+        existingReceipt.contentDigest !== contentDigest) {
       throw new SandboxPluginError(
         409,
         'IDEMPOTENCY_DIGEST_MISMATCH',
@@ -3047,6 +3275,7 @@ export function handleBotStateStage({ dshHome, body }) {
       botHomeDir,
       rootDigest: effectiveRootDigest,
       contentDigest: verifiedDigest,
+      ...(body.whaleDomain ? { domainDigest: body.whaleDomain.botStateDigest } : {}),
       fileCount: diskVerified.length,
     };
 
@@ -3063,6 +3292,7 @@ export function handleBotStateStage({ dshHome, body }) {
           contentDigest: verifiedDigest,
           ...(leaseEpoch !== undefined ? { leaseEpoch } : {}),
           files: diskVerified,
+          ...(body.whaleDomain ? { whaleDomain: body.whaleDomain, targetSessionId: body.targetSessionId } : {}),
           createdAtMs: Date.now(),
         },
         null,
@@ -3105,7 +3335,7 @@ export function handleBotStateStage({ dshHome, body }) {
  * atomically promotes files into `<dshHome>/<botHomeRel>`, updates durable fence,
  * and cleans up staging.
  */
-export function handleBotStateActivate({ dshHome, body }) {
+export function handleBotStateActivate({ dshHome, body, spaceId = process.env.WISLE_SPACE_ID }) {
   const operationId = assertSafeId(body?.operationId, 'operationId');
   const rootDigest = normalizeDigest(body?.rootDigest, 'rootDigest');
   if (!rootDigest) {
@@ -3197,41 +3427,7 @@ export function handleBotStateActivate({ dshHome, body }) {
     );
   }
 
-  mkdirSync(botHomeDir, { recursive: true });
-  const backups = [];
-  const newlyCreated = [];
-  try {
-    for (const file of preCheck) {
-      const srcPath = assertNoSymlinkUnder(dshHome, join(payloadDir, ...file.relPath.split('/')));
-      const destPath = assertNoSymlinkUnder(dshHome, join(botHomeDir, ...file.relPath.split('/')));
-      if (existsSync(destPath)) {
-        const bakPath = `${destPath}.bak.${process.pid}.${randomUUID()}`;
-        copyFileSync(destPath, bakPath);
-        backups.push({ destPath, bakPath });
-      } else {
-        newlyCreated.push(destPath);
-      }
-      atomicMoveFile(srcPath, destPath);
-    }
-
-    const postCheck = verifyBotFilesOnDisk(botHomeDir, dshHome, preCheck);
-    const postDigest = computeBotStateDigest(manifest.botId, botHomeRel, postCheck);
-    if (!sha256EqualHex(postDigest, manifest.contentDigest)) {
-      throw new SandboxPluginError(
-        500,
-        'VERIFICATION_FAILED',
-        'Activated bot state files failed post-promotion integrity verification',
-      );
-    }
-
-    for (const { bakPath } of backups) {
-      try {
-        rmSync(bakPath, { force: true });
-      } catch {
-        // Ignore backup cleanup error
-      }
-    }
-
+  function completeActivation(postCheck) {
     atomicWriteFile(
       fencePath,
       JSON.stringify(
@@ -3250,7 +3446,7 @@ export function handleBotStateActivate({ dshHome, body }) {
       ),
     );
 
-    rmSync(stagingDir, { recursive: true, force: true });
+
 
     const activationReceipt = {
       ok: true,
@@ -3263,6 +3459,7 @@ export function handleBotStateActivate({ dshHome, body }) {
       leaseEpoch,
       rootDigest,
       fileCount: postCheck.length,
+      ...(manifest.whaleDomain ? { domainDigest: manifest.whaleDomain.botStateDigest } : {}),
     };
 
     atomicWriteFile(
@@ -3286,7 +3483,62 @@ export function handleBotStateActivate({ dshHome, body }) {
       ),
     );
 
+    rmSync(stagingDir, { recursive: true, force: true });
     return activationReceipt;
+  }
+
+  if (manifest.whaleDomain) {
+    if (manifest.leaseEpoch !== leaseEpoch || !spaceId ||
+        existingReceipt?.receipt?.domainDigest !== manifest.whaleDomain.botStateDigest) {
+      throw new SandboxPluginError(409, 'BOT_STATE_INVALID', 'Bot activation identity mismatch');
+    }
+    botDatabase(dshHome);
+    const domain = { ...manifest.whaleDomain, files: preCheck.map((entry) => ({
+      ...entry,
+      contentBase64: readFileSync(assertNoSymlinkUnder(dshHome, join(payloadDir, entry.relPath))).toString('base64'),
+    })) };
+    return import('./bot-domain.mjs').then(async ({ activate }) => {
+      await activate({ dshHome, manifest, domain, spaceId });
+      return completeActivation(verifyBotFilesOnDisk(botHomeDir, dshHome, preCheck));
+    });
+  }
+
+  mkdirSync(botHomeDir, { recursive: true });
+  const backups = [];
+  const newlyCreated = [];
+  try {
+    for (const file of preCheck) {
+      const srcPath = assertNoSymlinkUnder(dshHome, join(payloadDir, ...file.relPath.split('/')));
+      const destPath = assertNoSymlinkUnder(dshHome, join(botHomeDir, ...file.relPath.split('/')));
+      if (existsSync(destPath)) {
+        const bakPath = `${destPath}.bak.${process.pid}.${randomUUID()}`;
+        copyFileSync(destPath, bakPath);
+        backups.push({ destPath, bakPath });
+      } else {
+        newlyCreated.push(destPath);
+      }
+      publishStagedFile(srcPath, destPath);
+    }
+
+    const postCheck = verifyBotFilesOnDisk(botHomeDir, dshHome, preCheck);
+    const postDigest = computeBotStateDigest(manifest.botId, botHomeRel, postCheck);
+    if (!sha256EqualHex(postDigest, manifest.contentDigest)) {
+      throw new SandboxPluginError(
+        500,
+        'VERIFICATION_FAILED',
+        'Activated bot state files failed post-promotion integrity verification',
+      );
+    }
+
+    for (const { bakPath } of backups) {
+      try {
+        rmSync(bakPath, { force: true });
+      } catch {
+        // Ignore backup cleanup error
+      }
+    }
+
+    return completeActivation(postCheck);
   } catch (err) {
     for (const createdPath of newlyCreated) {
       try {
@@ -3547,22 +3799,30 @@ export async function apply(ctx, applyOptions = {}) {
   const configuredSpaceId = (process.env.WISLE_SPACE_ID || '').trim();
   const configuredInternalToken = (process.env.WISLE_SANDBOX_INTERNAL_TOKEN || '').trim();
   const allowInsecureInternalAuth = process.env.WISLE_ALLOW_INSECURE_INTERNAL_AUTH === '1';
+  const rpcManifestPath = typeof applyOptions?.rpcManifestPath === 'string' && applyOptions.rpcManifestPath.trim()
+    ? applyOptions.rpcManifestPath.trim()
+    : undefined;
 
-  const [credMod, toolsMod, secretMod] = await Promise.all([
+  installSessionGuard(ctx, dshHome);
+  const prepareStop = trackPromptPublication(ctx);
+  const [credMod, toolsMod, agentToolsMod, secretMod] = await Promise.all([
     import(readVendorModule(vendorDir, 'dsh-cloud/lib/cloud-credential-decorator.js')),
     import(readVendorModule(vendorDir, 'dsh-cloud/lib/remote-device-tools.js')),
+    import(readVendorModule(vendorDir, 'dsh-cloud/lib/device-agent-tools.js')),
     import(readVendorModule(vendorDir, 'dsh-shared/lib/internal-secret.mjs')),
   ]);
 
-  let resolvedDefineTool = null;
-  try {
-    const req = createRequire(import.meta.url);
-    const dshToolsMod = req('@deepseek-ai/dsh-tools');
-    if (typeof dshToolsMod?.defineTool === 'function') {
-      resolvedDefineTool = dshToolsMod.defineTool;
+  let resolvedDefineTool = typeof applyOptions?.defineTool === 'function' ? applyOptions.defineTool : null;
+  if (!resolvedDefineTool) {
+    try {
+      const req = createRequire(import.meta.url);
+      const dshToolsMod = req('@deepseek-ai/dsh-tools');
+      if (typeof dshToolsMod?.defineTool === 'function') {
+        resolvedDefineTool = dshToolsMod.defineTool;
+      }
+    } catch {
+      // Fallback to remote-device-tools resolver
     }
-  } catch {
-    // Fallback to remote-device-tools resolver
   }
 
   let ResolvedLlmError = null;
@@ -3598,6 +3858,7 @@ export async function apply(ctx, applyOptions = {}) {
 
   let credHandle = null;
   let toolsHandle = null;
+  let agentToolsHandle = null;
 
   const ownerPeer = ctx.connection.createPeer({ principal: { kind: 'owner' } });
   const unregisterAuth = ctx.connection.authentication.register({
@@ -3655,6 +3916,13 @@ export async function apply(ctx, applyOptions = {}) {
     }
   }
 
+  // The Gateway service exists during Host setup, but its WebSocket route
+  // is installed only at appReady. Share the launcher's commit boundary so
+  // the very first subscription after /healthz can connect.
+  const launcher = ctx.get('appReady');
+  let gatewayReady = !launcher;
+  const cancelReady = launcher?.onReady(() => { gatewayReady = true; });
+
   function readCoreServicesReady() {
     const keys = [
       'tools',
@@ -3664,7 +3932,7 @@ export async function apply(ctx, applyOptions = {}) {
       'credentialsController',
       'typertGateway',
     ];
-    const readyServices = {};
+    const readyServices = { gatewayReady };
     for (const key of keys) {
       readyServices[key] = Boolean(ctx.get(key));
     }
@@ -3679,6 +3947,7 @@ export async function apply(ctx, applyOptions = {}) {
       const readyServices = readCoreServicesReady();
       const ready = Object.values(readyServices).every(Boolean);
       const liveToolNames = readLiveWisleToolNames();
+      const rpcHealth = readRpcHealthInfoSync(rpcManifestPath);
       sendJson(res, ready ? 200 : 503, {
         ok: ready,
         ready,
@@ -3688,6 +3957,8 @@ export async function apply(ctx, applyOptions = {}) {
         spaceId: bootstrapState.spaceId || configuredSpaceId,
         dshHome,
         uid: typeof process.getuid === 'function' ? process.getuid() : null,
+        sessionRpc: rpcHealth.sessionRpc,
+        rpcManifest: rpcHealth.manifestInfo,
         internalAuthConfigured: Boolean(configuredInternalToken),
         bootstrapped: Boolean(bootstrapState.bootstrappedAt),
         bootstrappedAt: bootstrapState.bootstrappedAt,
@@ -3742,8 +4013,10 @@ export async function apply(ctx, applyOptions = {}) {
 
       credHandle?.dispose?.();
       toolsHandle?.dispose?.();
+      agentToolsHandle?.dispose?.();
       credHandle = null;
       toolsHandle = null;
+      agentToolsHandle = null;
 
       secretMod.storeInternalSecrets([
         ['DSH_DESKTOP_INSTALL_TOKEN', controlToken],
@@ -3768,24 +4041,38 @@ export async function apply(ctx, applyOptions = {}) {
         ...(onMiss ? { onMiss } : {}),
       });
 
+      const sharedToolEnv = {
+        ...process.env,
+        WISLE_RUNNER_ISOLATED: '1',
+        WISLE_CLOUD_CONTROL_URL: controlUrl,
+        WISLE_SPACE_ID: targetSpaceId,
+        DSH_HARNESS_ROOT: process.env.DSH_HARNESS_ROOT || '/opt/wisle/harness',
+        NODE_PATH: process.env.NODE_PATH || '/opt/wisle/harness/node_modules',
+      };
       toolsHandle = toolsMod.registerRemoteDeviceTools(ctx, {
         token: controlToken,
-        env: {
-          ...process.env,
-          WISLE_RUNNER_ISOLATED: '1',
-          WISLE_CLOUD_CONTROL_URL: controlUrl,
-          WISLE_SPACE_ID: targetSpaceId,
-          DSH_HARNESS_ROOT: process.env.DSH_HARNESS_ROOT || '/opt/wisle/harness',
-          NODE_PATH: process.env.NODE_PATH || '/opt/wisle/harness/node_modules',
-        },
+        env: sharedToolEnv,
+        ...(resolvedDefineTool ? { defineTool: resolvedDefineTool } : {}),
+      });
+      agentToolsHandle = agentToolsMod.registerDeviceAgentTools(ctx, {
+        token: controlToken,
+        env: sharedToolEnv,
         ...(resolvedDefineTool ? { defineTool: resolvedDefineTool } : {}),
       });
 
-      const toolsReady = await Promise.race([
-        toolsHandle.ready.catch(() => false),
-        new Promise((resolveTimeout) => {
-          setTimeout(() => resolveTimeout(false), 5000).unref();
-        }),
+      const [toolsReady, agentToolsReady] = await Promise.all([
+        Promise.race([
+          toolsHandle.ready.catch(() => false),
+          new Promise((resolveTimeout) => {
+            setTimeout(() => resolveTimeout(false), 5000).unref();
+          }),
+        ]),
+        Promise.race([
+          agentToolsHandle.ready.catch(() => false),
+          new Promise((resolveTimeout) => {
+            setTimeout(() => resolveTimeout(false), 5000).unref();
+          }),
+        ]),
       ]);
       const liveToolNames = readLiveWisleToolNames();
 
@@ -3793,7 +4080,7 @@ export async function apply(ctx, applyOptions = {}) {
       bootstrapState.controlUrl = controlUrl;
       bootstrapState.spaceId = targetSpaceId;
       bootstrapState.credActive = Boolean(credHandle?.active);
-      bootstrapState.toolsActive = Boolean(toolsReady && toolsHandle?.active);
+      bootstrapState.toolsActive = Boolean(toolsReady && toolsHandle?.active && agentToolsReady && agentToolsHandle?.active);
       bootstrapState.toolNames = liveToolNames;
 
       sendJson(res, 200, {
@@ -3804,6 +4091,22 @@ export async function apply(ctx, applyOptions = {}) {
         toolCount: liveToolNames.length,
         toolNames: liveToolNames,
       });
+    },
+  });
+
+  const unregisterPrepareStop = ctx.webServer.register({
+    kind: 'exact',
+    path: '/_wisle/runtime/prepare-stop',
+    auth: 'anonymous',
+    async handler(req, res) {
+      if (req.method !== 'POST') return sendJson(res, 405, { ok: false });
+      if (!guardInternalRoute(req, res)) return;
+      try {
+        const ready = await prepareStop();
+        sendJson(res, ready ? 200 : 409, ready ? { ok: true } : { ok: false, code: 'SESSION_BUSY' });
+      } catch (err) {
+        sendErrorResponse(res, err, 'Could not persist session inputs');
+      }
     },
   });
 
@@ -3835,7 +4138,8 @@ export async function apply(ctx, applyOptions = {}) {
           sessionQuery: ctx.get('sessionQuery'),
           body,
         });
-        sendJson(res, 200, result);
+        const published = await publishProjectSession(ctx.get('workspaceRegistry'), dshHome, result);
+        sendJson(res, 200, published);
       } catch (err) {
         sendErrorResponse(res, err, 'Session materialization failed');
       }
@@ -3864,7 +4168,7 @@ export async function apply(ctx, applyOptions = {}) {
 
       try {
         const result = await handleExportActiveSession({
-          dshHome,
+          ctx, dshHome,
           workspaceRoot,
           sessionQuery: ctx.get('sessionQuery'),
           body,
@@ -3903,7 +4207,8 @@ export async function apply(ctx, applyOptions = {}) {
           sessionQuery: ctx.get('sessionQuery'),
           body,
         });
-        sendJson(res, 200, result);
+        const published = await publishProjectSession(ctx.get('workspaceRegistry'), dshHome, result);
+        sendJson(res, 200, published);
       } catch (err) {
         sendErrorResponse(res, err, 'Session activation failed');
       }
@@ -3931,7 +4236,7 @@ export async function apply(ctx, applyOptions = {}) {
       }
 
       try {
-        const result = handleDiscardStaging({ dshHome, body });
+        const result = await discardTransfer({ dshHome, body });
         sendJson(res, 200, result);
       } catch (err) {
         sendErrorResponse(res, err, 'Session staging discard failed');
@@ -3994,7 +4299,7 @@ export async function apply(ctx, applyOptions = {}) {
       }
 
       try {
-        const result = handleBotStateStage({ dshHome, body });
+        const result = await stageBotTransfer({ dshHome, body });
         sendJson(res, 200, result);
       } catch (err) {
         sendErrorResponse(res, err, 'Bot state staging failed');
@@ -4023,7 +4328,7 @@ export async function apply(ctx, applyOptions = {}) {
       }
 
       try {
-        const result = handleBotStateActivate({ dshHome, body });
+        const result = await handleBotStateActivate({ dshHome, body });
         sendJson(res, 200, result);
       } catch (err) {
         sendErrorResponse(res, err, 'Bot state activation failed');
@@ -4052,7 +4357,7 @@ export async function apply(ctx, applyOptions = {}) {
       }
 
       try {
-        const result = handleBotStateExport({ dshHome, body });
+        const result = await exportBotTransfer({ dshHome, body });
         sendJson(res, 200, result);
       } catch (err) {
         sendErrorResponse(res, err, 'Bot state export failed');
@@ -4126,10 +4431,14 @@ export async function apply(ctx, applyOptions = {}) {
   });
 
   ctx.effect(() => async () => {
+    gatewayReady = false;
+    cancelReady?.();
     credHandle?.dispose?.();
     toolsHandle?.dispose?.();
+    agentToolsHandle?.dispose?.();
     credHandle = null;
     toolsHandle = null;
+    agentToolsHandle = null;
     secretMod.storeInternalSecrets([]);
     await Promise.allSettled([
       Promise.resolve(unregisterWorkspaceList()),
@@ -4142,6 +4451,7 @@ export async function apply(ctx, applyOptions = {}) {
       Promise.resolve(unregisterActivate()),
       Promise.resolve(unregisterExportActive()),
       Promise.resolve(unregisterMaterialize()),
+      Promise.resolve(unregisterPrepareStop()),
       Promise.resolve(unregisterBootstrap()),
       Promise.resolve(unregisterHealthz()),
       Promise.resolve(unregisterAuth()),

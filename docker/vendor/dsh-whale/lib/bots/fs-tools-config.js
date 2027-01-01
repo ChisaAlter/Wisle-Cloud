@@ -38,6 +38,16 @@ const KNOWN_TOOL_SERVER_KEYS = new Set([
   'command', 'args', 'env', 'disabled', 'enabled',
 ]);
 
+/** @param {Record<string, any>} obj */
+function sortRecordKeys(obj) {
+  /** @type {Record<string, any>} */
+  const out = {};
+  for (const key of Object.keys(obj).sort()) {
+    out[key] = obj[key];
+  }
+  return out;
+}
+
 /**
  * Deterministically stringify credential map for version hashing (sorted keys).
  * @param {Record<string, any> | null} creds
@@ -48,13 +58,12 @@ function canonicalCredentialsFingerprint(creds) {
   const sorted = {};
   for (const key of Object.keys(creds).sort()) {
     const val = creds[key];
-    if (val && typeof val === 'object' && val.headers && typeof val.headers === 'object') {
-      /** @type {Record<string, any>} */
-      const sortedHeaders = {};
-      for (const hk of Object.keys(val.headers).sort()) {
-        sortedHeaders[hk] = val.headers[hk];
-      }
-      sorted[key] = { ...val, headers: sortedHeaders };
+    if (val && typeof val === 'object') {
+      sorted[key] = {
+        ...val,
+        ...(val.headers && typeof val.headers === 'object' ? { headers: sortRecordKeys(val.headers) } : {}),
+        ...(val.env && typeof val.env === 'object' ? { env: sortRecordKeys(val.env) } : {}),
+      };
     } else {
       sorted[key] = val;
     }
@@ -100,6 +109,32 @@ function indexExistingToolUnknownFields(existingServers) {
   return byName;
 }
 
+/** @param {any} value */
+function hasNonEmptyRecord(value) {
+  return Boolean(value && typeof value === 'object' && !Array.isArray(value) && Object.keys(value).length > 0);
+}
+
+/** @param {Record<string, any>} copy @param {string} botId @param {Record<string, any>} existingCreds @param {Record<string, any>} nextCreds */
+function extractServerCredentials(copy, botId, existingCreds, nextCreds) {
+  const hasHeaders = hasNonEmptyRecord(copy.headers);
+  const hasEnv = hasNonEmptyRecord(copy.env);
+  if (hasHeaders || hasEnv) {
+    const rawCred = typeof copy.credential === 'string' ? copy.credential.trim() : '';
+    const credId = rawCred || `cred_${sha256Hex(`${botId}:${copy.name ?? copy.url ?? copy.command ?? crypto.randomUUID()}`).slice(0, 16)}`;
+    const prevEntry = existingCreds[credId] && typeof existingCreds[credId] === 'object' ? existingCreds[credId] : {};
+    nextCreds[credId] = {
+      ...prevEntry,
+      ...(hasHeaders ? { headers: { ...copy.headers } } : {}),
+      ...(hasEnv ? { env: { ...copy.env } } : {}),
+    };
+    copy.credential = credId;
+  } else if (typeof copy.credential === 'string' && existingCreds[copy.credential]) {
+    nextCreds[copy.credential] = existingCreds[copy.credential];
+  }
+  delete copy.headers;
+  delete copy.env;
+}
+
 /**
  * @param {any[]} inputServers
  * @param {string} botId
@@ -116,18 +151,7 @@ function sanitizeToolServers(inputServers, botId, existingUnknownByName, existin
       ? (existingUnknownByName.get(server.name) ?? {})
       : {};
     const copy = { ...preservedUnknown, ...server };
-    const hasHeaders = copy.headers && typeof copy.headers === 'object' && Object.keys(copy.headers).length > 0;
-    if (hasHeaders) {
-      const credId = typeof copy.credential === 'string' && copy.credential.trim()
-        ? copy.credential.trim()
-        : `cred_${sha256Hex(`${botId}:${copy.name ?? copy.url ?? crypto.randomUUID()}`).slice(0, 16)}`;
-      nextCreds[credId] = { headers: { ...copy.headers } };
-      delete copy.headers;
-      copy.credential = credId;
-    } else if (typeof copy.credential === 'string' && existingCreds[copy.credential]) {
-      nextCreds[copy.credential] = existingCreds[copy.credential];
-      delete copy.headers;
-    }
+    extractServerCredentials(copy, botId, existingCreds, nextCreds);
     sanitizedServers.push(copy);
   }
   return { sanitizedServers, nextCreds };
