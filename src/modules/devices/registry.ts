@@ -461,6 +461,36 @@ export class DeviceTunnelRegistry {
     return this.broadcastToUser(ownerUserId, frame);
   }
 
+  broadcastStandingGrantRevoked(event: {
+    spaceId: string;
+    grantId: string;
+    deviceId: string | null;
+    revokedAtMs: number;
+  }): number {
+    const frame: Record<string, unknown> = {
+      type: 'standing_grant.revoked',
+      spaceId: event.spaceId,
+      grantId: event.grantId,
+      deviceId: event.deviceId,
+      revokedAtMs: event.revokedAtMs,
+    };
+    if (event.deviceId) {
+      const conn = this.connections.get(event.deviceId);
+      if (!conn || conn.spaceId !== event.spaceId) {
+        return 0;
+      }
+      return this.sendFrameToDevice(event.deviceId, frame) ? 1 : 0;
+    }
+    let sent = 0;
+    for (const conn of this.connections.values()) {
+      if (conn.spaceId !== event.spaceId) continue;
+      if (this.sendFrameToDevice(conn.deviceId, frame)) {
+        sent += 1;
+      }
+    }
+    return sent;
+  }
+
   getOnlineState(deviceId: string): DeviceOnlineState | null {
     const conn = this.connections.get(deviceId);
     if (!conn || conn.socket.readyState !== 1) return null;

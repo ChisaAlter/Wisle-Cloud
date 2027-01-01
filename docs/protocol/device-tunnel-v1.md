@@ -150,6 +150,7 @@ X-Wisle-Protocol-Version: 1.0
 ```
 
 #### (5) `rpc.request`（Cloud -> Device）
+`standingGrantId`（可选）填写**云端** `standing-grant` 编号（对应桌面本机记录的 `remoteGrantId`）。云端在向设备派发带 `standingGrantId` 的请求前，会复核该授权是否有效、未撤销、未过期、绑定了目标设备且工具/级别/范围匹配，任一条件不满足则返回 `403 DEVICE_TRUST_DENIED` 而不下发给设备。
 ```json
 {
   "type": "rpc.request",
@@ -209,6 +210,18 @@ X-Wisle-Protocol-Version: 1.0
     "code": "DEVICE_TRUST_DENIED",
     "message": "Operation denied by enforce mode without user confirmation"
   }
+}
+```
+
+#### (9) `standing_grant.revoked`（Cloud -> Device，免审批授权撤销通知）
+当云端首次撤销某条 `standing-grant` 时下发（`grantId` 为云端编号，对应桌面端 `remoteGrantId`）：若授权绑定了 `deviceId`，仅发给该空间内对应的在线设备；若 `deviceId` 为 `null`，则发给该空间内全部在线设备。
+```json
+{
+  "type": "standing_grant.revoked",
+  "spaceId": "spc_01J...",
+  "grantId": "sg_01J...",
+  "deviceId": "dev_01J...",
+  "revokedAtMs": 1796101234567
 }
 ```
 

@@ -1,9 +1,15 @@
-import { and, eq, isNull } from 'drizzle-orm';
+import { and, eq, gt, isNull, lte } from 'drizzle-orm';
 import type { SqliteDb } from '../../db/index.js';
-import { confirmationRequests, standingGrants } from '../../db/schema.js';
+import { confirmationRequests, devices, standingGrants } from '../../db/schema.js';
 import { AppError } from '../../shared/errors.js';
 import type { BotPlacementService } from '../bots/placement-service.js';
 import { IdentityService, newId } from '../identity/service.js';
+import {
+  matchesStandingGrantCommandPrefixes,
+  matchesStandingGrantPathPrefixes,
+  validateLocalAttestation,
+  validateStandingGrantPolicy,
+} from './standing-grant-policy.js';
 
 export const MAX_STANDING_GRANT_MS = 30 * 24 * 60 * 60 * 1000;
 
@@ -56,11 +62,20 @@ export interface VerifyStandingGrantInput {
   requiredTier?: 'read-only' | 'run' | 'computer-use';
   path?: string;
   command?: string;
+  requireDeviceBinding?: boolean;
+}
+
+export interface StandingGrantRevokedEvent {
+  spaceId: string;
+  grantId: string;
+  deviceId: string | null;
+  revokedAtMs: number;
 }
 
 export class ConfirmationService {
   private onResolvedHook?: (item: CloudConfirmationView) => void;
   private onAskedHook?: (item: CloudConfirmationView) => void;
+  private onStandingGrantRevokedHook?: (event: StandingGrantRevokedEvent) => void;
   private readonly now: () => number;
   private botPlacements?: BotPlacementService;
 
@@ -80,9 +95,42 @@ export class ConfirmationService {
   setHooks(hooks: {
     onAsked?: (item: CloudConfirmationView) => void;
     onResolved?: (item: CloudConfirmationView) => void;
+    onStandingGrantRevoked?: (event: StandingGrantRevokedEvent) => void;
   }): void {
     this.onAskedHook = hooks.onAsked;
     this.onResolvedHook = hooks.onResolved;
+    this.onStandingGrantRevokedHook = hooks.onStandingGrantRevoked;
+  }
+
+  private expirePendingRequests(
+    spaceId: string,
+    opts: { approvalId?: string; now?: number } = {},
+  ): number {
+    const now = opts.now ?? this.now();
+    const conditions = [
+      eq(confirmationRequests.spaceId, spaceId),
+      eq(confirmationRequests.status, 'pending'),
+      lte(confirmationRequests.expiresAtMs, now),
+    ];
+    if (opts.approvalId) {
+      conditions.push(eq(confirmationRequests.id, opts.approvalId));
+    }
+
+    const expiredRows = this.db
+      .update(confirmationRequests)
+      .set({
+        status: 'unavailable',
+        decidedAtMs: now,
+        decidedVia: 'expired',
+      })
+      .where(and(...conditions))
+      .returning()
+      .all();
+
+    for (const row of expiredRows) {
+      this.onResolvedHook?.(this.toView(row));
+    }
+    return expiredRows.length;
   }
 
   private toView(row: typeof confirmationRequests.$inferSelect): CloudConfirmationView {
@@ -174,6 +222,8 @@ export class ConfirmationService {
 
   listPending(actorUserId: string, spaceId: string): CloudConfirmationView[] {
     this.identity.resolveExecutionContext(actorUserId, spaceId);
+    const now = this.now();
+    this.expirePendingRequests(spaceId, { now });
     const rows = this.db
       .select()
       .from(confirmationRequests)
@@ -181,6 +231,7 @@ export class ConfirmationService {
         and(
           eq(confirmationRequests.spaceId, spaceId),
           eq(confirmationRequests.status, 'pending'),
+          gt(confirmationRequests.expiresAtMs, now),
         ),
       )
       .all();
@@ -202,7 +253,12 @@ export class ConfirmationService {
     | { status: 'accepted'; outcome: ConfirmationStatus; item: CloudConfirmationView }
     | { status: 'already-resolved'; outcome: ConfirmationStatus; item: CloudConfirmationView }
     | { status: 'not-pending' } {
-    this.identity.resolveExecutionContext(actorUserId, spaceId, { requireWrite: true });
+    const execCtx = this.identity.resolveExecutionContext(actorUserId, spaceId, {
+      requireWrite: true,
+    });
+
+    const now = this.now();
+    this.expirePendingRequests(spaceId, { approvalId, now });
 
     const existing = this.db
       .select()
@@ -215,6 +271,30 @@ export class ConfirmationService {
     if (!existing) {
       return { status: 'not-pending' };
     }
+
+    const canRespond =
+      actorUserId === existing.actorUserId ||
+      execCtx.role === 'owner' ||
+      execCtx.role === 'admin';
+    if (!canRespond) {
+      throw new AppError({
+        code: 'RBAC_SPACE_ACCESS_DENIED',
+        status: 403,
+        message: 'Only the request initiator, space admin, or space owner can respond to this confirmation',
+      });
+    }
+
+    if (existing.kind === 'tool_approval' && input.decision === 'snooze') {
+      throw new AppError({
+        code: 'VALIDATION_ERROR',
+        status: 400,
+        message: 'Tool approval requests cannot be snoozed',
+      });
+    }
+
+    if (existing.status === 'unavailable' || existing.status === 'cancelled') {
+      return { status: 'not-pending' };
+    }
     if (existing.status !== 'pending') {
       return {
         status: 'already-resolved',
@@ -224,7 +304,6 @@ export class ConfirmationService {
     }
 
     const nextStatus: ConfirmationStatus = input.decision === 'snooze' ? 'snoozed' : input.decision;
-    const now = this.now();
     const updated = this.db
       .update(confirmationRequests)
       .set({
@@ -233,7 +312,13 @@ export class ConfirmationService {
         decidedVia: input.via ?? 'rest',
         decidedAtMs: now,
       })
-      .where(and(eq(confirmationRequests.id, approvalId), eq(confirmationRequests.status, 'pending')))
+      .where(
+        and(
+          eq(confirmationRequests.id, approvalId),
+          eq(confirmationRequests.status, 'pending'),
+          gt(confirmationRequests.expiresAtMs, now),
+        ),
+      )
       .run();
 
     const current = this.db
@@ -244,6 +329,9 @@ export class ConfirmationService {
     const view = this.toView(current);
 
     if (updated.changes !== 1) {
+      if (view.status === 'unavailable' || view.status === 'cancelled') {
+        return { status: 'not-pending' };
+      }
       return { status: 'already-resolved', outcome: view.status, item: view };
     }
 
@@ -426,6 +514,13 @@ export class ConfirmationService {
         message: `Standing grant ${grantId} is scoped to bot ${row.botId}, not ${input.botId}`,
       });
     }
+    if (input.requireDeviceBinding && !row.deviceId) {
+      throw new AppError({
+        code: 'AUTH_FORBIDDEN',
+        status: 403,
+        message: `Standing grant ${grantId} is not bound to a device`,
+      });
+    }
     if (row.deviceId && input.deviceId !== row.deviceId) {
       throw new AppError({
         code: 'AUTH_FORBIDDEN',
@@ -465,31 +560,24 @@ export class ConfirmationService {
     }
 
     const pathPrefixes = JSON.parse(row.pathPrefixesJson) as string[];
-    if (pathPrefixes.length > 0) {
-      const normalizedPath = (input.path ?? '').replace(/\\/g, '/');
-      const matchedPath = pathPrefixes.some((prefix) =>
-        normalizedPath.startsWith(prefix.replace(/\\/g, '/')),
-      );
-      if (!normalizedPath || !matchedPath) {
-        throw new AppError({
-          code: 'AUTH_FORBIDDEN',
-          status: 403,
-          message: `Path '${input.path ?? ''}' is outside standing grant ${grantId} pathPrefixes`,
-        });
-      }
+    if (pathPrefixes.length > 0 && !matchesStandingGrantPathPrefixes(pathPrefixes, input.path)) {
+      throw new AppError({
+        code: 'AUTH_FORBIDDEN',
+        status: 403,
+        message: `Path '${input.path ?? ''}' is outside standing grant ${grantId} pathPrefixes`,
+      });
     }
 
     const commandPrefixes = JSON.parse(row.commandPrefixesJson) as string[];
-    if (commandPrefixes.length > 0) {
-      const trimmedCmd = (input.command ?? '').trim();
-      const matchedCmd = commandPrefixes.some((prefix) => trimmedCmd.startsWith(prefix));
-      if (!trimmedCmd || !matchedCmd) {
-        throw new AppError({
-          code: 'AUTH_FORBIDDEN',
-          status: 403,
-          message: `Command is outside standing grant ${grantId} commandPrefixes`,
-        });
-      }
+    if (
+      commandPrefixes.length > 0 &&
+      !matchesStandingGrantCommandPrefixes(commandPrefixes, input.command)
+    ) {
+      throw new AppError({
+        code: 'AUTH_FORBIDDEN',
+        status: 403,
+        message: `Command is outside standing grant ${grantId} commandPrefixes`,
+      });
     }
 
     return {
@@ -539,15 +627,43 @@ export class ConfirmationService {
         message: 'Device-scoped run standing grants require native dialog localAttestation',
       });
     }
-    if (input.toolAllowlist.length === 0 || input.toolAllowlist.includes('*')) {
-      throw new AppError({
-        code: 'VALIDATION_ERROR',
-        status: 400,
-        message: 'Standing grant toolAllowlist must be explicit and non-wildcard',
-      });
-    }
+
+    validateStandingGrantPolicy({
+      deviceId: input.deviceId,
+      logicalRepoKey: input.logicalRepoKey,
+      allowedTier: input.allowedTier,
+      toolAllowlist: input.toolAllowlist,
+      pathPrefixes: input.pathPrefixes,
+      commandPrefixes: input.commandPrefixes,
+    });
 
     const now = this.now();
+
+    if (input.deviceId) {
+      const device = this.db
+        .select()
+        .from(devices)
+        .where(and(eq(devices.id, input.deviceId), eq(devices.spaceId, spaceId)))
+        .get();
+      if (!device) {
+        throw new AppError({
+          code: 'DEVICE_NOT_FOUND',
+          status: 404,
+          message: `Device ${input.deviceId} not found in space ${spaceId}`,
+        });
+      }
+      if (device.revokedAtMs !== null || !device.sealIntact || device.ownerUserId !== actorUserId) {
+        throw new AppError({
+          code: 'DEVICE_TRUST_DENIED',
+          status: 403,
+          message: 'Standing grant cannot be issued for this device',
+        });
+      }
+      if (input.allowedTier === 'run') {
+        validateLocalAttestation(input.localAttestation, now);
+      }
+    }
+
     const expiresAtMs = now + Math.min(MAX_STANDING_GRANT_MS, input.ttlDays * 86_400_000);
     const grantId = newId('sg');
 
@@ -599,13 +715,53 @@ export class ConfirmationService {
     }));
   }
 
-  revokeStandingGrant(actorUserId: string, spaceId: string, grantId: string): { revoked: true } {
+  revokeStandingGrant(
+    actorUserId: string,
+    spaceId: string,
+    grantId: string,
+  ): { revoked: true } | { revoked: false; alreadyRevoked: true } {
     this.identity.resolveExecutionContext(actorUserId, spaceId, { requireAdmin: true });
-    this.db
+    const now = this.now();
+    const updated = this.db
       .update(standingGrants)
-      .set({ revokedAtMs: this.now() })
+      .set({ revokedAtMs: now })
+      .where(
+        and(
+          eq(standingGrants.id, grantId),
+          eq(standingGrants.spaceId, spaceId),
+          isNull(standingGrants.revokedAtMs),
+        ),
+      )
+      .returning()
+      .all();
+
+    if (updated.length === 1) {
+      const revokedRow = updated[0]!;
+      try {
+        this.onStandingGrantRevokedHook?.({
+          spaceId,
+          grantId,
+          deviceId: revokedRow.deviceId ?? null,
+          revokedAtMs: now,
+        });
+      } catch {
+        // Notification failure does not affect revocation result
+      }
+      return { revoked: true };
+    }
+
+    const existing = this.db
+      .select({ id: standingGrants.id })
+      .from(standingGrants)
       .where(and(eq(standingGrants.id, grantId), eq(standingGrants.spaceId, spaceId)))
-      .run();
-    return { revoked: true };
+      .get();
+    if (!existing) {
+      throw new AppError({
+        code: 'VALIDATION_ERROR',
+        status: 404,
+        message: `Standing grant ${grantId} not found in space ${spaceId}`,
+      });
+    }
+    return { revoked: false, alreadyRevoked: true };
   }
 }

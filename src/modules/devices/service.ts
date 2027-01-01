@@ -50,7 +50,9 @@ import {
   assertDeviceVersionGate,
   resolveDeviceMethodTier,
   type DeviceTrustMode,
+  type PermissionTier,
 } from './version-gate.js';
+import { extractDeviceRpcStandingGrantScope } from '../runtime/standing-grant-policy.js';
 
 export type ServerDeviceStatus = 'online_idle' | 'busy' | 'paired_offline' | 'revoked';
 
@@ -354,10 +356,23 @@ function formatRevokeCloseReason(reason: string): string {
   return /second[-_]factor/i.test(reason) ? 'DEVICE_REVOKED:second-factor' : 'DEVICE_REVOKED';
 }
 
+export type DeviceStandingGrantVerifier = (input: {
+  actorUserId: string;
+  spaceId: string;
+  grantId: string;
+  deviceId: string;
+  toolName: string;
+  requiredTier: PermissionTier;
+  logicalRepoKey?: string | null;
+  path?: string;
+  command?: string;
+}) => void;
+
 export interface DevicesServiceOptions {
   registryOptions?: DeviceTunnelRegistryOptions;
   liveShare?: LiveShareGateway;
   broadcaster?: DeviceEventBroadcaster;
+  standingGrantVerifier?: DeviceStandingGrantVerifier;
 }
 
 export class DevicesService {
@@ -368,6 +383,7 @@ export class DevicesService {
   private hooks: DevicesServiceHooks = {};
   private liveShare?: LiveShareGateway;
   private broadcaster?: DeviceEventBroadcaster;
+  private standingGrantVerifier?: DeviceStandingGrantVerifier;
   private lastDeviceEventAtMs = 0;
 
   constructor(
@@ -379,6 +395,7 @@ export class DevicesService {
     this.now = options.registryOptions?.now ?? (() => Date.now());
     this.liveShare = options.liveShare;
     this.broadcaster = options.broadcaster;
+    this.standingGrantVerifier = options.standingGrantVerifier;
     const userOnStale = options.registryOptions?.onStaleDisconnected;
     this.registry = new DeviceTunnelRegistry({
       maxInFlightRpcsPerDevice: this.config.maxInFlightRpcsPerDevice,
@@ -404,6 +421,10 @@ export class DevicesService {
 
   setEventBroadcaster(broadcaster: DeviceEventBroadcaster): void {
     this.broadcaster = broadcaster;
+  }
+
+  setStandingGrantVerifier(verifier: DeviceStandingGrantVerifier): void {
+    this.standingGrantVerifier = verifier;
   }
 
   private nextDeviceEventTs(): number {
@@ -1393,6 +1414,49 @@ export class DevicesService {
         status: 403,
         message: 'Only the device owner can create a session on this device',
       });
+    }
+
+    if (input.standingGrantId) {
+      if (!this.standingGrantVerifier) {
+        throw new AppError({
+          code: 'DEVICE_TRUST_DENIED',
+          status: 403,
+          message: 'Standing grant verifier is not configured',
+          details: { reason: 'STANDING_GRANT_VERIFIER_UNAVAILABLE' },
+        });
+      }
+      const extracted = extractDeviceRpcStandingGrantScope(input.method, input.params);
+      if (!extracted.ok) {
+        throw new AppError({
+          code: 'DEVICE_TRUST_DENIED',
+          status: 403,
+          message: extracted.message,
+          details: { reason: extracted.reason },
+        });
+      }
+      try {
+        this.standingGrantVerifier({
+          actorUserId: execCtx.actorUserId,
+          spaceId: row.spaceId,
+          grantId: input.standingGrantId,
+          deviceId: row.id,
+          toolName: input.method,
+          requiredTier: permissionTier,
+          logicalRepoKey: extracted.logicalRepoKey,
+          path: extracted.path,
+          command: extracted.command,
+        });
+      } catch (err) {
+        const reason = err instanceof AppError ? err.code : 'STANDING_GRANT_DENIED';
+        const message =
+          err instanceof AppError ? err.message : 'Standing grant verification failed';
+        throw new AppError({
+          code: 'DEVICE_TRUST_DENIED',
+          status: 403,
+          message,
+          details: { reason },
+        });
+      }
     }
 
     return this.registry.dispatchRpc({
