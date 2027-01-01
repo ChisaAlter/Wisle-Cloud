@@ -1,5 +1,6 @@
 import { execFile } from 'node:child_process';
 import { trackPromptPublication } from './prompt-publication.mjs';
+import { readRpcHealthInfoSync } from './rpc-manifest.mjs';
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import {
   chmodSync,
@@ -3798,6 +3799,9 @@ export async function apply(ctx, applyOptions = {}) {
   const configuredSpaceId = (process.env.WISLE_SPACE_ID || '').trim();
   const configuredInternalToken = (process.env.WISLE_SANDBOX_INTERNAL_TOKEN || '').trim();
   const allowInsecureInternalAuth = process.env.WISLE_ALLOW_INSECURE_INTERNAL_AUTH === '1';
+  const rpcManifestPath = typeof applyOptions?.rpcManifestPath === 'string' && applyOptions.rpcManifestPath.trim()
+    ? applyOptions.rpcManifestPath.trim()
+    : undefined;
 
   installSessionGuard(ctx, dshHome);
   const prepareStop = trackPromptPublication(ctx);
@@ -3943,6 +3947,7 @@ export async function apply(ctx, applyOptions = {}) {
       const readyServices = readCoreServicesReady();
       const ready = Object.values(readyServices).every(Boolean);
       const liveToolNames = readLiveWisleToolNames();
+      const rpcHealth = readRpcHealthInfoSync(rpcManifestPath);
       sendJson(res, ready ? 200 : 503, {
         ok: ready,
         ready,
@@ -3952,6 +3957,8 @@ export async function apply(ctx, applyOptions = {}) {
         spaceId: bootstrapState.spaceId || configuredSpaceId,
         dshHome,
         uid: typeof process.getuid === 'function' ? process.getuid() : null,
+        sessionRpc: rpcHealth.sessionRpc,
+        rpcManifest: rpcHealth.manifestInfo,
         internalAuthConfigured: Boolean(configuredInternalToken),
         bootstrapped: Boolean(bootstrapState.bootstrappedAt),
         bootstrappedAt: bootstrapState.bootstrappedAt,

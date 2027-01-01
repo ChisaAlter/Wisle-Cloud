@@ -35,6 +35,16 @@ npm test
 node --env-file=.env dist/server.js
 ```
 
+## 沙箱镜像契约、本地构建与验收
+
+沙箱镜像基于公开 `@deepseek-ai/dsh`（版本固定于 `docker/Dockerfile.sandbox`），共享桌面 RPC 契约副本位于 `docker/wisle-sandbox-plugin/rpc-contract.json` 与 `rpc-signature.mjs`，须与桌面仓库 `scripts/cloud-rpc/` 对应文件保持一致。
+
+- **契约与签名校验**：`npm run check:sandbox-contract` 校验契约策略、`Dockerfile.sandbox` 静态约束，并在临时目录安装生产固定版本 `@deepseek-ai/dsh` 的控制器声明，核对全部 14 个必需方法（含 `session/page`）签名均命中 `contract.wire`（同时运行缺失 `session/page` 与篡改签名的负面对照）。镜像构建期也会执行 `verify-runtime.mjs`。
+- **清单与能力上报**：构建期生成 `/opt/wisle/harness/rpc-manifest.json`，并由插件 `/healthz` 返回与其一致的 `sessionRpc` 及 `rpcManifest` 信息。能力声明严格按已安装控制器方法推导：`0.3.0-rc.4` 未实现的 `session/ensureBlank`、`session/readOpen`、`session/readPage` 一律声明为不支持（`ensureBlank: false`、`readOpen: false`、`sessionReadMode: 'legacyFollow'`），由客户端按契约回退到 `session/create` / `session/follow` / `session/page`。镜像构建末期会在非 root 用户下启动真实运行时执行自检探针。
+- **本地构建（默认，不推送）**：`node scripts/build-sandbox-image.mjs --tag wisle-sandbox-local:test` 仅在本机构建并加载镜像，默认绝不推送任何镜像或仓库；`--dry-run` 仅输出静态校验与构建计划，不调用 Docker。
+- **`--push` 先验后推**：`node scripts/build-sandbox-image.mjs --tag <registry>/<image>:<tag> --push` 不会把 `--push` 传给 `docker build`；它先在本机构建镜像并解析镜像 ID，再以 `--network none` 启动仅引用该镜像 ID 的一次性容器执行镜像内 RPC 验收探针（核容器镜像 ID 一致、清理测试容器），随后复核标签仍指向同一镜像 ID，全部通过后才执行 `docker push <tag>`。任一环节失败或标签在验收期间被改动都会拒绝推送。
+- **CI 与部署边界**：`.github/workflows/ci.yml` 在 `pull_request` 与 `push` 到 `main` 时运行 typecheck、build、全量 vitest、契约/签名校验、Dockerfile 静态检查以及本机 docker build + 无网络镜像内探针；工作流仅声明 `permissions: contents: read` 且 `persist-credentials: false`，不登录任何镜像仓库、不推送镜像、不部署服务。合并 PR 到 `main` 不会自动更新线上 VPS（生产部署为人工拉取代码并重启 systemd 服务）。
+
 ## 开源协议
 
 本仓库代码按 [MIT License](LICENSE) 开源发布。

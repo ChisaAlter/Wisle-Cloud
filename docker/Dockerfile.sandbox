@@ -38,7 +38,12 @@ RUN node --input-type=module -e "\
   req.resolve('@deepseek-ai/dsh-tools'); \
   const { verifySandboxRuntime } = await import('./node_modules/wisle-sandbox-plugin/verify-runtime.mjs'); \
   await verifySandboxRuntime(); \
-"
+  const assert = (await import('node:assert/strict')).default; \
+  const { writeRpcManifest, verifyRpcManifestAgainstContract, readRpcHealthInfoSync } = await import('./node_modules/wisle-sandbox-plugin/rpc-manifest.mjs'); \
+  const { path: manifestPath, manifest } = await writeRpcManifest({ pathOrUrl: '/opt/wisle/harness/rpc-manifest.json' }); \
+  const sessionRpc = verifyRpcManifestAgainstContract(manifest); \
+  assert.deepEqual(readRpcHealthInfoSync(manifestPath).sessionRpc, sessionRpc); \
+" && chown wisle:wisle /opt/wisle/harness/rpc-manifest.json
 
 ENV HOME=/home/wisle \
     DSH_HOME=/home/wisle/.dsh \
@@ -55,5 +60,8 @@ EXPOSE 8788
 
 USER wisle
 WORKDIR /home/wisle/.dsh/workspace
+
+# Build-time boot probe of the real non-root sandbox runtime and manifest capabilities
+RUN node /opt/wisle/harness/node_modules/wisle-sandbox-plugin/image-probe.mjs --self-check
 
 ENTRYPOINT ["/usr/bin/tini", "--", "node", "/opt/wisle/sandbox-entrypoint.mjs"]

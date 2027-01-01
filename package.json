@@ -19,7 +19,8 @@
     "typecheck": "tsc --noEmit",
     "db:migrate:pg": "tsx scripts/db-migrate-pg.ts",
     "test": "vitest run",
-    "test:watch": "vitest"
+    "test:watch": "vitest",
+    "check:sandbox-contract": "node scripts/check-sandbox-contract.mjs"
   },
   "dependencies": {
     "@hono/node-server": "^2.1.11",
