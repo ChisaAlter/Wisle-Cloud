@@ -1387,6 +1387,14 @@ export class DevicesService {
       requireWrite: permissionTier !== 'read-only',
     });
 
+    if (input.method === 'host.session.create' && row.ownerUserId !== input.actorUserId) {
+      throw new AppError({
+        code: 'DEVICE_TRUST_DENIED',
+        status: 403,
+        message: 'Only the device owner can create a session on this device',
+      });
+    }
+
     return this.registry.dispatchRpc({
       rpcId: input.rpcId,
       deviceId: row.id,
